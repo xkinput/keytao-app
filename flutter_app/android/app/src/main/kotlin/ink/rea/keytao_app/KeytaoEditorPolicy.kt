@@ -631,8 +631,27 @@ internal class KeytaoHostComposingTracker {
         candidatesEnd: Int,
         hostComposing: Boolean,
     ): HostSelectionUpdateOutcome {
-        val matchIndex = pending.indexOfFirst { expected ->
+        var matchIndex = pending.indexOfFirst { expected ->
             matches(expected, oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        }
+        if (matchIndex < 0 &&
+            newSelStart >= 0 &&
+            newSelStart == newSelEnd &&
+            oldSelStart >= 0 &&
+            oldSelStart == oldSelEnd &&
+            !(candidatesStart >= 0 && candidatesEnd > candidatesStart)
+        ) {
+            val observedDelta = newSelStart - oldSelStart
+            var cumulativeDelta = 0
+            for (i in pending.indices) {
+                val expected = pending[i]
+                if (expected.composing || expected.selStart >= 0) break
+                cumulativeDelta += expected.delta
+                if (i > 0 && cumulativeDelta == observedDelta) {
+                    matchIndex = i
+                    break
+                }
+            }
         }
         if (matchIndex >= 0) {
             val matched = pending[matchIndex]

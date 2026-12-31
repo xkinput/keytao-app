@@ -94,16 +94,22 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         dismissCard = { dismissQuickAddPopup() },
     )
     private val ioExecutor = Executors.newSingleThreadExecutor()
-    private val handwritingRecognizeExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "keytao-hw-rec").apply { isDaemon = true }
+    private val handwritingRecognizeExecutorDelegate = lazy {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "keytao-hw-rec").apply { isDaemon = true }
+        }
     }
-    private val handwritingDownloadExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "keytao-hw-dl").apply { isDaemon = true }
+    private val handwritingRecognizeExecutor by handwritingRecognizeExecutorDelegate
+    private val handwritingDownloadExecutorDelegate = lazy {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "keytao-hw-dl").apply { isDaemon = true }
+        }
     }
+    private val handwritingDownloadExecutor by handwritingDownloadExecutorDelegate
     private var handwritingSessionTimerRunnable: Runnable? = null
     private var handwritingDownloadPollRunnable: Runnable? = null
     private var handwritingIdleUnloadRunnable: Runnable? = null
-    private val handwritingController: KeytaoHandwritingController<() -> Unit> by lazy {
+    private val handwritingControllerDelegate = lazy {
         KeytaoHandwritingController(
             native = KeytaoNativeBridgeHandwriting,
             host = object : KeytaoHandwritingHost<() -> Unit> {
@@ -283,6 +289,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             clockMs = { SystemClock.uptimeMillis() },
         )
     }
+    private val handwritingController: KeytaoHandwritingController<() -> Unit> by handwritingControllerDelegate
     private var aiSelectionStart = -1
     private var clipboardHistory = ClipboardHistoryState()
     private val clipboardPreferences by lazy { getSharedPreferences("keytao_ime_clipboard", MODE_PRIVATE) }
@@ -602,14 +609,20 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (::engine.isInitialized) {
             engine.close()
         }
-        handwritingController.destroy()
+        if (handwritingControllerDelegate.isInitialized()) {
+            handwritingController.destroy()
+        }
         closeAiPanel()
         aiExecutor.shutdownNow()
         codeSuggestDispatcher.shutdown()
         candidateExecutor.shutdownNow()
         ioExecutor.shutdownNow()
-        handwritingRecognizeExecutor.shutdownNow()
-        handwritingDownloadExecutor.shutdownNow()
+        if (handwritingRecognizeExecutorDelegate.isInitialized()) {
+            handwritingRecognizeExecutor.shutdownNow()
+        }
+        if (handwritingDownloadExecutorDelegate.isInitialized()) {
+            handwritingDownloadExecutor.shutdownNow()
+        }
         clipboardExecutor.shutdown()
         runCatching { clipboardExecutor.awaitTermination(250, TimeUnit.MILLISECONDS) }
         super.onDestroy()
@@ -662,6 +675,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         view.updateSelectionMode(selectionModeActive)
         view.updateEmojiHistoryLearningAllowed(privacyMode.allowsLearning)
         view.updateTextRecallAllowed(privacyMode.allowsTextRecall)
+        val previousKeyboardView = keyboardView
+        previousKeyboardView?.clearHandwritingStrokes()
         keyboardHost = host
         keyboardView = view
         applyFullHeightImeWindow(host)
@@ -670,6 +685,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             applyKeyboardPresentation(initialConfig, resolvedTheme = initialTheme)
         } finally {
             creatingInputView = false
+        }
+        if (handwritingControllerDelegate.isInitialized() || view.hasHandwritingLayout()) {
+            handwritingController.onViewRecreated(view.isHandwritingPadVisible())
         }
         applySearchLifecycleAction(
             KeytaoUnifiedSearchLifecycle.onCreateInputView(emojiSearchQuery != null),
@@ -934,7 +952,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         syncFloatingCodeView()
         refreshVoiceInput()
         refreshVoiceRecognitionAvailability()
-        handwritingController.onKeyboardShownWithPad()
+        keyboardView?.syncHandwritingPadOnShow()
+        if (handwritingControllerDelegate.isInitialized() || keyboardView?.hasHandwritingLayout() == true) {
+            handwritingController.onKeyboardShownWithPad(keyboardView?.isHandwritingPadVisible() == true)
+        }
         if (!configurationChanging) scheduleAvailabilityRefresh()
         drainPendingWordCardPlan()
         logStartInput("input_view", info, restarting, started)
@@ -990,7 +1011,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         super.onWindowShown()
         windowHiddenDuringConfigChange = false
         if (::engine.isInitialized) engine.runInBackground { engine.syncInputHabits() }
-        handwritingController.onKeyboardShownWithPad()
+        keyboardView?.syncHandwritingPadOnShow()
+        if (handwritingControllerDelegate.isInitialized() || keyboardView?.hasHandwritingLayout() == true) {
+            handwritingController.onKeyboardShownWithPad(keyboardView?.isHandwritingPadVisible() == true)
+        }
         applyFullHeightImeWindow()
         val theme = presentedTheme ?: resolvePresentationTheme().also { presentedTheme = it }
         applyNavigationBarAppearance(theme)
@@ -1052,7 +1076,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        handwritingController.onMemoryWarning()
+        if (shouldUnloadHandwritingForTrimMemory(level) && handwritingControllerDelegate.isInitialized()) {
+            handwritingController.onMemoryWarning()
+        }
         releaseClipboardMediaThumbnails()
         keyboardView?.onTrimMemory(level)
         // Android dispatches TRIM_MEMORY_UI_HIDDEN (20) whenever the keyboard hides; releasing
@@ -1070,7 +1096,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     override fun onLowMemory() {
         super.onLowMemory()
-        handwritingController.onMemoryWarning()
+        if (handwritingControllerDelegate.isInitialized()) {
+            handwritingController.onMemoryWarning()
+        }
         releaseClipboardMediaThumbnails()
         keyboardView?.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
         keyboardView?.trimKeySoundPlayer()
@@ -1552,6 +1580,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             keyboardView?.updateTheme(theme)
             applyNavigationBarAppearance(theme)
             applyKeyboardPresentation(loadPresentationConfig(), resolvedTheme = theme)
+        }
+        if (handwritingControllerDelegate.isInitialized() &&
+            (keyboardView !== previousView || handwritingController.hasSessionActivity)
+        ) {
+            handwritingController.onViewRecreated(keyboardView?.isHandwritingPadVisible() == true)
         }
         syncFloatingCodeView()
         if (!inputViewShown) scheduleReadinessRetry()
@@ -5937,6 +5970,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return
         }
         val connection = hostInputGate.hostConnection(currentInputConnection) ?: return
+        if (selectionModeActive || !connection.getSelectedText(0).isNullOrEmpty()) return
         engine.invalidatePredictionContext()
         backspaceRestoreStack.clear()
         restoreAllOnNextDirectionalRestore = false
@@ -6798,3 +6832,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
     }
 }
+
+internal fun shouldUnloadHandwritingForTrimMemory(level: Int): Boolean =
+    level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE ||
+        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
