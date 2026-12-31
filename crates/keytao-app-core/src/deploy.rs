@@ -1287,6 +1287,34 @@ async fn deploy_isolated_desktop_inner(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "ios"))]
+async fn try_fast_skip_all_targets(
+    core: &Core, root: &Path, shared: &Path, mode: IsolatedDeploy<'_>, targets: &[PackageDeployTarget],
+) -> Result<Option<DeployResult>, DeployAttemptFailure> {
+    if !keytao_core::isolated_deploy::try_skip_all_targets(
+        root, shared, None, targets, &mut |p| core.emit(CoreEvent::DeployProgress(p)),
+    )? {
+        return Ok(None);
+    }
+    let active = RuntimeDirs::active_package_key(root);
+    if mode.publishes_all() && active.is_some() {
+        persist_result(core, root, true).map_err(|e| DeployAttemptFailure::from(e.to_string()))?;
+    }
+    for t in targets {
+        crate::grammar_models::cleanup_legacy_runtime_models_after_deploy(core, root, &t.package_key);
+    }
+    let first = active.filter(|a| targets.iter().any(|t| &t.package_key == a))
+        .unwrap_or_else(|| targets[0].package_key.clone());
+    finish_isolated_target(core, root, shared, mode, &first)
+        .await
+        .map_err(|error| DeployAttemptFailure { error, failed_packages: vec![first] })?;
+    Ok(Some(DeployResult {
+        success: true,
+        message: "部署成功".into(),
+        warning: keytao_core::deployment_warning_with_shared(root, shared),
+    }))
+}
+
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 async fn deploy_isolated_desktop_once(
     core: &Core,
@@ -1331,6 +1359,23 @@ async fn deploy_isolated_desktop_once(
                 });
             }
         }
+    }
+    let can_fast_skip_public = {
+        #[cfg(target_os = "windows")]
+        {
+            !mode.publishes_all()
+                || crate::windows_public_schemas::all_public_packages_up_to_date(root, &targets)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            true
+        }
+    };
+    if can_fast_skip_public
+        && let Some(result) = try_fast_skip_all_targets(core, root, shared_dir, mode, &targets).await?
+    {
+        drop(plan_lock);
+        return Ok(result);
     }
     #[cfg(target_os = "linux")]
     let linux_lock = {
@@ -1517,6 +1562,10 @@ async fn deploy_isolated_in_process_once(
                 });
             }
         }
+    }
+    if let Some(result) = try_fast_skip_all_targets(core, root, &shared, mode, &targets).await? {
+        drop(plan_lock);
+        return Ok(result);
     }
     let expected = targets.len();
     let first = targets[0].package_key.clone();
@@ -2765,6 +2814,193 @@ mod tests {
                 .is_err()
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn emptied_and_deleted_sources_and_truncated_shared_projection_repair_on_next_deploy() {
+        use std::{
+            fs,
+            io::{Cursor, Write},
+            sync::Arc,
+        };
+
+        struct NoopSink;
+        impl crate::EventSink for NoopSink {
+            fn emit(&self, _event: CoreEvent) {}
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("user");
+        let shared = temp.path().join("rime-data");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (file, content) in [
+            ("default.yaml", "config_version: '1'\nschema_list: [{schema: rep}]\n"),
+            ("rep.schema.yaml", "schema: {schema_id: rep, name: Rep, version: '1'}\nengine:\n  processors: [speller, selector, express_editor]\n  segmentors: [abc_segmentor, fallback_segmentor]\n  translators: [table_translator]\n  filters: [uniquifier]\nspeller: {alphabet: abcdefghijklmnopqrstuvwxyz}\ntranslator: {dictionary: rep, enable_user_dict: false}\n"),
+            ("rep.dict.yaml", "---\nname: rep\nversion: '1'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n修复词\txfc\t100\n"),
+            ("lua/rep_helper.lua", "local M = {}\nreturn M\n"),
+        ] {
+            archive
+                .start_file(file, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(content.as_bytes()).unwrap();
+        }
+        let archive = archive.finish().unwrap().into_inner();
+        let core = Core::new(
+            crate::AppEnv {
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                resource_dir: temp.path().to_path_buf(),
+                platform: crate::Platform::MacOs,
+                app_version: "repair-test".into(),
+            },
+            Arc::new(NoopSink),
+        )
+        .unwrap();
+        let zip_path = temp.path().join("rep.zip");
+        fs::write(&zip_path, &archive).unwrap();
+        let key = crate::packages::import_local_scheme_selected(
+            &core,
+            &zip_path,
+            "rep",
+            None,
+            None,
+        )
+        .unwrap();
+
+        deploy_isolated_in_process_target(
+            &core,
+            &root,
+            shared.clone(),
+            IsolatedDeploy::Switch {
+                key: &key,
+                schema_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        // Warm fast caches.
+        deploy_isolated_in_process_target(
+            &core,
+            &root,
+            shared.clone(),
+            IsolatedDeploy::Refresh(&key),
+        )
+        .await
+        .unwrap();
+
+        let rt = root.join(format!("runtime/{key}"));
+        let proj = root.join(format!("scheme-packages/local/{key}/files"));
+        let orig_dict = fs::read(rt.join("rep.dict.yaml")).unwrap();
+        let orig_schema = fs::read(rt.join("rep.schema.yaml")).unwrap();
+        let orig_lua = fs::read(rt.join("lua/rep_helper.lua")).unwrap();
+
+        // 1. Empty and delete runtime source files -> next deploy restores them from PackageStore.
+        for (rel, orig) in [
+            ("rep.dict.yaml", &orig_dict),
+            ("rep.schema.yaml", &orig_schema),
+            ("lua/rep_helper.lua", &orig_lua),
+        ] {
+            for mode in ["empty", "delete"] {
+                let p = rt.join(rel);
+                if mode == "empty" {
+                    fs::File::options().write(true).open(&p).unwrap().set_len(0).unwrap();
+                } else {
+                    fs::remove_file(&p).unwrap();
+                }
+                deploy_isolated_in_process_target(
+                    &core,
+                    &root,
+                    shared.clone(),
+                    IsolatedDeploy::Refresh(&key),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    fs::read(&p).unwrap(),
+                    *orig,
+                    "runtime {rel} ({mode}) must be repaired on next deploy"
+                );
+            }
+        }
+
+        // 2. Truncate, empty, and delete shared source projection files -> repaired from PackageStore.
+        for (rel, orig) in [("rep.dict.yaml", &orig_dict), ("rep.schema.yaml", &orig_schema)] {
+            for mode in ["truncate", "empty", "delete"] {
+                let p = proj.join(rel);
+                match mode {
+                    "truncate" => fs::File::options()
+                        .write(true)
+                        .open(&p)
+                        .unwrap()
+                        .set_len((orig.len() as u64 / 2).max(1))
+                        .unwrap(),
+                    "empty" => fs::File::options().write(true).open(&p).unwrap().set_len(0).unwrap(),
+                    "delete" => fs::remove_file(&p).unwrap(),
+                    _ => unreachable!(),
+                }
+                deploy_isolated_in_process_target(
+                    &core,
+                    &root,
+                    shared.clone(),
+                    IsolatedDeploy::Refresh(&key),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    fs::read(&p).unwrap(),
+                    *orig,
+                    "shared projection {rel} ({mode}) must be repaired on next deploy"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn switch_to_no_icon_package_removes_stale_schema_logo() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+
+        let pkg_a_rt = root.join("runtime/local-a");
+        let pkg_a_files = root.join("scheme-packages/local/local-a/files");
+        let pkg_b_rt = root.join("runtime/local-b");
+        let pkg_b_files = root.join("scheme-packages/local/local-b/files");
+        for d in [&pkg_a_rt, &pkg_a_files, &pkg_b_rt, &pkg_b_files] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let schema = "schema:\n  schema_id: shared_id\n  name: Shared\n";
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="red"/></svg>"#;
+        fs::write(pkg_a_rt.join("shared_id.schema.yaml"), schema).unwrap();
+        fs::write(pkg_a_files.join("shared_id.schema.yaml"), schema).unwrap();
+        fs::write(pkg_a_files.join("shared_id.svg"), svg).unwrap();
+
+        fs::write(pkg_b_rt.join("shared_id.schema.yaml"), schema).unwrap();
+        fs::write(pkg_b_files.join("shared_id.schema.yaml"), schema).unwrap();
+
+        let set_active = |key: &str| {
+            fs::write(
+                root.join(RuntimeDirs::MIGRATION_MARKER),
+                format!(r#"{{"version":1,"runtime_package":"{key}"}}"#),
+            )
+            .unwrap();
+        };
+
+        set_active("local-a");
+        render_user_schema_logos(&root);
+        let logo_png = root.join(".keytao-logo/shared_id.png");
+        assert!(logo_png.is_file(), "package A must render shared_id.png");
+
+        // Switch to package B which shares schema_id `shared_id` but ships NO icon.
+        set_active("local-b");
+        render_user_schema_logos(&root);
+        assert!(
+            !logo_png.exists(),
+            "switching to a package without an icon for shared_id must not leave package A's stale logo"
+        );
     }
 }
 

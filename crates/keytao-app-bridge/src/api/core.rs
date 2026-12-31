@@ -569,6 +569,22 @@ pub async fn update_user_word(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RimeDictPreviewDto {
+    pub valid_count: u32,
+    pub invalid_count: u32,
+}
+
+#[flutter_rust_bridge::frb(sync)]
+pub fn preview_rime_dict_text(text: String) -> Result<RimeDictPreviewDto, String> {
+    let parsed = keytao_app_core::user_words::parse_rime_dict_text(&text)
+        .map_err(|error| error.to_string())?;
+    Ok(RimeDictPreviewDto {
+        valid_count: parsed.entries.len().try_into().unwrap_or(u32::MAX),
+        invalid_count: parsed.invalid_count.try_into().unwrap_or(u32::MAX),
+    })
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchAddUserWordsDto {
@@ -3859,5 +3875,25 @@ mod tests {
             Err(err) => assert!(err.contains("Unsupported add-on"), "unexpected: {err}"),
             Ok(_) => panic!("expected Unsupported add-on error"),
         }
+    }
+
+    #[test]
+    fn preview_rime_dict_text_reports_counts_and_missing_column_error() {
+        let preview = preview_rime_dict_text(
+            "name: reversed\ncolumns: [code, text]\n...\nyjlu\t语句流\njdsr 键道输入\nbad_line\n"
+                .into(),
+        )
+        .unwrap();
+        assert_eq!(
+            preview,
+            RimeDictPreviewDto {
+                valid_count: 2,
+                invalid_count: 1,
+            }
+        );
+
+        let err = preview_rime_dict_text("---\ncolumns: [text, weight]\n...\n词\t10\n".into())
+            .unwrap_err();
+        assert!(err.contains("code"), "{err}");
     }
 }

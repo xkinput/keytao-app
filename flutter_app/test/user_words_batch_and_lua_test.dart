@@ -28,6 +28,7 @@ class _BatchLuaCore extends FakeCore {
 
   final addedSingles = <(String, String, String)>[];
   final addedBatches = <(String, String)>[];
+  final previewedBatchTexts = <String>[];
   final submittedPreviews = <String>[];
   final drafts = <(int, String, Object?)>[];
   bool automaticDrafts = false;
@@ -35,6 +36,13 @@ class _BatchLuaCore extends FakeCore {
   Object? prepareDeployFailure;
   Completer<void>? saveGate;
   LuaActionDto? pendingLuaAction;
+
+  @override
+  RimeDictPreviewDto crateApiCorePreviewRimeDictText({required String text}) {
+    previewedBatchTexts.add(text);
+    if (previewRimeDict case final handler?) return handler(text);
+    return const RimeDictPreviewDto(validCount: 2, invalidCount: 0);
+  }
 
   @override
   Future<void> crateApiCorePrepareQuickAddDeploy({
@@ -577,6 +585,39 @@ void main() {
       expect(core.addedSingles, [('keytao', '保留词', 'blc')]);
       expect(core.calls.where((c) => c == 'deployActivePackage'), hasLength(1));
       expect(find.text('快捷添加自造词'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'batch preview uses Rust bridge counts and surfaces header errors without importing',
+    (tester) async {
+      await openQuickAdd(tester);
+      await tester.tap(find.text('批量添加（Rime 格式）').last);
+      await tester.pumpAndSettle();
+
+      core.previewRimeDict = (_) =>
+          const RimeDictPreviewDto(validCount: 3, invalidCount: 1);
+      const reversed =
+          'name: reversed\ncolumns: [code, text]\n...\nyjlu\t语句流\n';
+      await tester.enterText(find.byType(EditableText).first, reversed);
+      await tester.pumpAndSettle();
+
+      expect(core.previewedBatchTexts, contains(reversed));
+      expect(find.text('已识别 3 条词条，1 行格式无效将被忽略'), findsOneWidget);
+
+      core.previewRimeDict = (_) =>
+          throw StateError('词库表头 columns 缺少 code 列，无法导入');
+      await tester.enterText(
+        find.byType(EditableText).first,
+        '---\ncolumns: [text, weight]\n...\n词\t1\n',
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('词库表头 columns 缺少 code 列，无法导入'), findsOneWidget);
+      await tester.tap(find.text('添加并部署'));
+      await tester.pumpAndSettle();
+      expect(core.addedBatches, isEmpty);
+      expect(find.text('词库表头 columns 缺少 code 列，无法导入'), findsOneWidget);
     },
   );
 }

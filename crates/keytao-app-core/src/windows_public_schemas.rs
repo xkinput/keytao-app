@@ -19,6 +19,12 @@ const MAX_PACKAGE_BYTES: u64 = 1024 * 1024 * 1024;
 #[cfg(test)]
 const LIBRIME_VERSION_FILE: &str = "build/keytao-librime-version.txt";
 const PUBLIC_BUILD_KEY_FILE: &str = "public-build-key.txt";
+#[cfg(any(target_os = "windows", test))]
+const PUBLIC_SOURCE_STATS_FILE: &str = ".public-source-stats.json";
+#[cfg(any(target_os = "windows", test))]
+const PUBLIC_SOURCE_STATS_VERSION: u32 = 3;
+#[cfg(target_os = "windows")]
+const STARTUP_PUBLIC_DEPLOY_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 const PREBUILT_TABLES_FILE: &str = ".keytao-prebuilt-tables.json";
 const LEGACY_LAYOUT_FILE: &str = ".legacy-layout.json";
 const LUA_SNAPSHOTS: &str = ".keytao-package-lua";
@@ -266,11 +272,6 @@ fn link_snapshot(source: &Path, target: &Path) -> Result<(), String> {
 
 /// Run only in the short-lived deployment child, using public sources exclusively.
 pub fn deploy_and_publish() -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    let _engine_guard = crate::ime_status::windows::WindowsImeEngineInitGuard::acquire()?;
-    let _guard = PUBLISH_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let version =
         keytao_core::librime_runtime_version().ok_or("无法读取 librime 版本，需要重新部署")?;
     let shared = keytao_core::default_shared_data_dir();
@@ -289,21 +290,252 @@ pub fn deploy_and_publish() -> Result<(), String> {
             &root, &key, &version, Path::new(&shared), activate, deploy,
         );
     }
+    #[cfg(target_os = "windows")]
+    let _engine_guard = crate::ime_status::windows::WindowsImeEngineInitGuard::acquire()?;
+    let _guard = PUBLISH_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     deploy_and_publish_at(&root, &version, Path::new(&shared), true, deploy)
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(serde::Deserialize, serde::Serialize)]
+struct PublicSourceStats {
+    version: u32,
+    recorded_at: i64,
+    librime_version: String,
+    app_version: String,
+    shared_path: String,
+    stats_digest: [u8; 32],
+    generation: String,
+    #[serde(default)]
+    build_outputs: BTreeMap<String, u64>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn collect_public_build_outputs(root: &Path, generation: &str) -> Option<BTreeMap<String, u64>> {
+    let snapshot = root.join(generation);
+    let build_dir = keytao_core::RuntimeDirs::flat(&snapshot, &snapshot).staging_dir;
+    let mut out = BTreeMap::new();
+    for entry in std::fs::read_dir(&build_dir).ok()? {
+        let entry = entry.ok()?;
+        let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+        if !meta.is_file() || meta.len() == 0 { return None; }
+        out.insert(entry.file_name().to_str()?.to_owned(), meta.len());
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn hash_optional_package_json(hash: &mut Sha256, dir: &Path, cutoff: i64) -> Option<()> {
+    let Some(meta_path) = dir.parent().map(|p| p.join("package.json")) else {
+        hash.update([0]);
+        return Some(());
+    };
+    match std::fs::symlink_metadata(&meta_path) {
+        Ok(m) if m.is_file() => {
+            let (stat, true) = keytao_core::isolated_deploy::input_stat_for_cache(&meta_path, Some(cutoff)).ok()? else { return None };
+            hash.update([1]);
+            hash.update(serde_json::to_vec(&stat).ok()?);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => hash.update([0]),
+        _ => return None,
+    }
+    Some(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn compute_public_source_stats_digest(
+    package_dir: &Path, english_dir: Option<&Path>, shared_dir: &Path,
+) -> Option<[u8; 32]> {
+    let ctime_ok = |d: &Path| d.as_os_str().is_empty() || !d.is_dir() || keytao_core::isolated_deploy::dir_keeps_ctime(d);
+    if !keytao_core::isolated_deploy::dir_keeps_ctime(package_dir) || !english_dir.is_none_or(ctime_ok) || !ctime_ok(shared_dir) {
+        return None;
+    }
+    let cutoff = keytao_core::isolated_deploy::input_stat_cutoff_secs()?;
+    let walk = |d: &Path| if d.as_os_str().is_empty() || !d.is_dir() {
+        Some(BTreeMap::new())
+    } else {
+        crate::runtime_materialize::collect_plain_dir_stats(d, cutoff, true, |_, _, _| false)
+    };
+    let (pkg, eng, shared) = (
+        walk(package_dir)?,
+        match english_dir { Some(d) => Some(walk(d)?), None => None },
+        walk(shared_dir)?,
+    );
+    let mut hash = Sha256::new();
+    hash.update(b"keytao-windows-public-source-stats/v2\0");
+    hash.update(serde_json::to_vec(&pkg).ok()?);
+    hash_optional_package_json(&mut hash, package_dir, cutoff)?;
+    hash.update([0]);
+    hash.update(serde_json::to_vec(&eng).ok()?);
+    if let Some(dir) = english_dir { hash_optional_package_json(&mut hash, dir, cutoff)?; } else { hash.update([0]); }
+    hash.update([0]);
+    hash.update(serde_json::to_vec(&shared).ok()?);
+    Some(hash.finalize().into())
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[allow(clippy::too_many_arguments)]
+fn public_cache_up_to_date_fast(
+    root: &Path, cache: &Path, package_dir: &Path, english_dir: Option<&Path>, shared_dir: &Path,
+    librime_version: &str, app_version: &str, key: &str, require_activated: bool,
+) -> bool {
+    if !keytao_core::isolated_deploy::dir_keeps_ctime(cache) { return false; }
+    let Some(live_digest) = compute_public_source_stats_digest(package_dir, english_dir, shared_dir) else { return false };
+    let (Some(now), Ok(bytes)) = (crate::runtime_materialize::current_unix_secs(), std::fs::read(cache.join(PUBLIC_SOURCE_STATS_FILE))) else { return false };
+    let Ok(recorded) = serde_json::from_slice::<PublicSourceStats>(&bytes) else { return false };
+    if recorded.version != PUBLIC_SOURCE_STATS_VERSION || recorded.recorded_at <= 0 || now < recorded.recorded_at
+        || recorded.librime_version != librime_version.trim() || recorded.app_version != app_version
+        || recorded.shared_path != shared_dir.to_string_lossy() || live_digest != recorded.stats_digest
+    {
+        return false;
+    }
+    let Ok(Some(cache_gen)) = read_generation_pointer(cache, "current.txt") else { return false };
+    if cache_gen != recorded.generation || !compiled_generation(cache, &cache_gen).unwrap_or(false)
+        || collect_public_build_outputs(cache, &cache_gen).as_ref() != Some(&recorded.build_outputs)
+    {
+        return false;
+    }
+    !require_activated
+        || (read_generation_pointer(root, "current.txt").ok().flatten().as_deref() == Some(cache_gen.as_str())
+            && has_compiled_package_at(root, key).unwrap_or(false)
+            && collect_public_build_outputs(root, &cache_gen).as_ref() == Some(&recorded.build_outputs))
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[allow(clippy::too_many_arguments)]
+fn write_public_source_stats(
+    cache: &Path, package_dir: &Path, english_dir: Option<&Path>, shared_dir: &Path,
+    librime_version: &str, app_version: &str, expected_digest: Option<[u8; 32]>,
+) {
+    if !keytao_core::isolated_deploy::dir_keeps_ctime(cache) { return; }
+    let (Some(expected), Some(recorded_at)) = (expected_digest, crate::runtime_materialize::current_unix_secs()) else { return };
+    let Some(stats_digest) = compute_public_source_stats_digest(package_dir, english_dir, shared_dir).filter(|d| *d == expected) else { return };
+    let Ok(Some(generation)) = read_generation_pointer(cache, "current.txt") else { return };
+    let Some(build_outputs) = collect_public_build_outputs(cache, &generation) else { return };
+    let data = PublicSourceStats {
+        version: PUBLIC_SOURCE_STATS_VERSION, recorded_at, librime_version: librime_version.trim().to_owned(),
+        app_version: app_version.to_owned(), shared_path: shared_dir.to_string_lossy().into_owned(),
+        stats_digest, generation, build_outputs,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&data) {
+        let _ = crate::scheme_files::write_file_atomic(&cache.join(PUBLIC_SOURCE_STATS_FILE), &bytes);
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn public_deploy_lock_path(root: &Path, key: &str) -> PathBuf {
+    root.join(format!(".public-deploy-{:x}.lock", Sha256::digest(key)))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn open_lock_file(path: &Path) -> Result<std::fs::File, String> {
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    std::fs::File::options().read(true).write(true).create(true).truncate(false).open(path)
+        .map_err(|e| format!("open public deploy lock {}: {e}", path.display()))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn wait_for_lock(file: &std::fs::File, timeout: std::time::Duration) -> std::io::Result<bool> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match keytao_core::lock_file(file, false) {
+            Ok(()) => return Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() { return Ok(false); }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Child-side serialization: only the worker takes `.public-deploy-<hash>.lock`,
+/// re-checks up-to-date with its own selection after acquiring the lock, and skips
+/// compilation immediately if an earlier worker already finished the same build.
+#[cfg(any(target_os = "windows", test))]
+fn run_public_worker_locked(
+    root: &Path, key: &str, lock_timeout: std::time::Duration,
+    is_up_to_date: impl FnOnce() -> bool,
+    on_up_to_date: impl FnOnce() -> Result<(), String>,
+    compile_and_publish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let lock = open_lock_file(&public_deploy_lock_path(root, key))?;
+    if !wait_for_lock(&lock, lock_timeout).map_err(|e| format!("acquire public deploy worker lock: {e}"))? {
+        return Err("timed out acquiring public deploy worker lock".into());
+    }
+    if is_up_to_date() { on_up_to_date() } else { compile_and_publish() }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn is_isolated_public_package_up_to_date(key: &str, require_activated: bool) -> bool {
+    let (Ok(root), Some(control_root), Some(version)) = (
+        public_root(), keytao_core::default_user_data_dir(), keytao_core::librime_runtime_version(),
+    ) else { return false };
+    let shared_str = keytao_core::default_shared_data_dir();
+    let shared = Path::new(&shared_str);
+    let Some(dirs) = keytao_core::RuntimeDirs::for_package(&control_root, shared, key) else { return false };
+    let english_dir = (key != EASY_EN_ADDON_ID)
+        .then(|| keytao_core::RuntimeDirs::for_package(&control_root, shared, EASY_EN_ADDON_ID).map(|e| e.shared_data_dir))
+        .flatten();
+    public_cache_up_to_date_fast(
+        &root, &isolated_public_cache(&root, key), &dirs.shared_data_dir, english_dir.as_deref(),
+        shared, &version, env!("CARGO_PKG_VERSION"), key, require_activated,
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn all_public_packages_up_to_date(
+    control_root: &Path, targets: &[keytao_core::isolated_deploy::PackageDeployTarget],
+) -> bool {
+    if !is_default_user_root(control_root) { return true; }
+    let active = keytao_core::RuntimeDirs::active_package_key(control_root);
+    targets.iter().all(|t| is_isolated_public_package_up_to_date(&t.package_key, active.as_deref() == Some(t.package_key.as_str())))
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_public_deploy_child(key: &str, activate: bool) -> Result<std::process::Child, String> {
+    use std::{os::windows::process::CommandExt, process::{Command, Stdio}};
+    const DETACHED: u32 = 0x0800_0000 | 0x0000_0200; // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    const BREAKAWAY: u32 = 0x0100_0000; // CREATE_BREAKAWAY_FROM_JOB
+    let exe = crate::ime_status::windows::windows_server_executable()?;
+    let make = |flags: u32| {
+        let mut cmd = Command::new(&exe);
+        cmd.arg("--deploy-public").env(PACKAGE_ENV, key)
+            .env(ACTIVATE_PACKAGE_ENV, if activate { "1" } else { "0" })
+            .env("KEYTAO_DEPLOY_PROGRESS_VERSION", "2")
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit())
+            .creation_flags(flags);
+        cmd
+    };
+    match make(DETACHED | BREAKAWAY).spawn() {
+        Ok(child) => Ok(child),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => make(DETACHED).spawn().map_err(|e| format!("cannot spawn deploy child: {e}")),
+        Err(e) => Err(format!("cannot spawn deploy child: {e}")),
+    }
+}
+
+/// Parent side never touches the lock: check up-to-date, start the child, and wait up to `wait_limit`.
+#[cfg(target_os = "windows")]
+fn publish_isolated_package_with_limit(
+    key: &str, activate: bool, wait_limit: std::time::Duration,
+) -> Result<bool, String> {
+    if is_isolated_public_package_up_to_date(key, activate) { return Ok(true); }
+    if activate && is_isolated_public_package_up_to_date(key, false) {
+        activate_cached_isolated_package(key)?;
+        return Ok(true);
+    }
+    let mut child = spawn_public_deploy_child(key, activate)?;
+    keytao_core::deploy_child::wait_for_deploy_child_detachable(&mut child, wait_limit)
 }
 
 #[cfg(target_os = "windows")]
 pub(crate) fn publish_isolated_package(key: &str, activate: bool) -> Result<(), String> {
-    let exe = crate::ime_status::windows::windows_server_executable()?;
-    let mut command = std::process::Command::new(exe);
-    command.env(PACKAGE_ENV, key);
-    command.env(ACTIVATE_PACKAGE_ENV, if activate { "1" } else { "0" });
-    keytao_core::deploy_child::run_deploy_child_command_with_subcommand(
-        &mut command,
-        "--deploy-public",
-        std::time::Duration::from_secs(600),
-        |_| {},
-    )
+    publish_isolated_package_with_limit(key, activate, std::time::Duration::from_secs(600))?
+        .then_some(())
+        .ok_or_else(|| "timed out waiting for public schema deployment".into())
 }
 
 #[cfg(target_os = "windows")]
@@ -321,58 +553,107 @@ fn deploy_isolated_public_package(
         keytao_core::default_user_data_dir().ok_or("cannot determine Rime directory")?;
     let dirs = RuntimeDirs::resolve_for_package(&control_root, shared, key)
         .map_err(|reason| format!("unknown public package {key}: {reason}"))?;
+    let english_dir = (key != EASY_EN_ADDON_ID)
+        .then(|| {
+            RuntimeDirs::for_package(&control_root, shared, EASY_EN_ADDON_ID)
+                .map(|e| e.shared_data_dir)
+        })
+        .flatten();
     let cache = isolated_public_cache(root, key);
-    // Generate from package source only. The desktop build may contain private custom dictionaries.
-    let mut sources = public_activation_files(
-        BTreeMap::new(),
-        Some(&dirs.shared_data_dir),
-        None,
-        &BTreeMap::new(),
-        None,
-    )?;
-    if key == crate::wanxiang::SCHEMA_ID
-        && let Some(schema) = sources.get_mut(Path::new("wanxiang.schema.yaml"))
-    {
-        *schema = crate::wanxiang::grammar_schema(
-            std::str::from_utf8(schema).map_err(|error| error.to_string())?,
-            false,
-        )
-        .into_bytes();
-    }
-    if key != EASY_EN_ADDON_ID
-        && let Some(english) = RuntimeDirs::for_package(&control_root, shared, EASY_EN_ADDON_ID)
-    {
-        crate::addon_store::validate_directory(
-            english
-                .shared_data_dir
-                .parent()
-                .ok_or("Invalid Easy English package directory")?,
-            EASY_EN_ADDON_ID,
-        )
-        .map_err(|error| error.to_string())?;
-        let overlay = package_directory_files(&english.shared_data_dir)?
-            .into_iter()
-            .map(|(path, bytes)| {
-                let bytes = sources.get(&path).cloned().unwrap_or(bytes);
-                (path, bytes)
-            })
-            .collect::<Vec<_>>();
-        merge_public_files(&mut sources, &overlay)?;
-    }
-    sources.insert(RuntimeDirs::PUBLIC_PACKAGE_FILE.into(), key.as_bytes().to_vec());
-    let cached = read_snapshot(&cache)?;
-    if !cached
-        .iter()
-        .filter(|(path, _)| compilation_inputs(path))
-        .eq(sources.iter().filter(|(path, _)| compilation_inputs(path)))
-    {
-        store_snapshot(&cache, &sources, false)?;
-    }
-    deploy_and_publish_at(&cache, version, shared, false, deploy)?;
-    if activate {
-        activate_isolated_snapshot(root, &control_root, key)?;
-    }
-    Ok(())
+    let activate_locked = || {
+        if !activate {
+            return Ok(());
+        }
+        let _engine_guard = crate::ime_status::windows::WindowsImeEngineInitGuard::acquire()?;
+        let _guard = PUBLISH_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        activate_isolated_snapshot(root, &control_root, key)
+    };
+    run_public_worker_locked(
+        root,
+        key,
+        std::time::Duration::from_secs(600),
+        || {
+            public_cache_up_to_date_fast(
+                root,
+                &cache,
+                &dirs.shared_data_dir,
+                english_dir.as_deref(),
+                shared,
+                version,
+                env!("CARGO_PKG_VERSION"),
+                key,
+                false,
+            )
+        },
+        activate_locked,
+        || {
+            let pre_digest = compute_public_source_stats_digest(
+                &dirs.shared_data_dir,
+                english_dir.as_deref(),
+                shared,
+            );
+            // Generate from package source only. The desktop build may contain private custom dictionaries.
+            let mut sources = public_activation_files(
+                BTreeMap::new(),
+                Some(&dirs.shared_data_dir),
+                None,
+                &BTreeMap::new(),
+                None,
+            )?;
+            if key == crate::wanxiang::SCHEMA_ID
+                && let Some(schema) = sources.get_mut(Path::new("wanxiang.schema.yaml"))
+            {
+                *schema = crate::wanxiang::grammar_schema(
+                    std::str::from_utf8(schema).map_err(|error| error.to_string())?,
+                    false,
+                )
+                .into_bytes();
+            }
+            if key != EASY_EN_ADDON_ID
+                && let Some(english) = RuntimeDirs::for_package(&control_root, shared, EASY_EN_ADDON_ID)
+            {
+                crate::addon_store::validate_directory(
+                    english
+                        .shared_data_dir
+                        .parent()
+                        .ok_or("Invalid Easy English package directory")?,
+                    EASY_EN_ADDON_ID,
+                )
+                .map_err(|error| error.to_string())?;
+                let overlay = package_directory_files(&english.shared_data_dir)?
+                    .into_iter()
+                    .map(|(path, bytes)| {
+                        let bytes = sources.get(&path).cloned().unwrap_or(bytes);
+                        (path, bytes)
+                    })
+                    .collect::<Vec<_>>();
+                merge_public_files(&mut sources, &overlay)?;
+            }
+            sources.insert(RuntimeDirs::PUBLIC_PACKAGE_FILE.into(), key.as_bytes().to_vec());
+            let cached = read_snapshot(&cache)?;
+            if !cached
+                .iter()
+                .filter(|(path, _)| compilation_inputs(path))
+                .eq(sources.iter().filter(|(path, _)| compilation_inputs(path)))
+            {
+                store_snapshot(&cache, &sources, false)?;
+            }
+            deploy_and_publish_at(&cache, version, shared, false, deploy)?;
+            write_public_source_stats(
+                &cache,
+                &dirs.shared_data_dir,
+                english_dir.as_deref(),
+                shared,
+                version,
+                env!("CARGO_PKG_VERSION"),
+                pre_digest,
+            );
+            activate_locked()?;
+            Ok(())
+        },
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -739,7 +1020,16 @@ pub fn publish_active_if_needed(root: &Path) -> Result<(), String> {
     if has_compiled_package_at(&public_root()?, &key)? {
         return Ok(());
     }
-    publish_isolated_package(&key, true)
+    if !publish_isolated_package_with_limit(&key, true, STARTUP_PUBLIC_DEPLOY_WAIT_LIMIT)? {
+        keytao_core::rt_log!(
+            keytao_core::runtime_log::Level::Info,
+            "app",
+            "windows_public_deploy_wait_timeout",
+            package = key,
+            wait_secs = STARTUP_PUBLIC_DEPLOY_WAIT_LIMIT.as_secs()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -3574,6 +3864,361 @@ mod tests {
                 .get(Path::new("build/kagiroi_matrix.reverse.bin"))
                 .map(Vec::as_slice),
             Some(b"prebuilt-matrix-reverse".as_slice())
+        );
+    }
+
+    #[test]
+    fn public_source_stats_fast_check_skips_unchanged_and_catches_edits_and_backward_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("public");
+        let cache = root.join("cache");
+        let pkg_dir = dir.path().join("pkg");
+        let shared = dir.path().join("shared");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(pkg_dir.join("keytao.schema.yaml"), b"schema: {schema_id: keytao}\n")
+            .unwrap();
+        std::fs::write(shared.join("default.yaml"), b"config_version: '1'\n").unwrap();
+
+        // Populate a compiled snapshot generation in `cache` and `root`.
+        let mut files = BTreeMap::new();
+        files.insert(
+            PathBuf::from("keytao.schema.yaml"),
+            b"schema: {schema_id: keytao}\n".to_vec(),
+        );
+        files.insert(
+            PathBuf::from(keytao_core::RuntimeDirs::PUBLIC_PACKAGE_FILE),
+            b"keytao".to_vec(),
+        );
+        files.insert(
+            public_staging_dir().join("keytao.schema.yaml"),
+            b"compiled".to_vec(),
+        );
+        files.insert(
+            public_staging_dir().join("keytao-librime-version.txt"),
+            b"1.19.0".to_vec(),
+        );
+        store_snapshot(&cache, &files, false).unwrap();
+        store_snapshot(&root, &files, false).unwrap();
+
+        // Wait past the 2s stat cacheability cutoff so stats are cacheable.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let pre = compute_public_source_stats_digest(&pkg_dir, None, &shared);
+        write_public_source_stats(&cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0", pre);
+
+        let t = std::time::Instant::now();
+        assert!(public_cache_up_to_date_fast(
+            &root, &cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0", "keytao", true,
+        ));
+        assert!(t.elapsed() < std::time::Duration::from_millis(50));
+
+        // Backward clock (recorded_at in the future) must immediately invalidate the cache.
+        let stats_path = cache.join(PUBLIC_SOURCE_STATS_FILE);
+        let mut stats: PublicSourceStats =
+            serde_json::from_slice(&std::fs::read(&stats_path).unwrap()).unwrap();
+        stats.recorded_at += 3600;
+        std::fs::write(&stats_path, serde_json::to_vec(&stats).unwrap()).unwrap();
+        assert!(!public_cache_up_to_date_fast(
+            &root, &cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0", "keytao", true,
+        ));
+        // Restore valid recorded_at.
+        stats.recorded_at -= 3600;
+        std::fs::write(&stats_path, serde_json::to_vec(&stats).unwrap()).unwrap();
+        assert!(public_cache_up_to_date_fast(
+            &root, &cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0", "keytao", true,
+        ));
+
+        // Modifying a source file (even keeping exact same size & mtime) must invalidate.
+        let target = pkg_dir.join("keytao.schema.yaml");
+        let old_mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
+        std::fs::write(&target, b"schema: {schema_id: keytaX}\n").unwrap();
+        let f = std::fs::File::options().write(true).open(&target).unwrap();
+        let _ = f.set_modified(old_mtime);
+        assert!(!public_cache_up_to_date_fast(
+            &root, &cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0", "keytao", true,
+        ));
+    }
+
+    #[test]
+    fn public_worker_with_different_selection_compiles_after_lock() {
+        use std::sync::{
+            Arc, Barrier, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let published_selection = Arc::new(Mutex::new(String::new()));
+        let compile_runs = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(2));
+
+        let t1 = std::thread::spawn({
+            let root = root.clone();
+            let published = published_selection.clone();
+            let compile_runs = compile_runs.clone();
+            let start = start.clone();
+            move || {
+                start.wait();
+                run_public_worker_locked(
+                    &root,
+                    "keytao",
+                    std::time::Duration::from_secs(5),
+                    || *published.lock().unwrap() == "a",
+                    || Ok(()),
+                    || {
+                        compile_runs.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        *published.lock().unwrap() = "a".into();
+                        Ok(())
+                    },
+                )
+            }
+        });
+
+        let t2 = std::thread::spawn({
+            let root = root.clone();
+            let published = published_selection.clone();
+            let compile_runs = compile_runs.clone();
+            let start = start.clone();
+            move || {
+                start.wait();
+                run_public_worker_locked(
+                    &root,
+                    "keytao",
+                    std::time::Duration::from_secs(5),
+                    || *published.lock().unwrap() == "b",
+                    || Ok(()),
+                    || {
+                        compile_runs.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        *published.lock().unwrap() = "b".into();
+                        Ok(())
+                    },
+                )
+            }
+        });
+
+        t1.join().unwrap().unwrap();
+        t2.join().unwrap().unwrap();
+        assert_eq!(compile_runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn public_worker_lock_respects_timeout_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lock_path = public_deploy_lock_path(root, "keytao");
+        let held = open_lock_file(&lock_path).unwrap();
+        keytao_core::lock_file(&held, true).unwrap();
+
+        let started = std::time::Instant::now();
+        let mut ran = false;
+        let err = run_public_worker_locked(
+            root,
+            "keytao",
+            std::time::Duration::from_millis(150),
+            || false,
+            || Ok(()),
+            || {
+                ran = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(!ran, "timed-out worker must not compile");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(120));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        drop(held);
+    }
+
+    #[test]
+    fn public_fast_check_detects_package_json_selection_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("public");
+        let cache = root.join(".package-cache/keytao");
+        let pkg_parent = dir.path().join("pkg");
+        let pkg_dir = pkg_parent.join("files");
+        let eng_parent = dir.path().join("eng");
+        let eng_dir = eng_parent.join("files");
+        let shared = dir.path().join("shared");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::create_dir_all(&eng_dir).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(pkg_dir.join("a.schema.yaml"), b"schema: {schema_id: a}\n").unwrap();
+        std::fs::write(pkg_dir.join("b.schema.yaml"), b"schema: {schema_id: b}\n").unwrap();
+        std::fs::write(eng_dir.join("easy_en.schema.yaml"), b"schema: {schema_id: easy_en}\n")
+            .unwrap();
+        std::fs::write(shared.join("default.yaml"), b"config_version: '1'\n").unwrap();
+        let write_pkg_json = |parent: &Path, key: &str, selected: &[&str]| {
+            std::fs::write(
+                parent.join("package.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "key": key, "origin": null, "installed_at": 0, "files": [],
+                    "selected_schemas": selected, "scheme_key": key, "version": "v1",
+                    "installed_at_unix": 0, "source": "official", "manifest": {}, "zip_sha256": "0".repeat(64)
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        write_pkg_json(&pkg_parent, "keytao", &["a"]);
+        write_pkg_json(&eng_parent, "easy_en", &["easy_en"]);
+
+        let mut files = BTreeMap::new();
+        files.insert(PathBuf::from("a.schema.yaml"), b"schema: {schema_id: a}\n".to_vec());
+        files.insert(
+            PathBuf::from(keytao_core::RuntimeDirs::PUBLIC_PACKAGE_FILE),
+            b"keytao".to_vec(),
+        );
+        files.insert(public_staging_dir().join("a.schema.yaml"), b"compiled-a".to_vec());
+        files.insert(
+            public_staging_dir().join("keytao-librime-version.txt"),
+            b"1.19.0".to_vec(),
+        );
+        store_snapshot(&cache, &files, false).unwrap();
+        store_snapshot(&root, &files, false).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let pre = compute_public_source_stats_digest(&pkg_dir, Some(&eng_dir), &shared);
+        write_public_source_stats(&cache, &pkg_dir, Some(&eng_dir), &shared, "1.19.0", "4.0.0", pre);
+        assert!(public_cache_up_to_date_fast(
+            &root, &cache, &pkg_dir, Some(&eng_dir), &shared, "1.19.0", "4.0.0", "keytao", true,
+        ));
+
+        // Change selected_schemas in main package.json.
+        write_pkg_json(&pkg_parent, "keytao", &["b"]);
+        assert!(
+            !public_cache_up_to_date_fast(
+                &root, &cache, &pkg_dir, Some(&eng_dir), &shared, "1.19.0", "4.0.0", "keytao", true,
+            ),
+            "changing selected_schemas in package.json must invalidate .public-source-stats.json"
+        );
+
+        // Re-record with current package.json, then verify English package.json edits also invalidate.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let pre2 = compute_public_source_stats_digest(&pkg_dir, Some(&eng_dir), &shared);
+        write_public_source_stats(&cache, &pkg_dir, Some(&eng_dir), &shared, "1.19.0", "4.0.0", pre2);
+        assert!(public_cache_up_to_date_fast(
+            &root, &cache, &pkg_dir, Some(&eng_dir), &shared, "1.19.0", "4.0.0", "keytao", true,
+        ));
+        write_pkg_json(&eng_parent, "easy_en", &["easy_en_v2"]);
+        assert!(
+            !public_cache_up_to_date_fast(
+                &root, &cache, &pkg_dir, Some(&eng_dir), &shared, "1.19.0", "4.0.0", "keytao", true,
+            ),
+            "changing English package.json must also invalidate .public-source-stats.json"
+        );
+    }
+
+    #[test]
+    fn public_source_stats_toctou_does_not_poison_cache_on_concurrent_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("public");
+        let cache = root.join(".package-cache/keytao");
+        let pkg_dir = dir.path().join("pkg/files");
+        let shared = dir.path().join("shared");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(pkg_dir.join("keytao.schema.yaml"), b"schema: {schema_id: keytao, name: V1}\n")
+            .unwrap();
+        std::fs::write(shared.join("default.yaml"), b"config_version: '1'\n").unwrap();
+
+        // Settle V1 so pre_digest is Some(v1_digest) before reading sources.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let pre_digest = compute_public_source_stats_digest(&pkg_dir, None, &shared);
+        assert!(pre_digest.is_some());
+
+        // Worker compiles V1 into `cache` and `root`.
+        let mut v1_files = BTreeMap::new();
+        v1_files.insert(
+            PathBuf::from("keytao.schema.yaml"),
+            b"schema: {schema_id: keytao, name: V1}\n".to_vec(),
+        );
+        v1_files.insert(
+            PathBuf::from(keytao_core::RuntimeDirs::PUBLIC_PACKAGE_FILE),
+            b"keytao".to_vec(),
+        );
+        v1_files.insert(
+            public_staging_dir().join("keytao.schema.yaml"),
+            b"compiled-V1".to_vec(),
+        );
+        v1_files.insert(
+            public_staging_dir().join("keytao-librime-version.txt"),
+            b"1.19.0".to_vec(),
+        );
+        store_snapshot(&cache, &v1_files, false).unwrap();
+        store_snapshot(&root, &v1_files, false).unwrap();
+
+        // While worker compiled V1, package sources on disk changed to V2 and settled >2s.
+        std::fs::write(
+            pkg_dir.join("keytao.schema.yaml"),
+            b"schema: {schema_id: keytao, name: V2}\n",
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        // Post-publish write_public_source_stats sees digest changed (V2 != V1) and refuses to write.
+        write_public_source_stats(&cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0", pre_digest);
+
+        let snapshot = read_snapshot(&cache).unwrap();
+        assert_eq!(
+            snapshot.get(&PathBuf::from("keytao.schema.yaml")).unwrap(),
+            b"schema: {schema_id: keytao, name: V1}\n"
+        );
+        assert!(
+            !public_cache_up_to_date_fast(
+                &root, &cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0", "keytao", true,
+            ),
+            "post-compile write_public_source_stats must not pair V2 source stats with a V1 build generation"
+        );
+    }
+
+    #[test]
+    fn concurrent_public_workers_compile_once_under_lock() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let ready = Arc::new(AtomicBool::new(false));
+        let compile_runs = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(2));
+
+        let spawn_worker = || {
+            let root = root.clone();
+            let ready = ready.clone();
+            let compile_runs = compile_runs.clone();
+            let start = start.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                run_public_worker_locked(
+                    &root,
+                    "keytao",
+                    std::time::Duration::from_secs(5),
+                    || ready.load(Ordering::SeqCst),
+                    || Ok(()),
+                    || {
+                        compile_runs.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        ready.store(true, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+            })
+        };
+
+        let t1 = spawn_worker();
+        let t2 = spawn_worker();
+        t1.join().unwrap().unwrap();
+        t2.join().unwrap().unwrap();
+        assert_eq!(
+            compile_runs.load(Ordering::SeqCst),
+            1,
+            "two concurrent workers racing on the lock must compile only once"
         );
     }
 }

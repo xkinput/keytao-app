@@ -122,14 +122,35 @@ pub fn schema_input_fingerprints(
         .collect())
 }
 
+pub(crate) fn read_receipt_from_build(build_dir: &Path) -> BTreeMap<String, [u8; 32]> {
+    fs::read(build_dir.join(RECEIPT_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Verify via SHA-256 content comparison (never mtime alone) that every config source
+/// file in `id`'s schema closure under `staged_user` (+ `shared`) matches the previously
+/// compiled `prev_build/<id>.schema.yaml` recorded in `prev_receipt`.
+pub(crate) fn schema_config_matches_receipt(
+    staged_user: &Path,
+    prev_build: &Path,
+    id: &str,
+    shared: Option<&Path>,
+    prev_receipt: &BTreeMap<String, [u8; 32]>,
+) -> bool {
+    let Some(expected) = prev_receipt.get(id) else {
+        return false;
+    };
+    fingerprint_in_build(staged_user, prev_build, id, &mut BTreeSet::new(), shared)
+        .is_some_and(|current| current == *expected)
+}
+
 fn read_receipt(root: &Path) -> BTreeMap<String, [u8; 32]> {
     let Ok(dirs) = crate::RuntimeDirs::resolve(root, root) else {
         return BTreeMap::new();
     };
-    fs::read(dirs.staging_dir.join(RECEIPT_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    read_receipt_from_build(&dirs.staging_dir)
 }
 
 pub(crate) fn schema_input_is_current(root: &Path, id: &str, shared: &Path) -> bool {
@@ -173,13 +194,23 @@ fn fingerprint(
     visited: &mut BTreeSet<String>,
     shared: Option<&Path>,
 ) -> Option<[u8; 32]> {
+    let build_dir = crate::RuntimeDirs::resolve(root, shared.unwrap_or(root))
+        .ok()?
+        .staging_dir;
+    fingerprint_in_build(root, &build_dir, id, visited, shared)
+}
+
+fn fingerprint_in_build(
+    root: &Path,
+    build_dir: &Path,
+    id: &str,
+    visited: &mut BTreeSet<String>,
+    shared: Option<&Path>,
+) -> Option<[u8; 32]> {
     if !valid_rime_build_id(id) || !visited.insert(id.into()) {
         return None;
     }
-    let compiled_path = crate::RuntimeDirs::resolve(root, shared.unwrap_or(root))
-        .ok()?
-        .staging_dir
-        .join(format!("{id}.schema.yaml"));
+    let compiled_path = build_dir.join(format!("{id}.schema.yaml"));
     let compiled_metadata = fs::symlink_metadata(&compiled_path).ok()?;
     if !compiled_metadata.is_file() {
         return None;
@@ -255,7 +286,7 @@ fn fingerprint(
     }
     if !compiled["schema"]["dependencies"].is_null() {
         for dependency in compiled["schema"]["dependencies"].as_sequence()? {
-            hash.update(fingerprint(root, dependency.as_str()?, visited, shared)?);
+            hash.update(fingerprint_in_build(root, build_dir, dependency.as_str()?, visited, shared)?);
         }
     }
     visited.remove(id);

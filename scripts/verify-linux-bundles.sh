@@ -31,7 +31,8 @@ RPM="$BUNDLE_DIR/rpm/keytao-app-$VERSION-linux-$ASSET_ARCH.rpm"
 [[ -f "$DEB" && -f "$RPM" ]] || fail "Missing deb/rpm pair for $VERSION $ASSET_ARCH"
 [[ -z $(find "$BUNDLE_DIR" -type f \( -iname '*.appimage' -o -name '*.tar.gz' \) -print) ]] || fail 'Unexpected AppImage/tarball'
 [[ $(dpkg-deb -f "$DEB" Package) == key-tao ]] || fail 'Wrong deb package name'
-[[ $(dpkg-deb -f "$DEB" Version) == "$VERSION" ]] || fail 'Wrong deb version'
+PACKAGE_VERSION="1:$(printf '%s' "$VERSION" | tr - '~')"
+[[ $(dpkg-deb -f "$DEB" Version) == "$PACKAGE_VERSION" ]] || fail 'Wrong deb version'
 [[ $(dpkg-deb -f "$DEB" Architecture) == "$DEB_ARCH" ]] || fail 'Wrong deb architecture'
 [[ $(dpkg-deb -f "$DEB" Maintainer) == 'Rea <hi@rea.ink>' ]] || fail 'Wrong deb maintainer'
 depends="$(dpkg-deb -f "$DEB" Depends)"
@@ -40,19 +41,27 @@ depends="$(dpkg-deb -f "$DEB" Depends)"
   || fail "Indirect WebKit dependencies in deb: $depends"
 recommends="$(dpkg-deb -f "$DEB" Recommends)"
 [[ "$recommends" == *libpulse0* ]] || fail "Missing recommended libpulse0 in deb: $recommends"
-RPM_VERSION="${VERSION//-/_}"
-[[ $(rpm -qp --qf '%{NAME} %{VERSION} %{RELEASE} %{ARCH}' "$RPM") == "key-tao $RPM_VERSION 1 $RPM_ARCH" ]] || fail 'Wrong rpm identity'
+[[ $(rpm -qp --qf '%{NAME} %{EPOCHNUM}:%{VERSION} %{RELEASE} %{ARCH}' "$RPM") == "key-tao $PACKAGE_VERSION 1 $RPM_ARCH" ]] || fail 'Wrong rpm identity'
 requires="$(rpm -qp --requires "$RPM")"
 [[ "$requires" == *gtk3* && "$requires" != *libwebkit* && "$requires" != *libpulse* && "$requires" != *pulseaudio-libs* ]] || fail 'Wrong rpm dependencies'
 rpm_recommends="$(rpm -qp --recommends "$RPM")"
 [[ "$rpm_recommends" == *pulseaudio-libs* ]] || fail "Missing recommended pulseaudio-libs in rpm: $rpm_recommends"
 [[ -z $(rpm -qp --scripts "$RPM") ]] || fail 'Unexpected rpm scriptlets'
-# rpm.vercmp parses '-' as the version-release separator; the old Tauri rpm
-# stored '1.2.1-alpha.88' as the plain Version tag, which rpm compares segment
-# by segment, so compare plain versions with '-' written as '.'.
-[[ $(rpm --eval "%{lua:print(rpm.vercmp('$RPM_VERSION', '${VERSION//-/.}'))}") == 0 ]] || fail 'RPM version normalization changed ordering'
-[[ $(rpm --eval "%{lua:print(rpm.vercmp('$RPM_VERSION', '1.2.1.alpha.88'))}") == 1 ]] || fail 'RPM does not upgrade alpha.88'
-dpkg --compare-versions "$VERSION" gt 1.2.1-alpha.88 || fail 'deb does not upgrade alpha.88'
+# Every published version must update to this one, and a prerelease to its final release.
+newer() {
+  dpkg --compare-versions "$1" gt "$2" || fail "deb: $1 does not update $2"
+}
+rpm_newer() {
+  [[ $(rpm --eval "%{lua:print(rpm.vercmp('$1-1', '$2-1'))}") == 1 ]] || fail "rpm: $1 does not update $2"
+}
+for old in 1.2.1-alpha.88 3.0.4 4.0.0-alpha.4; do
+  newer "$PACKAGE_VERSION" "$old"
+  rpm_newer "$PACKAGE_VERSION" "${old//-/_}"
+done
+if [[ "$VERSION" == *-* ]]; then
+  newer "1:${VERSION%%-*}" "$PACKAGE_VERSION"
+  rpm_newer "1:${VERSION%%-*}" "$PACKAGE_VERSION"
+fi
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT

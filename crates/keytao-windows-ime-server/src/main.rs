@@ -104,7 +104,7 @@ fn main() {
             || arg == "--deploy-public"
             || arg == keytao_core::deploy_child::PREVIEW_SUBCOMMAND
     }) {
-        let code = keytao_windows_ime::engine_backend::InProcEngine::deploy_server(|| {
+        let run_deploy = || {
             let code = if subcommand == keytao_core::deploy_child::PREVIEW_SUBCOMMAND {
                 keytao_core::deploy_child::run_preview_child_main()
             } else if subcommand == "--deploy-public" {
@@ -124,7 +124,12 @@ fn main() {
             };
             // Exit before deploy_server drops and unloads the librime DLL.
             keytao_core::deploy_child::exit_deploy_child(code)
-        })
+        };
+        let code = if subcommand == "--deploy-public" {
+            keytao_windows_ime::engine_backend::InProcEngine::deploy_server_unlocked(run_deploy)
+        } else {
+            keytao_windows_ime::engine_backend::InProcEngine::deploy_server(run_deploy)
+        }
         .unwrap_or_else(|error| {
             eprintln!("KeyTao deploy child: {error}");
             println!("{}", serde_json::json!({"ok": false, "error": error}));

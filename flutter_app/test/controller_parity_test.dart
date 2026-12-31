@@ -19,6 +19,7 @@ import 'package:keytao/src/rust/api/core.dart'
         GrammarModelItemDto,
         GrammarModelsOverviewDto,
         LuaActionDto,
+        RimeDictPreviewDto,
         SpeechModelStatusDto,
         TinyAsrDownloadDto,
         TinyAsrLanguageDto,
@@ -156,6 +157,7 @@ class FakeCore implements RustLibApi {
       );
   String? previewResult;
   int previewCalls = 0;
+  RimeDictPreviewDto Function(String text)? previewRimeDict;
   int onboardingWrites = 0;
   bool onboardingCompleted = true;
   Completer<void>? onboardingGate;
@@ -287,6 +289,11 @@ class FakeCore implements RustLibApi {
     calls.add('selectSchema:$schemaId');
     onSelectSchema?.call(schemaId);
   }
+  @override
+  RimeDictPreviewDto crateApiCorePreviewRimeDictText({required String text}) =>
+      previewRimeDict?.call(text) ??
+      const RimeDictPreviewDto(validCount: 1, invalidCount: 0);
+
   @override
   Future<String> crateApiCorePreviewCandidates({int? size}) async {
     previewCalls++;

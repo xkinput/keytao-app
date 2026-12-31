@@ -859,6 +859,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ReleaseInfoDto dco_decode_release_info_dto(dynamic raw);
 
   @protected
+  RimeDictPreviewDto dco_decode_rime_dict_preview_dto(dynamic raw);
+
+  @protected
   RimeSyncSettingsDto dco_decode_rime_sync_settings_dto(dynamic raw);
 
   @protected
@@ -2007,6 +2010,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ReleaseInfoDto sse_decode_release_info_dto(SseDeserializer deserializer);
+
+  @protected
+  RimeDictPreviewDto sse_decode_rime_dict_preview_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   RimeSyncSettingsDto sse_decode_rime_sync_settings_dto(
@@ -3444,6 +3452,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_release_info_dto(
     ReleaseInfoDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_rime_dict_preview_dto(
+    RimeDictPreviewDto self,
     SseSerializer serializer,
   );
 

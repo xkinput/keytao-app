@@ -68,6 +68,10 @@ pub fn init_desktop_app(user_data_dir: &Path) {
 /// Read settings from a separate path while keeping the log in the usual directory.
 /// An explicit settings path must be readable and enabled for logging to turn on.
 pub fn init_with_settings_path(user_data_dir: &Path, tag: &str, settings_path: Option<&Path>) {
+    // Unit tests of this crate deploy for real; the process logger must stay off for them.
+    if cfg!(test) {
+        return;
+    }
     LOGGER.get_or_init(|| {
         let mut logger = Logger::new(&LEVEL);
         if tag == "desktop-app" {
@@ -1507,8 +1511,7 @@ mod tests {
 
     #[test]
     fn disabled_macro_allocates_nothing_and_short_circuits() {
-        // Logger tests use isolated levels; the process logger stays Off in
-        // this unit-test binary (Rime lifecycle tests are integration binaries).
+        // Logger tests use isolated levels; the process logger never starts in unit tests.
         assert_eq!(LEVEL.load(Ordering::Relaxed), Level::Off as u8);
         let evaluated = Cell::new(false);
         ALLOCATIONS.with(|n| n.set(0));
