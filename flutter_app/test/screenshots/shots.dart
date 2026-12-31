@@ -12,7 +12,7 @@ import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/keyboard_variants.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/core.dart'
-    show AddonStatusDto, WanxiangGrammarStatusDto;
+    show AddonStatusDto, RimeDictPreviewDto, WanxiangGrammarStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/settings/android_settings.dart';
@@ -88,6 +88,10 @@ class ShotCore implements RustLibApi {
             ),
         ]),
         #crateApiCoreListUserWords => Future.value(words),
+        #crateApiCorePreviewRimeDictText => const RimeDictPreviewDto(
+          validCount: 2,
+          invalidCount: 1,
+        ),
         #crateApiCoreCompareUserWords => Future.value([
           for (final word in words)
             word.id == 1

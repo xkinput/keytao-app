@@ -10,7 +10,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'types.dart';
 
 // These functions are ignored because they are not marked as `pub`: `addon_status_by_id`, `downloaded_archive_path`, `format_libjd_error`, `install_result_dto`, `lua_action_dto`, `package_engine`, `resolve_candidate_panel_preview_in`, `speech_model_status_dto`, `theme_library_host`, `tiny_asr_status_dto`, `user_fonts_dir`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `eq`, `fmt`, `fmt`
 
 /// Creates the process-wide Core, or returns its existing info when the resolved
 /// directories, platform and user root match. Restart the process to change them.
@@ -227,6 +227,9 @@ Future<UserWordMutationDto> updateUserWord({
   code: code,
   weight: weight,
 );
+
+RimeDictPreviewDto previewRimeDictText({required String text}) =>
+    RustLib.instance.api.crateApiCorePreviewRimeDictText(text: text);
 
 Future<BatchAddUserWordsDto> addUserWordsBatch({
   required String schemeKey,
@@ -1805,6 +1808,27 @@ class LuaActionDto {
           schema == other.schema &&
           word == other.word &&
           code == other.code;
+}
+
+class RimeDictPreviewDto {
+  final int validCount;
+  final int invalidCount;
+
+  const RimeDictPreviewDto({
+    required this.validCount,
+    required this.invalidCount,
+  });
+
+  @override
+  int get hashCode => validCount.hashCode ^ invalidCount.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RimeDictPreviewDto &&
+          runtimeType == other.runtimeType &&
+          validCount == other.validCount &&
+          invalidCount == other.invalidCount;
 }
 
 class SpeechModelStatusDto {
