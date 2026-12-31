@@ -374,6 +374,10 @@ public struct KeyTaoWordCardModel: Equatable {
         with replacement: String
     ) -> Bool {
         guard isOpen, !isSubmitting else { return false }
+        // Never fall back to deleting by Unicode scalar count when previousText is absent.
+        if previousText.isEmpty && deleteChars > 0 {
+            return false
+        }
         errorMessage = nil
         switch activeField {
         case .word:
@@ -383,8 +387,6 @@ public struct KeyTaoWordCardModel: Equatable {
             if !cleanedPrevious.isEmpty {
                 guard word.hasSuffix(cleanedPrevious) else { return false }
                 word.removeLast(cleanedPrevious.count)
-            } else if deleteChars > 0 {
-                word.removeLast(min(deleteChars, word.count))
             }
             word.append(cleanedReplacement)
             handleWordDidChange()
@@ -396,8 +398,6 @@ public struct KeyTaoWordCardModel: Equatable {
             if !cleanedPrevious.isEmpty {
                 guard code.hasSuffix(cleanedPrevious) else { return false }
                 code.removeLast(cleanedPrevious.count)
-            } else if deleteChars > 0 {
-                code.removeLast(min(deleteChars, code.count))
             }
             code.append(cleanedReplacement)
             isCodeSuggestionSelected = false

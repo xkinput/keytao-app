@@ -139,6 +139,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var handwritingSelectedIndex: Int = 0
     private var handwritingReplaceable: Bool = false
     private var handwritingReplaceableText: String?
+    private var handwritingReplaceContext: KeyTaoHandwritingReplaceContext?
     private var handwritingBackspaceConsumedSession: Bool = false
     private let deferredEdgeGestureRecognizers = NSHashTable<UIGestureRecognizer>.weakObjects()
 
@@ -449,10 +450,14 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         view.onForgetHabitSuggestion = { [weak self] text in self?.forgetHabitSuggestion(text) }
         currentTheme = theme
         currentThemeCacheKey = resolvedTheme.cacheKey
+        keyboardView?.clearActiveTouches()
         keyboardContainer = container
         layoutSideButton = sideButton
         inputModeSwitchButton = switchButton
         keyboardView = view
+        if handwritingModel != nil {
+            resetHandwritingForContextChange()
+        }
         refreshRuntimeLogCollection()
         view.update(hapticsAvailable: hasFullAccess)
         applyKeyboardPresentation(config: config)
@@ -1210,10 +1215,14 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     func installKeyboardViewForTesting(_ view: KeyTaoIOSKeyboardView) {
+        keyboardView?.clearActiveTouches()
         keyboardView = view
         view.delegate = self
         inputAvailable = true
         keyboardVisible = true
+        if handwritingModel != nil {
+            resetHandwritingForContextChange()
+        }
     }
 
     func applyStateForTesting(_ state: KeyTaoImeState) {
@@ -1242,6 +1251,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     var wordCardSuggestedCodesForTesting: [KeyTaoWordCodeChip] { wordCardModel.suggestedCodes }
     var wordCardShowsSuggestRowSlotForTesting: Bool { wordCardModel.showsSuggestRowSlot }
     var wordCardIsCodeSuggestionSelectedForTesting: Bool { wordCardModel.isCodeSuggestionSelected }
+    var handwritingReplaceableTextForTesting: String? {
+        get { handwritingReplaceableText }
+        set { handwritingReplaceableText = newValue }
+    }
 
     func selectWordCardFieldForTesting(_ field: KeyTaoWordCardField) {
         selectWordCardField(field)
@@ -4065,6 +4078,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         case .denied(let message):
             showNotice(message)
         case .opened:
+            invalidateHandwritingReplace()
             wordCardSubmitGeneration &+= 1
             if keyboardView?.isEmojiSearching == true {
                 keyboardView?.endSearch()
@@ -4119,6 +4133,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func selectWordCardSuggestedCode(_ code: String) {
         guard wordCardModel.isOpen else { return }
+        invalidateHandwritingReplace()
         if currentState.hasComposition, engine.nativeReady {
             currentState = engine.clearComposition().withoutTransientCommit()
             keyboardView?.update(state: currentState)
@@ -5731,6 +5746,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func handleHandwritingHostLeave(event: KeyTaoVoiceLeaveEvent) {
         guard event == .hostDidEnterBackground, let model = handwritingModel else { return }
+        keyboardView?.clearActiveTouches()
         handwritingBackspaceConsumedSession = false
         let outputs = model.onKeyboardDisappear()
         applyHandwritingOutputs(outputs)
@@ -5744,30 +5760,38 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func invalidateHandwritingReplace() {
         handwritingReplaceableText = nil
+        handwritingReplaceContext = nil
         guard let model = handwritingModel,
               model.sessionState.replaceable || model.sessionState.phase == .writing else { return }
         let outputs = model.onInvalidateReplace()
         applyHandwritingOutputs(outputs)
     }
 
-    /// Reuses the same `textDocumentProxy` check as `applyInlineCorrection` on post-change
-    /// (`textDidChange`/`selectionDidChange`) callbacks: late XPC echoes of our own commit or
-    /// replace still end with `expected` and have no selection, so `.replaceable` survives;
-    /// cursor movement, selection, or external App edits diverge and invalidate immediately.
+    /// Ends the replace state early in `textDidChange`/`selectionDidChange` only when the
+    /// host field clearly differs from the remembered post-commit snapshot; `nil` context
+    /// means "not known yet" so late echoes never cancel replacement prematurely.
     private func invalidateHandwritingReplaceIfHostDiverged() {
         guard let expected = handwritingReplaceableText, !expected.isEmpty,
               !wordCardModel.isOpen,
               keyboardView?.isEmojiSearching != true else { return }
         let proxy = textDocumentProxy
-        let diverged = (proxy.selectedText?.isEmpty == false)
-            || (proxy.documentContextBeforeInput.map { !$0.hasSuffix(expected) } ?? false)
-        if diverged {
+        let context = handwritingReplaceContext ?? KeyTaoHandwritingReplaceContext(
+            committedText: expected,
+            expectedBefore: expected,
+            expectedAfter: ""
+        )
+        if context.clearlyDivergedInCallback(
+            before: proxy.documentContextBeforeInput,
+            after: proxy.documentContextAfterInput,
+            selectedText: proxy.selectedText
+        ) {
             invalidateHandwritingReplace()
         }
     }
 
     private func resetHandwritingForContextChange() {
         handwritingReplaceableText = nil
+        handwritingReplaceContext = nil
         guard let model = handwritingModel else { return }
         handwritingBackspaceConsumedSession = false
         let outputs = model.onReset(discardPendingKeys: true)
@@ -6141,15 +6165,19 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             handwritingIdleUnloadWorkItem?.cancel()
             handwritingIdleUnloadWorkItem = nil
         case .updateCandidates(let candidates, let selectedIndex, let replaceable):
-            handwritingCandidates = candidates
-            handwritingSelectedIndex = selectedIndex
-            handwritingReplaceable = replaceable
-            if replaceable && candidates.indices.contains(selectedIndex) {
-                handwritingReplaceableText = candidates[selectedIndex].text
+            let effectiveCandidates = handwritingModel?.sessionState.candidates ?? candidates
+            let effectiveSelectedIndex = handwritingModel?.sessionState.selectedIndex ?? selectedIndex
+            let effectiveReplaceable = handwritingModel?.sessionState.replaceable ?? replaceable
+            handwritingCandidates = effectiveCandidates
+            handwritingSelectedIndex = effectiveSelectedIndex
+            handwritingReplaceable = effectiveReplaceable
+            if effectiveReplaceable && effectiveCandidates.indices.contains(effectiveSelectedIndex) {
+                handwritingReplaceableText = effectiveCandidates[effectiveSelectedIndex].text
             } else if handwritingModel?.sessionState.phase != .writing {
                 handwritingReplaceableText = nil
+                handwritingReplaceContext = nil
             }
-            keyboardView?.updateHandwritingHasCandidates(!candidates.isEmpty)
+            keyboardView?.updateHandwritingHasCandidates(!effectiveCandidates.isEmpty)
             updateKeyboardState()
         case .updatePadUIState(let state, let animateReadyFade):
             let info = handwritingModel?.modelInfo ?? .fallbackIPhone
@@ -6189,6 +6217,16 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         keyboardView?.clearClipboardSuggestion(consume: true)
         invalidatePredictionBeforeHostEdit()
+        if wordCardModel.isOpen || keyboardView?.isEmojiSearching == true {
+            handwritingReplaceContext = nil
+        } else {
+            let proxy = textDocumentProxy
+            handwritingReplaceContext = .afterCommit(
+                before: proxy.documentContextBeforeInput,
+                after: proxy.documentContextAfterInput,
+                committedText: text
+            )
+        }
         _ = insertHostText(text)
     }
 
@@ -6214,16 +6252,41 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             )
             return
         }
-        var synthetic = currentState.withoutTransientCommit()
-        synthetic.committed = text
-        synthetic.deleteBefore = deleteChars
-        synthetic.replaceOriginal = previousText
-        if deferHostActionIfPending({ [weak self] in
-            _ = self?.applyInlineCorrection(synthetic)
-        }) {
+        let performReplace: () -> Void = { [weak self] in
+            guard let self else { return }
+            let proxy = self.textDocumentProxy
+            let expected = self.handwritingReplaceContext ?? KeyTaoHandwritingReplaceContext(
+                committedText: previousText,
+                expectedBefore: previousText,
+                expectedAfter: ""
+            )
+            guard expected.matchesForReplace(
+                before: proxy.documentContextBeforeInput,
+                after: proxy.documentContextAfterInput,
+                selectedText: proxy.selectedText,
+                previousText: previousText
+            ) else {
+                self.invalidateHandwritingReplace()
+                return
+            }
+            var synthetic = self.currentState.withoutTransientCommit()
+            synthetic.committed = text
+            synthetic.deleteBefore = deleteChars
+            synthetic.replaceOriginal = previousText
+            if self.applyInlineCorrection(synthetic) {
+                self.handwritingReplaceContext = expected.updatedAfterReplace(
+                    previousText: previousText,
+                    replacement: text
+                )
+                self.handwritingReplaceableText = text
+            } else {
+                self.invalidateHandwritingReplace()
+            }
+        }
+        if deferHostActionIfPending(performReplace) {
             return
         }
-        _ = applyInlineCorrection(synthetic)
+        performReplace()
     }
 
 }

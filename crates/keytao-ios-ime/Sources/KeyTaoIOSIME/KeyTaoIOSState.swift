@@ -326,3 +326,109 @@ extension KeyTaoImeState {
         return try? JSONDecoder().decode(KeyTaoImeState.self, from: data)
     }
 }
+
+/// Snapshot of the host field immediately after a handwriting commit or replacement.
+/// Used to distinguish late host echoes of our own edit from foreign cursor moves or edits.
+public struct KeyTaoHandwritingReplaceContext: Equatable {
+    public let committedText: String
+    public let expectedBefore: String
+    public let expectedAfter: String
+
+    public init(committedText: String, expectedBefore: String, expectedAfter: String) {
+        self.committedText = committedText
+        self.expectedBefore = expectedBefore
+        self.expectedAfter = expectedAfter
+    }
+
+    public static func afterCommit(
+        before: String?,
+        after: String?,
+        committedText: String
+    ) -> KeyTaoHandwritingReplaceContext {
+        KeyTaoHandwritingReplaceContext(
+            committedText: committedText,
+            expectedBefore: (before ?? "") + committedText,
+            expectedAfter: after ?? ""
+        )
+    }
+
+    /// Strict field check when the user taps another candidate (the only moment text is deleted).
+    public func matchesForReplace(
+        before: String?,
+        after: String?,
+        selectedText: String?,
+        previousText: String
+    ) -> Bool {
+        guard selectedText?.isEmpty != false else { return false }
+        guard let actualBefore = before else { return false }
+        let targetText = previousText.isEmpty ? committedText : previousText
+        guard !targetText.isEmpty else { return false }
+        guard Self.beforeMatches(actual: actualBefore, expected: expectedBefore, committedText: targetText) else {
+            return false
+        }
+        return Self.afterMatches(actual: after ?? "", expected: expectedAfter)
+    }
+
+    /// Early invalidation check in `textDidChange` / `selectionDidChange`.
+    /// Ends replace state only on a clear difference; `nil` means "not known yet" and ends nothing.
+    public func clearlyDivergedInCallback(
+        before: String?,
+        after: String?,
+        selectedText: String?
+    ) -> Bool {
+        if selectedText?.isEmpty == false {
+            return true
+        }
+        if let actualBefore = before {
+            if !Self.beforeMatches(actual: actualBefore, expected: expectedBefore, committedText: committedText) {
+                return true
+            }
+            if let actualAfter = after {
+                if !Self.afterMatches(actual: actualAfter, expected: expectedAfter) {
+                    return true
+                }
+            } else if !expectedAfter.isEmpty {
+                return true
+            }
+        } else if let actualAfter = after {
+            if !Self.afterMatches(actual: actualAfter, expected: expectedAfter) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public func updatedAfterReplace(
+        previousText: String,
+        replacement: String
+    ) -> KeyTaoHandwritingReplaceContext {
+        let baseBefore: String
+        if !previousText.isEmpty, expectedBefore.hasSuffix(previousText) {
+            baseBefore = String(expectedBefore.dropLast(previousText.count)) + replacement
+        } else {
+            baseBefore = replacement
+        }
+        return KeyTaoHandwritingReplaceContext(
+            committedText: replacement,
+            expectedBefore: baseBefore,
+            expectedAfter: expectedAfter
+        )
+    }
+
+    private static func beforeMatches(actual: String, expected: String, committedText: String) -> Bool {
+        guard !committedText.isEmpty else { return false }
+        let suffixOverlap = expected.hasSuffix(actual) || actual.hasSuffix(expected)
+        guard suffixOverlap else { return false }
+        return actual.hasSuffix(committedText) && expected.hasSuffix(committedText)
+    }
+
+    private static func afterMatches(actual: String, expected: String) -> Bool {
+        if actual == expected {
+            return true
+        }
+        guard !actual.isEmpty && !expected.isEmpty else {
+            return false
+        }
+        return actual.hasPrefix(expected) || expected.hasPrefix(actual)
+    }
+}
