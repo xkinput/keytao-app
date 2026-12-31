@@ -172,7 +172,109 @@ class KeytaoHandwritingPadRendererTest {
                 "pale stroke visible against pad",
                 KeytaoColorMath.contrastRatio(colors.paleStroke, padEff) >= 1.18,
             )
+            assertTrue(
+                "pale stroke stays pale against pad",
+                KeytaoColorMath.contrastRatio(colors.paleStroke, padEff) <= 1.95,
+            )
+            val fg86 = colors.buttonGoForeground.copy(alpha = (255 * 0.86).toInt())
+            assertTrue(
+                "go button 0.86-alpha size text contrast >= 4.5",
+                KeytaoColorMath.contrastRatio(
+                    KeytaoColorMath.compositeOver(fg86, colors.buttonGoBackground),
+                    colors.buttonGoBackground,
+                ) >= 4.5,
+            )
+            assertTrue(
+                "cancel X contrast >= 3.0 on unfilled bar",
+                KeytaoColorMath.contrastRatio(colors.buttonRunCancel, colors.buttonRunBackground) >= 3.0,
+            )
+            assertTrue(
+                "cancel X contrast >= 3.0 on filled bar",
+                KeytaoColorMath.contrastRatio(colors.buttonRunCancel, colors.buttonRunFill) >= 3.0,
+            )
         }
+    }
+
+    @Test
+    fun `mf7 keeps white on blue themes by darkening background, keeps passing accents untouched, and softens dark fn pale strokes`() {
+        val white = KeytaoRgba(255, 255, 255, 255)
+
+        // macOS blue (#007AFF) with white preferred fg -> keeps white, darkens blue until primary & 0.86 size >= 4.5
+        val macos = resolveHandwritingPadColors(
+            isDark = false,
+            effectiveKeyboardBackground = KeytaoRgba(236, 236, 238, 255),
+            keyBackground = white,
+            keyBorder = KeytaoRgba(210, 210, 214, 255),
+            panelBorder = KeytaoRgba(210, 210, 214, 255),
+            keyForeground = KeytaoRgba(0, 0, 0, 255),
+            fnBackground = KeytaoRgba(209, 212, 218, 255),
+            fnBorder = KeytaoRgba(184, 188, 196, 255),
+            accentColor = KeytaoRgba(0, 122, 255, 255),
+            accentForeground = white,
+            mutedForeground = KeytaoRgba(110, 110, 115, 255),
+        )
+        assertEquals("white text stays white on macOS blue", white, macos.buttonGoForeground)
+        assertTrue("macOS blue darkened for contrast", macos.buttonGoBackground.blue < 255)
+        assertTrue(KeytaoColorMath.contrastRatio(macos.buttonGoForeground, macos.buttonGoBackground) >= 4.5)
+        assertTrue(
+            KeytaoColorMath.contrastRatio(
+                KeytaoColorMath.compositeOver(white.copy(alpha = 219), macos.buttonGoBackground),
+                macos.buttonGoBackground,
+            ) >= 4.5,
+        )
+
+        // GNOME blue (#3584E4) dark -> keeps white, darkens blue, cancel X >= 3.0 on both empty & filled bar
+        val gnomeDark = resolveHandwritingPadColors(
+            isDark = true,
+            effectiveKeyboardBackground = KeytaoRgba(36, 36, 38, 255),
+            keyBackground = KeytaoRgba(87, 87, 90, 255),
+            keyBorder = KeytaoRgba(106, 106, 110, 255),
+            panelBorder = KeytaoRgba(106, 106, 110, 255),
+            keyForeground = white,
+            fnBackground = KeytaoRgba(70, 70, 74, 255),
+            fnBorder = KeytaoRgba(118, 118, 122, 255),
+            accentColor = KeytaoRgba(53, 132, 228, 255),
+            accentForeground = white,
+            mutedForeground = KeytaoRgba(168, 168, 174, 255),
+        )
+        assertEquals("white text stays white on GNOME blue", white, gnomeDark.buttonGoForeground)
+        assertTrue(KeytaoColorMath.contrastRatio(gnomeDark.buttonRunCancel, gnomeDark.buttonRunBackground) >= 3.0)
+        assertTrue(KeytaoColorMath.contrastRatio(gnomeDark.buttonRunCancel, gnomeDark.buttonRunFill) >= 3.0)
+
+        // Passing accent (sky-light #1F62C4 + white) stays untouched
+        val skyAccent = KeytaoRgba(31, 98, 196, 255)
+        val sky = resolveHandwritingPadColors(
+            isDark = false,
+            effectiveKeyboardBackground = KeytaoRgba(210, 228, 248, 255),
+            keyBackground = KeytaoRgba(248, 252, 255, 255),
+            keyBorder = KeytaoRgba(185, 210, 240, 255),
+            panelBorder = KeytaoRgba(185, 210, 240, 255),
+            keyForeground = KeytaoRgba(14, 46, 92, 255),
+            fnBackground = KeytaoRgba(214, 232, 252, 255),
+            fnBorder = KeytaoRgba(160, 196, 238, 255),
+            accentColor = skyAccent,
+            accentForeground = white,
+            mutedForeground = KeytaoRgba(70, 96, 132, 255),
+        )
+        assertEquals("already passing accent stays untouched", skyAccent, sky.buttonGoBackground)
+
+        // keycap-light: dark teal fnBackground (#3B5B66) on cream pad (#F7F1E3) must produce a pale ghost stroke
+        val creamPad = KeytaoRgba(247, 241, 227, 255)
+        val keycap = resolveHandwritingPadColors(
+            isDark = false,
+            effectiveKeyboardBackground = KeytaoRgba(225, 217, 200, 255),
+            keyBackground = creamPad,
+            keyBorder = KeytaoRgba(210, 195, 175, 255),
+            panelBorder = KeytaoRgba(210, 195, 175, 255),
+            keyForeground = KeytaoRgba(45, 38, 32, 255),
+            fnBackground = KeytaoRgba(59, 91, 102, 255),
+            fnBorder = KeytaoRgba(226, 162, 132, 255),
+            accentColor = KeytaoRgba(194, 72, 21, 255),
+            accentForeground = white,
+            mutedForeground = KeytaoRgba(110, 98, 86, 255),
+        )
+        val paleRatio = KeytaoColorMath.contrastRatio(keycap.paleStroke, creamPad)
+        assertTrue("keycap-light pale stroke must be visible (>= 1.20) and pale (<= 1.85), got $paleRatio", paleRatio in 1.20..1.85)
     }
 
     @Test
