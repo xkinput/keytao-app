@@ -1766,42 +1766,167 @@ pub struct BatchAddUserWordsResult {
     pub added_entries: Vec<UserWord>,
 }
 
-/// Parses Rime dict text (`word\tcode[\tweight]` or whitespace-separated fallback),
-/// skipping an optional YAML header (`---` ... `...`), blank lines, and `#` comments.
-pub fn parse_rime_dict_text(text: &str) -> (Vec<(String, String, Option<String>)>, Vec<String>) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedRimeDict {
+    pub entries: Vec<(String, String, Option<String>)>,
+    pub invalid_lines: Vec<String>,
+    pub invalid_count: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DictColumnLayout {
+    text: usize,
+    code: usize,
+    weight: Option<usize>,
+    total: usize,
+}
+
+impl DictColumnLayout {
+    fn default_layout() -> Self {
+        Self {
+            text: 0,
+            code: 1,
+            weight: Some(2),
+            total: 3,
+        }
+    }
+
+    fn from_header(yaml: &serde_yaml::Value) -> Result<Self, CoreError> {
+        let Some(columns_value) = yaml.get("columns") else {
+            return Ok(Self::default_layout());
+        };
+        let items = columns_value
+            .as_sequence()
+            .ok_or_else(|| CoreError::Other("词库表头 columns 必须为列名列表".into()))?;
+        let mut names = Vec::with_capacity(items.len());
+        for item in items {
+            let name = item.as_str().ok_or_else(|| {
+                CoreError::Other("词库表头 columns 中的列名必须为字符串".into())
+            })?;
+            names.push(name);
+        }
+        let text = names.iter().position(|&name| name == "text");
+        let code = names.iter().position(|&name| name == "code");
+        let (text, code) = match (text, code) {
+            (Some(text), Some(code)) => (text, code),
+            (None, None) => {
+                return Err(CoreError::Other(
+                    "词库表头 columns 缺少 text 和 code 列，无法导入".into(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(CoreError::Other(
+                    "词库表头 columns 缺少 text 列，无法导入".into(),
+                ));
+            }
+            (Some(_), None) => {
+                return Err(CoreError::Other(
+                    "词库表头 columns 缺少 code 列，无法导入".into(),
+                ));
+            }
+        };
+        let weight = names.iter().position(|&name| name == "weight");
+        Ok(Self {
+            text,
+            code,
+            weight,
+            total: names.len(),
+        })
+    }
+
+    fn required_columns(self) -> usize {
+        self.text.max(self.code) + 1
+    }
+}
+
+fn is_rime_header_mapping(yaml: &serde_yaml::Value) -> bool {
+    yaml.as_mapping().is_some_and(|map| {
+        ["name", "version", "sort", "columns"]
+            .iter()
+            .any(|key| map.contains_key(serde_yaml::Value::String((*key).into())))
+    })
+}
+
+fn parse_rime_dict_header(lines: &[&str]) -> Result<(DictColumnLayout, usize), CoreError> {
+    let Some(first_content) = lines.iter().position(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('#')
+    }) else {
+        return Ok((DictColumnLayout::default_layout(), 0));
+    };
+
+    if lines[first_content].trim() == "---" {
+        let Some(rel_end) = lines[first_content + 1..]
+            .iter()
+            .position(|line| line.trim() == "...")
+        else {
+            return Err(CoreError::Other("词库表头缺少结束标记 ...".into()));
+        };
+        let end = first_content + 1 + rel_end;
+        let header_text = lines[first_content..end].join("\n");
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&header_text)
+            .map_err(|error| CoreError::Other(format!("词库表头 YAML 格式无效：{error}")))?;
+        if !yaml.is_null() && !yaml.is_mapping() {
+            return Err(CoreError::Other("词库表头 YAML 格式无效".into()));
+        }
+        return Ok((DictColumnLayout::from_header(&yaml)?, end + 1));
+    }
+
+    if let Some(rel_end) = lines[first_content..]
+        .iter()
+        .position(|line| line.trim() == "...")
+    {
+        let end = first_content + rel_end;
+        if end > first_content {
+            let header_text = lines[first_content..end].join("\n");
+            if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(&header_text)
+                && is_rime_header_mapping(&yaml)
+            {
+                return Ok((DictColumnLayout::from_header(&yaml)?, end + 1));
+            }
+        }
+    }
+
+    Ok((DictColumnLayout::default_layout(), 0))
+}
+
+/// Parses Rime dict text using the column order from an optional YAML header
+/// (with or without leading `---`, terminated by `...`), defaulting to
+/// `text, code, weight`. Respects blank lines, `#` comments, `# no comment`,
+/// tab-separated rows, and the whitespace-separated fallback.
+pub fn parse_rime_dict_text(text: &str) -> Result<ParsedRimeDict, CoreError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let raw_lines: Vec<&str> = text
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    let (layout, data_start) = parse_rime_dict_header(&raw_lines)?;
+    let required_cols = layout.required_columns();
+
     let mut entries = Vec::new();
-    let mut invalid = Vec::new();
-    let mut lines = text.strip_prefix('\u{feff}').unwrap_or(text).lines().enumerate().peekable();
-    let mut in_yaml_header = false;
-    let mut saw_content = false;
-    while let Some((index, raw_line)) = lines.next() {
-        let line = raw_line.trim_end_matches('\r');
+    let mut invalid_lines = Vec::new();
+    let mut invalid_count = 0usize;
+    let mut comments = true;
+
+    for (index, &line) in raw_lines.iter().enumerate().skip(data_start) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if !saw_content && trimmed == "---" {
-            in_yaml_header = true;
-            saw_content = true;
-            continue;
-        }
-        if in_yaml_header {
-            if trimmed == "..." {
-                in_yaml_header = false;
+        if comments && trimmed.starts_with('#') {
+            if trimmed == "# no comment" {
+                comments = false;
             }
             continue;
         }
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        saw_content = true;
         let parsed = if line.contains('\t') {
             let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() >= 2 {
-                let word = parts[0].trim();
-                let code = parts[1].trim();
-                let weight = parts
-                    .get(2)
+            if parts.len() >= required_cols {
+                let word = parts[layout.text].trim();
+                let code = parts[layout.code].trim();
+                let weight = layout
+                    .weight
+                    .and_then(|col| parts.get(col))
                     .map(|value| value.trim())
                     .filter(|value| !value.is_empty())
                     .map(str::to_owned);
@@ -1811,9 +1936,15 @@ pub fn parse_rime_dict_text(text: &str) -> (Vec<(String, String, Option<String>)
             }
         } else {
             let parts: Vec<&str> = trimmed.split_whitespace().collect();
-            if parts.len() >= 2 && parts.len() <= 3 {
-                let weight = parts.get(2).map(|value| (*value).to_owned());
-                Some((parts[0].to_owned(), parts[1].to_owned(), weight))
+            if parts.len() >= required_cols && parts.len() <= layout.total {
+                let word = parts[layout.text];
+                let code = parts[layout.code];
+                let weight = layout
+                    .weight
+                    .and_then(|col| parts.get(col))
+                    .filter(|value| !value.is_empty())
+                    .map(|value| (*value).to_owned());
+                Some((word.to_owned(), code.to_owned(), weight))
             } else {
                 None
             }
@@ -1825,13 +1956,18 @@ pub fn parse_rime_dict_text(text: &str) -> (Vec<(String, String, Option<String>)
                 entries.push((word, code, weight));
             }
             _ => {
-                if invalid.len() < 20 {
-                    invalid.push(format!("第 {} 行：{}", index + 1, trimmed));
+                invalid_count += 1;
+                if invalid_lines.len() < 20 {
+                    invalid_lines.push(format!("第 {} 行：{}", index + 1, trimmed));
                 }
             }
         }
     }
-    (entries, invalid)
+    Ok(ParsedRimeDict {
+        entries,
+        invalid_lines,
+        invalid_count,
+    })
 }
 
 pub fn add_user_words_batch(
@@ -1840,7 +1976,11 @@ pub fn add_user_words_batch(
     root: &Path,
     text: &str,
 ) -> Result<BatchAddUserWordsResult, CoreError> {
-    let (parsed, invalid_lines) = parse_rime_dict_text(text);
+    let ParsedRimeDict {
+        entries: parsed,
+        invalid_lines,
+        ..
+    } = parse_rime_dict_text(text)?;
     if parsed.is_empty() {
         return Err(CoreError::Other(if invalid_lines.is_empty() {
             "未识别到可添加的词条，请按「词组<Tab>编码[<Tab>权重]」格式输入".into()
@@ -3735,7 +3875,9 @@ mod tests {
         );
 
         let text = "\u{feff}---\nname: import_sample\nversion: \"1\"\n...\n\n# comment line\n语句流\tyjlu\t100\n键道输入\tjdsr\n双拼加词 spjc 50\n语句流\tyjlu\nbad_only_one_token\n";
-        let (parsed, invalid) = parse_rime_dict_text(text);
+        let parsed_doc = parse_rime_dict_text(text).unwrap();
+        let parsed = &parsed_doc.entries;
+        let invalid = &parsed_doc.invalid_lines;
         assert_eq!(parsed.len(), 4);
         assert_eq!(
             parsed[0],
@@ -3747,6 +3889,7 @@ mod tests {
             ("双拼加词".into(), "spjc".into(), Some("50".into()))
         );
         assert_eq!(invalid.len(), 1);
+        assert_eq!(parsed_doc.invalid_count, 1);
 
         let first = add_user_words_batch(&core, "keytao", dir.path(), text).unwrap();
         assert_eq!(first.added_count, 3);
@@ -3764,6 +3907,195 @@ mod tests {
         assert_eq!(listed[0].weight.as_deref(), Some("100"));
         assert_eq!(listed[2].word, "双拼加词");
         assert_eq!(listed[2].weight.as_deref(), Some("50"));
+    }
+
+    #[test]
+    fn parse_rime_dict_text_respects_code_text_columns() {
+        let text = "---\nname: reversed\ncolumns:\n  - code\n  - text\n...\nyjlu\t语句流\njdsr 键道输入\n";
+        let parsed = parse_rime_dict_text(text).unwrap();
+        assert!(parsed.invalid_lines.is_empty(), "{:?}", parsed.invalid_lines);
+        assert_eq!(parsed.invalid_count, 0);
+        assert_eq!(
+            parsed.entries,
+            vec![
+                ("语句流".into(), "yjlu".into(), None),
+                ("键道输入".into(), "jdsr".into(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_rime_dict_text_respects_text_weight_code_columns() {
+        let text = "---\nname: weighted\ncolumns: [text, weight, code]\n...\n语句流\t100\tyjlu\n键道输入\t\tjdsr\n双拼加词 50 spjc\n";
+        let parsed = parse_rime_dict_text(text).unwrap();
+        assert!(parsed.invalid_lines.is_empty(), "{:?}", parsed.invalid_lines);
+        assert_eq!(
+            parsed.entries,
+            vec![
+                ("语句流".into(), "yjlu".into(), Some("100".into())),
+                ("键道输入".into(), "jdsr".into(), None),
+                ("双拼加词".into(), "spjc".into(), Some("50".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_rime_dict_text_skips_stem_and_unknown_columns() {
+        let text = "---\nname: extra\ncolumns: [note, text, stem, code, weight]\n...\nignored\t语句流\tst\tyjlu\t9\nignored 键道输入 st jdsr\n";
+        let parsed = parse_rime_dict_text(text).unwrap();
+        assert!(parsed.invalid_lines.is_empty(), "{:?}", parsed.invalid_lines);
+        assert_eq!(
+            parsed.entries,
+            vec![
+                ("语句流".into(), "yjlu".into(), Some("9".into())),
+                ("键道输入".into(), "jdsr".into(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_rime_dict_text_supports_header_without_leading_dashes() {
+        let text = "# Rime dictionary\n\nname: no_dashes\ncolumns: [code, text]\n...\nyjlu\t语句流\n";
+        let parsed = parse_rime_dict_text(text).unwrap();
+        assert!(parsed.invalid_lines.is_empty(), "{:?}", parsed.invalid_lines);
+        assert_eq!(parsed.entries, vec![("语句流".into(), "yjlu".into(), None)]);
+    }
+
+    #[test]
+    fn parse_rime_dict_text_handles_bom_and_crlf() {
+        let text = "\u{feff}# heading\r\n---\r\nname: crlf_sample\r\ncolumns:\r\n  - code\r\n  - text\r\n  - weight\r\n...\r\nyjlu\t语句流\t42\r\nbad_only_one\r\n";
+        let parsed = parse_rime_dict_text(text).unwrap();
+        assert_eq!(
+            parsed.entries,
+            vec![("语句流".into(), "yjlu".into(), Some("42".into()))]
+        );
+        assert_eq!(parsed.invalid_lines, vec!["第 10 行：bad_only_one".to_string()]);
+        assert_eq!(parsed.invalid_count, 1);
+    }
+
+    #[test]
+    fn parse_rime_dict_text_keeps_plain_list_containing_dots_line() {
+        let text = "语句流\tyjlu\n键道输入\tjdsr\n...\n双拼加词\tspjc\n";
+        let parsed = parse_rime_dict_text(text).unwrap();
+        assert_eq!(
+            parsed.entries,
+            vec![
+                ("语句流".into(), "yjlu".into(), None),
+                ("键道输入".into(), "jdsr".into(), None),
+                ("双拼加词".into(), "spjc".into(), None),
+            ]
+        );
+        assert_eq!(parsed.invalid_lines, vec!["第 3 行：...".to_string()]);
+        assert_eq!(parsed.invalid_count, 1);
+
+        let unrelated_mapping = "foo: bar\n...\n双拼加词\tspjc\n";
+        let parsed_unrelated = parse_rime_dict_text(unrelated_mapping).unwrap();
+        assert_eq!(
+            parsed_unrelated.entries,
+            vec![
+                ("foo:".into(), "bar".into(), None),
+                ("双拼加词".into(), "spjc".into(), None),
+            ]
+        );
+        assert_eq!(parsed_unrelated.invalid_lines, vec!["第 2 行：...".to_string()]);
+    }
+
+    #[test]
+    fn parse_rime_dict_text_handles_comments_and_no_comment_directive() {
+        let text = "---\nname: sym\n...\n# skipped\n#\tskipped_before\n# no comment\n#井号\tjh\n#标签 bq 5\n";
+        let parsed = parse_rime_dict_text(text).unwrap();
+        assert!(parsed.invalid_lines.is_empty(), "{:?}", parsed.invalid_lines);
+        assert_eq!(
+            parsed.entries,
+            vec![
+                ("#井号".into(), "jh".into(), None),
+                ("#标签".into(), "bq".into(), Some("5".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_rime_dict_text_rejects_columns_missing_text_or_code_and_imports_nothing() {
+        let (dir, core) = fixture();
+        package(
+            &core,
+            "keytao",
+            &[
+                (
+                    "keytao.schema.yaml",
+                    "schema:\n  schema_id: keytao\ntranslator:\n  dictionary: keytao.extended\n",
+                ),
+                (
+                    "keytao.extended.dict.yaml",
+                    "---\nname: keytao.extended\nimport_tables:\n  - keytao.user\n...\n",
+                ),
+                ("keytao.user.dict.yaml", "---\nname: keytao.user\n...\n"),
+            ],
+        );
+
+        let no_code = "---\nname: missing_code\ncolumns: [text, weight]\n...\n语句流\t10\n";
+        let err = add_user_words_batch(&core, "keytao", dir.path(), no_code).unwrap_err();
+        assert!(err.to_string().contains("code"), "{err}");
+        assert!(!dir.path().join("keytao.user.dict.yaml").exists());
+        assert!(list_user_words(&core, "keytao", dir.path()).unwrap().is_empty());
+
+        let no_text = "name: missing_text\ncolumns: [code, weight]\n...\nyjlu\t10\n";
+        let err = parse_rime_dict_text(no_text).unwrap_err();
+        assert!(err.to_string().contains("text"), "{err}");
+
+        let unclosed = "---\nname: unclosed\ncolumns: [code, text]\nyjlu\t语句流\n";
+        let err = parse_rime_dict_text(unclosed).unwrap_err();
+        assert!(err.to_string().contains("..."), "{err}");
+    }
+
+    #[test]
+    fn parse_rime_dict_text_counts_all_invalid_lines_beyond_sample_cap() {
+        let mut text = String::from("语句流\tyjlu\n");
+        for i in 0..25 {
+            text.push_str(&format!("bad_{i}\n"));
+        }
+        let parsed = parse_rime_dict_text(&text).unwrap();
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.invalid_count, 25);
+        assert_eq!(parsed.invalid_lines.len(), 20);
+        assert_eq!(parsed.invalid_lines[0], "第 2 行：bad_0");
+        assert_eq!(parsed.invalid_lines[19], "第 21 行：bad_19");
+    }
+
+    #[test]
+    fn batch_import_with_code_text_columns_writes_right_word_and_code() {
+        let (dir, core) = fixture();
+        package(
+            &core,
+            "keytao",
+            &[
+                (
+                    "keytao.schema.yaml",
+                    "schema:\n  schema_id: keytao\ntranslator:\n  dictionary: keytao.extended\n",
+                ),
+                (
+                    "keytao.extended.dict.yaml",
+                    "---\nname: keytao.extended\nimport_tables:\n  - keytao.user\n...\n",
+                ),
+                ("keytao.user.dict.yaml", "---\nname: keytao.user\n...\n"),
+            ],
+        );
+
+        let text = "name: reversed\ncolumns: [code, text]\n...\nyjlu\t语句流\njdsr\t键道输入\n";
+        let res = add_user_words_batch(&core, "keytao", dir.path(), text).unwrap();
+        assert_eq!(res.added_count, 2);
+        assert!(res.invalid_lines.is_empty(), "{:?}", res.invalid_lines);
+
+        let listed = list_user_words(&core, "keytao", dir.path()).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].word, "语句流");
+        assert_eq!(listed[0].code, "yjlu");
+        assert_eq!(listed[1].word, "键道输入");
+        assert_eq!(listed[1].code, "jdsr");
+
+        let raw = fs::read_to_string(dir.path().join("keytao.user.dict.yaml")).unwrap();
+        assert!(raw.contains("语句流\tyjlu"), "{raw}");
+        assert!(raw.contains("键道输入\tjdsr"), "{raw}");
     }
 
     #[test]
