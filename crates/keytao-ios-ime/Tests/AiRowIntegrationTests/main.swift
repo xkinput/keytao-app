@@ -1401,6 +1401,100 @@ func test14_InputHabitsFullFlowAndMemory() {
     expect(aiBar.isHidden, "T14: English mode hides habit row")
 }
 
+// MARK: - Test 15: Word Card Code Suggest Controller Wiring
+
+func test15_WordCardCodeSuggestWiring() {
+    let vc = makeController()
+    var fetchedWords: [String] = []
+    var cancelCount = 0
+    var pendingCompletion: ((KeyTaoWordCodeSuggestResponse?) -> Void)?
+
+    vc.wordCardSuggestDebounceMsOverrideForTesting = 20
+    vc.wordCardSuggestFetcherForTesting = { word, completion in
+        fetchedWords.append(word)
+        pendingCompletion = completion
+        return {
+            cancelCount += 1
+        }
+    }
+
+    let fxkResponse = KeyTaoWordCodeSuggestResponse(
+        suggestion: "fxko",
+        codes: [
+            KeyTaoWordCodeEntry(code: "fxk", takenBy: "复选框"),
+            KeyTaoWordCodeEntry(code: "fxko", takenBy: nil),
+            KeyTaoWordCodeEntry(code: "fxkoo", takenBy: nil),
+        ]
+    )
+
+    // 1. Non-keytao6 scheme: no request, no chip row slot.
+    vc.openWordCardForTesting(word: "方案库", code: "", packageKey: "wanxiang")
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    expect(fetchedWords.isEmpty, "T15: non-keytao6 must make zero suggest requests, got \(fetchedWords)")
+    expect(!vc.wordCardShowsSuggestRowSlotForTesting, "T15: non-keytao6 must not reserve chip row slot")
+    vc.viewWillDisappear(false)
+    vc.viewWillAppear(false)
+
+    // 2. 键道6 with prefilled word opens -> immediate fetch (0 ms), no debounce wait needed.
+    vc.openWordCardForTesting(word: "方案库", code: "", packageKey: "builtin/keytao")
+    expect(vc.wordCardShowsSuggestRowSlotForTesting, "T15: keytao6 reserves chip row slot")
+    expect(fetchedWords == ["方案库"], "T15: prefilled word fetches immediately, got \(fetchedWords)")
+    pendingCompletion?(fxkResponse)
+    expect(vc.wordCardCodeForTesting == "fxko", "T15: auto-fills first free code fxko")
+    expect(vc.wordCardIsCodeSuggestionSelectedForTesting, "T15: auto-filled suggestion is selected")
+    expect(vc.wordCardSuggestedCodesForTesting.map(\.code) == ["fxko", "fxkoo", "fxk"], "T15: chips ordered free-first then taken")
+
+    // 3. Tapping a chip puts its code in field (including taken code).
+    vc.selectWordCardSuggestedCodeForTesting("fxk")
+    expect(vc.wordCardCodeForTesting == "fxk", "T15: tapping taken chip sets code to fxk")
+    expect(!vc.wordCardIsCodeSuggestionSelectedForTesting, "T15: chip tap clears auto-selected mark")
+
+    // 4. Deleting user-chosen code to empty restores suggestion.
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.backspace, value: nil, fallbackValue: nil))
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.backspace, value: nil, fallbackValue: nil))
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.backspace, value: nil, fallbackValue: nil))
+    expect(vc.wordCardCodeForTesting == "fxko" && vc.wordCardIsCodeSuggestionSelectedForTesting,
+           "T15: emptying code restores suggestion fxko, got '\(vc.wordCardCodeForTesting)'")
+
+    // 5. Typing replaces selected suggestion.
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.input, value: "z", fallbackValue: "z"))
+    expect(vc.wordCardCodeForTesting == "z" && !vc.wordCardIsCodeSuggestionSelectedForTesting,
+           "T15: typing replaces selected suggestion with 'z', got '\(vc.wordCardCodeForTesting)'")
+
+    // 6. Changing word debounces and in-card cache serves same word again without refetch.
+    vc.selectWordCardFieldForTesting(.word)
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.backspace, value: nil, fallbackValue: nil)) // 方案
+    expect(fetchedWords.count == 1, "T15: word change waits for debounce before fetching")
+    vc.insertHostTextForTesting("库") // back to 方案库 (cached!)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    expect(fetchedWords.count == 1, "T15: returning to cached word 方案库 must not refetch, got \(fetchedWords)")
+    expect(vc.wordCardCodeForTesting == "z", "T15: user-typed 'z' still preserved when cache restores chips")
+    expect(vc.wordCardSuggestedCodesForTesting.map(\.code) == ["fxko", "fxkoo", "fxk"], "T15: cached chips restored")
+
+    // 7. New uncached word triggers debounced fetch, and viewWillDisappear cancels in-flight request!
+    vc.insertHostTextForTesting("房") // 方案库房
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    expect(fetchedWords == ["方案库", "方案库房"], "T15: debounced fetch fires for 方案库房, got \(fetchedWords)")
+    let cancelsBeforeHide = cancelCount
+    let staleCompletion = pendingCompletion
+    vc.viewWillDisappear(false)
+    expect(cancelCount > cancelsBeforeHide, "T15: viewWillDisappear must cancel in-flight suggest request")
+    expect(!vc.isWordCardOpenForTesting, "T15: viewWillDisappear closes word card")
+    staleCompletion?(fxkResponse)
+    expect(!vc.isWordCardOpenForTesting && vc.wordCardCodeForTesting.isEmpty, "T15: late callback after hide is ignored")
+    vc.viewWillAppear(false)
+
+    // 8. Private field blocks card & sends zero requests.
+    let countBeforePrivate = fetchedWords.count
+    vc.mockProxy.mockSecure = true
+    vc.applyHostTraitsForTesting()
+    vc.openWordCardForTesting(word: "高铁站", code: "", packageKey: "builtin/keytao")
+    expect(!vc.isWordCardOpenForTesting, "T15: private field blocks word card")
+    expect(fetchedWords.count == countBeforePrivate, "T15: private field makes zero suggest requests")
+    vc.mockProxy.mockSecure = false
+    vc.applyHostTraitsForTesting()
+}
+
 let benchOnly = CommandLine.arguments.contains("--bench")
 if benchOnly {
     runPerfBenchmark()
@@ -1418,6 +1512,7 @@ if benchOnly {
     test12_Small1To5Regressions()
     test13_WordCardFinishesEmbeddedHostText()
     test14_InputHabitsFullFlowAndMemory()
+    test15_WordCardCodeSuggestWiring()
     testStartupOrderAndPasswordToggle()
     testDigitNeverCommitsUnlabeledAi()
     runPerfBenchmark()
