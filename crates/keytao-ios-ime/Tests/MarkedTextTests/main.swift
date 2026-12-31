@@ -425,6 +425,10 @@ final class MarkedTextHarness {
     func currentDocumentIdentifier() -> UUID? { document }
     func isOwnExtensionHost(_ notification: Notification) -> Bool { true }
     func performVoiceLeave(event: KeyTaoVoiceLeaveEvent, flushLog: Bool) {}
+    func handleHandwritingHostLeave(event: KeyTaoVoiceLeaveEvent) {}
+    func invalidateHandwritingReplace() {}
+    func resetHandwritingForContextChange() {}
+    func handwritingOverlaidState(from state: KeyTaoImeState) -> KeyTaoImeState { state }
     func closeAiPanel() {}
     func releaseMemoryIfNeeded() {}
     var resetClipboardStateCount = 0

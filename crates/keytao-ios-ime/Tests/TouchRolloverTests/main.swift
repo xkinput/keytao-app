@@ -360,6 +360,7 @@ final class ContextResetHarness {
     var editRedoStack: [Int] = []
     func closeAiPanel() {}
     func closeWordCard(clearComposition: Bool = true) {}
+    func resetHandwritingForContextChange() {}
     var doubleSpacePeriodTracker = ContextResetTracker()
     var lastCommittedText: String?
     var textDocumentProxy = 0
