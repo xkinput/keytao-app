@@ -43,6 +43,7 @@ class KeytaoHandwritingModelTest {
         var loadCallCount = 0
         var unloadCallCount = 0
         var cancelDownloadCount = 0
+        var recognitionResultCallCount = 0
         val deletedFiles = mutableListOf<String>()
         var loadFileResult = true
         var statusResult = HandwritingModelStatus(state = HandwritingModelState.MISSING)
@@ -247,6 +248,7 @@ class KeytaoHandwritingModelTest {
             candidatesJson: String,
             elapsedMs: Int,
         ): String {
+            recognitionResultCallCount++
             val s = sessions[session] ?: return idleJson()
             if (candidatesJson.contains("\"cancelled\":true")) {
                 return toJson(s, stale = true)
@@ -913,8 +915,10 @@ class KeytaoHandwritingModelTest {
         assertEquals(2000L, host.timerDelay)
         val gen = host.recognizeRequests.last()
 
-        // Cancelled answer is silently dropped
+        // Cancelled answer is silently dropped and NEVER passed to sessionRecognitionResult
+        val callsBefore = native.recognitionResultCallCount
         ctrl.onRecognitionFinished(recognizeJson(gen, "错" to 0.9f, cancelled = true))
+        assertEquals(callsBefore, native.recognitionResultCallCount)
         assertEquals("", host.editor.toString())
 
         // Real answer arrives -> commits candidate 0, clears strokes, then replays comma and space in exact FIFO order
