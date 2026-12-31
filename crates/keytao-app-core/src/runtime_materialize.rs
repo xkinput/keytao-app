@@ -4837,7 +4837,7 @@ speller:
                 mutate: |e| {
                     e.sources.insert(
                         "demo.dict.yaml".into(),
-                        "---\nname: demo\nversion: '2'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n甲乙\tcs\t100\n"
+                        "---\nname: demo\nversion: '2'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n甲乙\tcs\t100\n丁\tw\t1\n戊\tx\t1\n己\ty\t1\n"
                             .as_bytes()
                             .to_vec(),
                     );
@@ -5236,7 +5236,7 @@ speller:
             );
             sources.insert(
                 "demo.dict.yaml".into(),
-                "---\nname: demo\nversion: '1'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n甲乙\tcs\t100\n"
+                "---\nname: demo\nversion: '1'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n甲乙\tcs\t100\n丁\tw\t1\n戊\tx\t1\n己\ty\t1\n"
                     .as_bytes()
                     .to_vec(),
             );

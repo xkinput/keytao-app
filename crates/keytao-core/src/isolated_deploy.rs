@@ -3591,6 +3591,8 @@ mod tests {
         );
     }
 
+    // Four words, not one: librime 1.19 `Table::OnBuildFinish` keeps using `metadata_` after the
+    // table file had to grow, which a one-word dictionary triggers. Linux then crashes.
     fn write_minimal_package_fixture(root: &Path, shared: &Path, key: &str, word: &str) -> RuntimeDirs {
         fs::create_dir_all(shared).unwrap();
         let rt = RuntimeDirs::isolated_user_data_dir(root, key).unwrap();
@@ -3613,7 +3615,7 @@ mod tests {
         fs::write(
             rt.join("demo.dict.yaml"),
             format!(
-                "---\nname: demo\nversion: '1'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n{word}\tcs\t100\n"
+                "---\nname: demo\nversion: '1'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n{word}\tcs\t100\n丁\tw\t1\n戊\tx\t1\n己\ty\t1\n"
             ),
         )
         .unwrap();
@@ -3833,7 +3835,7 @@ mod tests {
         let dict_path = dirs.user_data_dir.join("demo.dict.yaml");
         fs::write(
             &dict_path,
-            "---\nname: demo\nversion: '1'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n时钟二\tcs\t100\n",
+            "---\nname: demo\nversion: '1'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n时钟二\tcs\t100\n丁\tw\t1\n戊\tx\t1\n己\ty\t1\n",
         )
         .unwrap();
         let future = SystemTime::now() + std::time::Duration::from_secs(600);
