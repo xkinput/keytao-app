@@ -16,46 +16,16 @@ const RELEASES: &str = "https://github.com/xkinput/keytao-app/releases";
 const RELEASE_TAG: &str = "https://github.com/xkinput/keytao-app/releases/tag/";
 
 fn parse_version(tag: &str) -> Option<Version> {
-    let trimmed = tag
-        .strip_prefix("exact-v")
-        .or_else(|| tag.strip_prefix('v'))
-        .unwrap_or(tag);
+    if tag.starts_with("exact-") {
+        return None;
+    }
+    let trimmed = tag.strip_prefix('v').unwrap_or(tag);
     Version::parse(trimmed).ok()
-}
-
-pub fn update_runtime(core: &Core) -> AppRuntime {
-    let state = core.lock_state();
-    let stored = match core.runtime() {
-        AppRuntime::Flutter => state.app_update_runtime.as_deref(),
-        AppRuntime::Exact => state.exact_update_runtime.as_deref(),
-    };
-    stored
-        .and_then(AppRuntime::from_str_opt)
-        .unwrap_or_else(|| core.runtime())
-}
-
-pub fn update_runtime_str(core: &Core) -> &'static str {
-    update_runtime(core).as_str()
-}
-
-pub async fn set_app_update_runtime(core: &Core, runtime: &str) -> Result<(), CoreError> {
-    let parsed = AppRuntime::from_str_opt(runtime)
-        .ok_or_else(|| CoreError::Other(format!("不支持的更新架构渠道：{runtime}")))?;
-    let _package = core.app_update_package.lock().await;
-    let host = core.runtime();
-    core.update_state(|state| match host {
-        AppRuntime::Flutter => state.app_update_runtime = Some(parsed.as_str().to_owned()),
-        AppRuntime::Exact => state.exact_update_runtime = Some(parsed.as_str().to_owned()),
-    })
 }
 
 pub fn includes_prereleases(core: &Core) -> bool {
     let state = core.lock_state();
-    let stored = match core.runtime() {
-        AppRuntime::Flutter => state.app_update_prereleases,
-        AppRuntime::Exact => state.exact_update_prereleases,
-    };
-    stored.unwrap_or_else(|| {
+    state.app_update_prereleases.unwrap_or_else(|| {
         parse_version(&core.env().app_version).is_some_and(|version| !version.pre.is_empty())
     })
 }
@@ -70,28 +40,20 @@ pub fn update_channel_str(core: &Core) -> &'static str {
 
 pub async fn set_app_update_prereleases(core: &Core, enabled: bool) -> Result<(), CoreError> {
     let _package = core.app_update_package.lock().await;
-    let host = core.runtime();
-    core.update_state(|state| match host {
-        AppRuntime::Flutter => state.app_update_prereleases = Some(enabled),
-        AppRuntime::Exact => state.exact_update_prereleases = Some(enabled),
-    })
+    core.update_state(|state| state.app_update_prereleases = Some(enabled))
 }
 
-/// Picks the highest-semver release (tag, release page) for `target_runtime` & `include_prereleases`.
+/// Picks the highest-semver Flutter (`v*`) release for `include_prereleases`.
 /// Returns `(version, tag_name, has_update, release_url)`.
-/// Cross-runtime switches (e.g. Flutter -> Exact or Exact -> Flutter) always report `has_update = true`
-/// when a valid release exists on the target track.
-pub(crate) fn pick_update_for_runtime(
+pub(crate) fn pick_update_for_channel(
     current: &str,
-    current_runtime: AppRuntime,
-    target_runtime: AppRuntime,
     include_prereleases: bool,
     releases: &[(String, String)],
 ) -> (String, String, bool, String) {
     let best = releases
         .iter()
         .filter_map(|(tag, url)| {
-            let v = target_runtime.parse_tag(tag)?;
+            let v = AppRuntime::Flutter.parse_tag(tag)?;
             if !include_prereleases && !v.pre.is_empty() {
                 return None;
             }
@@ -101,35 +63,23 @@ pub(crate) fn pick_update_for_runtime(
     let Some((latest, tag, url)) = best else {
         return (String::new(), String::new(), false, String::new());
     };
-    let has_update = if target_runtime != current_runtime {
-        true
-    } else {
-        parse_version(current).is_some_and(|cur| latest > cur)
-    };
+    let has_update = parse_version(current).is_some_and(|cur| latest > cur);
     (latest.to_string(), tag.clone(), has_update, url.clone())
 }
 
 #[cfg(test)]
 pub(crate) fn pick_update(current: &str, releases: &[(String, String)]) -> (String, bool, String) {
-    let (latest, _tag, has_update, url) =
-        pick_update_for_runtime(current, AppRuntime::Flutter, AppRuntime::Flutter, true, releases);
+    let (latest, _tag, has_update, url) = pick_update_for_channel(current, true, releases);
     (latest, has_update, url)
 }
 
 fn app_update_info_from_entries(
     current: &str,
-    current_runtime: AppRuntime,
-    target_runtime: AppRuntime,
     include_prereleases: bool,
     entries: &[(String, String)],
 ) -> AppUpdateInfo {
-    let (latest, tag_name, has_update, release_url) = pick_update_for_runtime(
-        current,
-        current_runtime,
-        target_runtime,
-        include_prereleases,
-        entries,
-    );
+    let (latest, tag_name, has_update, release_url) =
+        pick_update_for_channel(current, include_prereleases, entries);
     let channel = if include_prereleases { "alpha" } else { "stable" };
     if latest.is_empty() {
         return AppUpdateInfo {
@@ -139,9 +89,7 @@ fn app_update_info_from_entries(
             release_url: RELEASES.into(),
             install_mode: Some("link".into()),
             tag_name: String::new(),
-            runtime: target_runtime.as_str().to_owned(),
             channel: channel.to_owned(),
-            current_runtime: current_runtime.as_str().to_owned(),
             notes: String::new(),
         };
     }
@@ -152,17 +100,13 @@ fn app_update_info_from_entries(
         release_url,
         install_mode: None,
         tag_name,
-        runtime: target_runtime.as_str().to_owned(),
         channel: channel.to_owned(),
-        current_runtime: current_runtime.as_str().to_owned(),
         notes: String::new(),
     }
 }
 
 async fn check_release_index(
     current: &str,
-    current_runtime: AppRuntime,
-    target_runtime: AppRuntime,
     include_prereleases: bool,
 ) -> Result<AppUpdateInfo, String> {
     let index = crate::cdn::app_release_index().await?;
@@ -170,7 +114,11 @@ async fn check_release_index(
     let entries: Vec<(String, String)> = index
         .releases
         .into_iter()
-        .filter(|rel| !rel.assets.is_empty() && target_runtime.parse_tag(&rel.tag).is_some())
+        .filter(|rel| {
+            !rel.assets.is_empty()
+                && (rel.runtime.is_empty() || rel.runtime.eq_ignore_ascii_case("flutter"))
+                && AppRuntime::Flutter.parse_tag(&rel.tag).is_some()
+        })
         .map(|rel| {
             let release_url = if rel.release_url.trim().is_empty() {
                 format!("{RELEASE_TAG}{}", rel.tag)
@@ -181,13 +129,7 @@ async fn check_release_index(
             (rel.tag, release_url)
         })
         .collect();
-    let mut info = app_update_info_from_entries(
-        current,
-        current_runtime,
-        target_runtime,
-        include_prereleases,
-        &entries,
-    );
+    let mut info = app_update_info_from_entries(current, include_prereleases, &entries);
     if !info.tag_name.is_empty() {
         info.notes = notes_by_tag.remove(&info.tag_name).unwrap_or_default();
     }
@@ -197,21 +139,11 @@ async fn check_release_index(
 pub async fn check_app_update(core: &Core) -> Result<AppUpdateInfo, CoreError> {
     let t0 = Instant::now();
     let current = &core.env().app_version;
-    let current_runtime = core.runtime();
-    let target_runtime = update_runtime(core);
     let include_prereleases = includes_prereleases(core);
-    let result = check_release_index(
-        current,
-        current_runtime,
-        target_runtime,
-        include_prereleases,
-    )
-    .await;
+    let result = check_release_index(current, include_prereleases).await;
     match &result {
         Ok(_) => tracing::info!(
-            "[check_app_update] runtime={}->{}, prereleases={} done in {}ms",
-            current_runtime.as_str(),
-            target_runtime.as_str(),
+            "[check_app_update] prereleases={} done in {}ms",
             include_prereleases,
             t0.elapsed().as_millis()
         ),
@@ -234,83 +166,203 @@ pub async fn check_app_update(core: &Core) -> Result<AppUpdateInfo, CoreError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AppRuntime, AppUpdateInfo, check_release_index, pick_update, pick_update_for_runtime,
-    };
-    use crate::cdn::{
-        tests::{TestCdn, assert_only_the_cdn_was_contacted},
-        with_test_cdn_base,
+    use super::{AppUpdateInfo, check_app_update, check_release_index, pick_update};
+    use crate::{
+        AppEnv, Core, Platform,
+        cdn::{
+            tests::{TestCdn, assert_only_the_cdn_was_contacted},
+            with_test_cdn_base,
+        },
+        state::STATE_FILE,
     };
     use serde_json::json;
+    use std::{fs, sync::Arc};
 
-    async fn check(
-        current: &str,
-        runtime: AppRuntime,
-        include_prereleases: bool,
-        tags: &[&str],
-    ) -> AppUpdateInfo {
+    async fn check(current: &str, include_prereleases: bool, tags: &[&str]) -> AppUpdateInfo {
         let cdn = TestCdn::start().await;
         let releases: Vec<_> = tags
             .iter()
             .map(|tag| json!({"tag": tag, "assets": [{"name": "package"}]}))
             .collect();
         cdn.release_index(json!({"schemaVersion": 1, "releases": releases}));
-        let check = check_release_index(current, runtime, runtime, include_prereleases);
+        let check = check_release_index(current, include_prereleases);
         let update = with_test_cdn_base(&cdn.base, check).await.unwrap();
         assert_eq!(cdn.requests(), ["/releases/app/index.json"]);
         assert_only_the_cdn_was_contacted();
         update
     }
 
+    fn real_index_with_exact_newest() -> serde_json::Value {
+        json!({
+            "schemaVersion": 1,
+            "generatedAt": "2026-12-30T00:00:00Z",
+            "cdnBaseUrl": "https://dl.keytao.rea.ink",
+            "repo": "xkinput/keytao-app",
+            "latest": {
+                "flutter": { "stable": "v4.0.0", "alpha": "v4.0.0-alpha.5" },
+                "exact": { "stable": null, "alpha": "exact-v6.0.0-alpha.5" }
+            },
+            "releases": [
+                {
+                    "tag": "exact-v6.0.0-alpha.5",
+                    "version": "6.0.0-alpha.5",
+                    "runtime": "exact",
+                    "prerelease": true,
+                    "name": "KeyTao (Exact) exact-v6.0.0-alpha.5",
+                    "publishedAt": "2026-12-30T00:00:00Z",
+                    "releaseUrl": "https://github.com/xkinput/keytao-app/releases/tag/exact-v6.0.0-alpha.5",
+                    "assets": [{
+                        "name": "keytao-exact-6.0.0-alpha.5-macos-arm64.dmg",
+                        "size": 12,
+                        "sha256": "a".repeat(64),
+                        "key": "releases/app/exact-v6.0.0-alpha.5/keytao-exact-6.0.0-alpha.5-macos-arm64.dmg",
+                        "url": "https://dl.keytao.rea.ink/releases/app/exact-v6.0.0-alpha.5/keytao-exact-6.0.0-alpha.5-macos-arm64.dmg"
+                    }]
+                },
+                {
+                    "tag": "v4.0.0-alpha.5",
+                    "version": "4.0.0-alpha.5",
+                    "runtime": "flutter",
+                    "prerelease": true,
+                    "name": "KeyTao (Flutter) v4.0.0-alpha.5",
+                    "publishedAt": "2026-12-29T00:00:00Z",
+                    "releaseUrl": "https://github.com/xkinput/keytao-app/releases/tag/v4.0.0-alpha.5",
+                    "assets": [{
+                        "name": "keytao-app-4.0.0-alpha.5-macos-arm64.dmg",
+                        "size": 12,
+                        "sha256": "b".repeat(64),
+                        "key": "releases/app/v4.0.0-alpha.5/keytao-app-4.0.0-alpha.5-macos-arm64.dmg",
+                        "url": "https://dl.keytao.rea.ink/releases/app/v4.0.0-alpha.5/keytao-app-4.0.0-alpha.5-macos-arm64.dmg"
+                    }]
+                },
+                {
+                    "tag": "v4.0.0",
+                    "version": "4.0.0",
+                    "runtime": "flutter",
+                    "prerelease": false,
+                    "name": "KeyTao (Flutter) v4.0.0",
+                    "publishedAt": "2026-12-28T00:00:00Z",
+                    "releaseUrl": "https://github.com/xkinput/keytao-app/releases/tag/v4.0.0",
+                    "assets": [{
+                        "name": "keytao-app-4.0.0-macos-arm64.dmg",
+                        "size": 12,
+                        "sha256": "c".repeat(64),
+                        "key": "releases/app/v4.0.0/keytao-app-4.0.0-macos-arm64.dmg",
+                        "url": "https://dl.keytao.rea.ink/releases/app/v4.0.0/keytao-app-4.0.0-macos-arm64.dmg"
+                    }]
+                }
+            ]
+        })
+    }
+
     #[tokio::test]
     async fn stable_checks_the_release_index_and_ignores_alphas() {
         let tags = ["v2.5.0-alpha.2", "v2.4.2", "v2.4.1"];
-        let update = check("2.4.0", AppRuntime::Flutter, false, &tags).await;
+        let update = check("2.4.0", false, &tags).await;
         assert!(update.has_update);
         assert_eq!(update.latest_version, "2.4.2");
         assert_eq!(update.tag_name, "v2.4.2");
-        assert_eq!(update.runtime, "flutter");
         assert_eq!(update.channel, "stable");
         assert_eq!(
             update.release_url,
             "https://github.com/xkinput/keytao-app/releases/tag/v2.4.2"
         );
-        assert!(!check("2.4.2", AppRuntime::Flutter, false, &tags).await.has_update);
+        assert!(!check("2.4.2", false, &tags).await.has_update);
     }
 
     #[tokio::test]
-    async fn alpha_takes_the_newest_release_and_ignores_exact_tags() {
-        let tags = ["exact-v6.0.0-alpha.5", "v2.4.1-alpha.2", "v2.4.1-alpha.3"];
-        let update = check("2.4.0", AppRuntime::Flutter, true, &tags).await;
-        assert!(update.has_update);
-        assert_eq!(update.latest_version, "2.4.1-alpha.3");
-        assert_eq!(update.tag_name, "v2.4.1-alpha.3");
-        assert_eq!(update.runtime, "flutter");
-        assert_eq!(update.channel, "alpha");
-    }
+    async fn refuses_exact_release_even_when_offered_as_newest_in_real_index_format() {
+        let cdn = TestCdn::start().await;
+        cdn.release_index(real_index_with_exact_newest());
 
-    #[tokio::test]
-    async fn exact_alpha_reads_only_exact_tags_and_ignores_flutter() {
-        let tags = ["v9.0.0", "exact-v6.0.0-alpha.2"];
-        let update = check("6.0.0-alpha.1", AppRuntime::Exact, true, &tags).await;
-        assert!(update.has_update);
-        assert_eq!(update.latest_version, "6.0.0-alpha.2");
-        assert_eq!(update.tag_name, "exact-v6.0.0-alpha.2");
-        assert_eq!(update.runtime, "exact");
-        assert_eq!(update.channel, "alpha");
-    }
+        // When already on the latest Flutter release, exact-v6.0.0-alpha.5 is refused.
+        let on_latest =
+            with_test_cdn_base(&cdn.base, check_release_index("4.0.0", true))
+                .await
+                .unwrap();
+        assert!(!on_latest.has_update);
+        assert_eq!(on_latest.tag_name, "v4.0.0");
 
-    #[tokio::test]
-    async fn a_track_without_releases_has_no_update() {
-        for (include_prereleases, channel) in [(false, "stable"), (true, "alpha")] {
-            let tags = if include_prereleases { ["v2.5.0"] } else { ["exact-v6.0.0-alpha.9"] };
-            let update =
-                check("6.0.0-alpha.1", AppRuntime::Exact, include_prereleases, &tags).await;
+        // When an index only offers an exact-* release, no update is reported.
+        let cdn_only_exact = TestCdn::start().await;
+        cdn_only_exact.release_index(json!({
+            "schemaVersion": 1,
+            "latest": {
+                "flutter": { "stable": null, "alpha": null },
+                "exact": { "stable": "exact-v6.0.0", "alpha": "exact-v6.0.0" }
+            },
+            "releases": [
+                {
+                    "tag": "exact-v6.0.0",
+                    "version": "6.0.0",
+                    "runtime": "exact",
+                    "prerelease": false,
+                    "assets": [{"name": "keytao-exact-6.0.0-macos-arm64.dmg"}]
+                },
+                {
+                    "tag": "v9.0.0",
+                    "version": "9.0.0",
+                    "runtime": "exact",
+                    "prerelease": false,
+                    "assets": [{"name": "keytao-exact-9.0.0-macos-arm64.dmg"}]
+                }
+            ]
+        }));
+        for include_prereleases in [false, true] {
+            let update = with_test_cdn_base(
+                &cdn_only_exact.base,
+                check_release_index("3.0.4", include_prereleases),
+            )
+            .await
+            .unwrap();
             assert!(!update.has_update);
             assert_eq!(update.latest_version, "");
-            assert_eq!(update.runtime, "exact");
-            assert_eq!(update.channel, channel);
+            assert_eq!(update.tag_name, "");
         }
+        assert_only_the_cdn_was_contacted();
+    }
+
+    #[tokio::test]
+    async fn stored_exact_runtime_from_older_state_is_ignored_and_gets_flutter_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(STATE_FILE),
+            r#"{
+                "auth_token": "kept-token",
+                "user": {"id": 9},
+                "onboarding_completed": true,
+                "onboarding_initialized": true,
+                "legacy_imported": true,
+                "app_update_prereleases": true,
+                "app_update_runtime": "exact",
+                "exact_update_runtime": "exact"
+            }"#,
+        )
+        .unwrap();
+        let core = Core::new(
+            AppEnv {
+                data_dir: dir.path().to_owned(),
+                cache_dir: dir.path().join("cache"),
+                resource_dir: dir.path().join("resources"),
+                app_version: "3.0.4".into(),
+                platform: Platform::MacOs,
+            },
+            Arc::new(crate::tests::NullSink),
+        )
+        .unwrap();
+        assert_eq!(core.state().auth_token.as_deref(), Some("kept-token"));
+        assert_eq!(core.state().app_update_prereleases, Some(true));
+
+        let cdn = TestCdn::start().await;
+        cdn.release_index(real_index_with_exact_newest());
+        let update = with_test_cdn_base(&cdn.base, check_app_update(&core))
+            .await
+            .unwrap();
+        assert!(update.has_update);
+        assert_eq!(update.tag_name, "v4.0.0");
+        assert_eq!(update.latest_version, "4.0.0");
+        assert_eq!(update.channel, "alpha");
+        assert_only_the_cdn_was_contacted();
     }
 
     #[tokio::test]
@@ -331,27 +383,21 @@ mod tests {
                 }
             ]
         }));
-        let stable = with_test_cdn_base(
-            &cdn.base,
-            check_release_index("3.0.0", AppRuntime::Flutter, AppRuntime::Flutter, false),
-        )
-        .await
-        .unwrap();
+        let stable = with_test_cdn_base(&cdn.base, check_release_index("3.0.0", false))
+            .await
+            .unwrap();
         assert!(stable.has_update);
         assert_eq!(stable.tag_name, "v3.0.4");
         assert_eq!(stable.notes, "stable notes");
 
-        let alpha = with_test_cdn_base(
-            &cdn.base,
-            check_release_index("3.0.0", AppRuntime::Flutter, AppRuntime::Flutter, true),
-        )
-        .await
-        .unwrap();
+        let alpha = with_test_cdn_base(&cdn.base, check_release_index("3.0.0", true))
+            .await
+            .unwrap();
         assert!(alpha.has_update);
         assert_eq!(alpha.tag_name, "v4.0.0-alpha.3");
         assert_eq!(alpha.notes, "alpha notes");
 
-        let without_notes = check("2.4.0", AppRuntime::Flutter, false, &["v2.4.2"]).await;
+        let without_notes = check("2.4.0", false, &["v2.4.2"]).await;
         assert!(without_notes.has_update);
         assert_eq!(without_notes.notes, "");
     }
@@ -359,10 +405,7 @@ mod tests {
     #[tokio::test]
     async fn cdn_errors_are_not_reported_as_no_update() {
         let cdn = TestCdn::start().await;
-        let check = || {
-            let flutter = AppRuntime::Flutter;
-            with_test_cdn_base(&cdn.base, check_release_index("2.4.0", flutter, flutter, false))
-        };
+        let check = || with_test_cdn_base(&cdn.base, check_release_index("2.4.0", false));
         for (status, body, message) in [
             (502, "", "下载服务器暂时不可用（HTTP 502），请稍后重试"),
             (200, "<html>", "下载服务器返回的数据无效，请稍后重试"),
@@ -379,20 +422,6 @@ mod tests {
         tags.iter()
             .map(|t| (t.to_string(), format!("https://example/{t}")))
             .collect()
-    }
-
-    #[test]
-    fn cross_runtime_switch_reports_update_even_when_version_is_lower() {
-        let (latest, tag, has, _) = pick_update_for_runtime(
-            "6.0.0-alpha.1",
-            AppRuntime::Exact,
-            AppRuntime::Flutter,
-            false,
-            &rel(&["v2.4.0", "exact-v6.0.0-alpha.2"]),
-        );
-        assert_eq!(latest, "2.4.0");
-        assert_eq!(tag, "v2.4.0");
-        assert!(has);
     }
 
     #[test]
