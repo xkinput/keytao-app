@@ -2789,9 +2789,10 @@ pub(crate) fn update_ime_windows(
     );
     let weak_state = Rc::downgrade(shared_state);
     with_detached_windows(shared_state, false, |candidate_win, mode_hint_win| {
+        // Embedded code is drawn by the application, so on its own it needs no panel.
         let show = deployment_hint.is_some()
             || !ime_state.candidates.is_empty()
-            || !ime_state.preedit.is_empty()
+            || (!embedded && !ime_state.preedit.is_empty())
             || ime_state.prediction_loading;
         let (theme, font_generation) = current_theme_font_state();
         let font_changed = shared_state.borrow().applied_font_generation != font_generation;

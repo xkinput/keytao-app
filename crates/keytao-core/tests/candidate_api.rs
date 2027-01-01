@@ -670,6 +670,64 @@ fn rime_pages_with_schema_bound_keys_and_literal_plus_minus() {
 }
 
 #[test]
+fn plus_and_minus_are_input_inside_a_formula() {
+    use keytao_core::RIME_MOD_SHIFT;
+
+    let _serialized = serialized();
+    let dir = smoke_fixture::scratch_dir("formula-keys");
+    smoke_fixture::write(&dir).unwrap();
+    let schema_path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+    let schema = std::fs::read_to_string(&schema_path)
+        .unwrap()
+        .replace("0123456789-=", "")
+        .replace("    - key_binder\n", "    - recognizer\n    - key_binder\n")
+        .replace(
+            "    - abc_segmentor\n",
+            "    - matcher\n    - abc_segmentor\n",
+        )
+        .replace(
+            "    - table_translator\n",
+            "    - table_translator\n    - echo_translator\n",
+        );
+    std::fs::write(
+        schema_path,
+        format!(
+            "{schema}\nrecognizer:\n  patterns:\n    formula: '^=.*$'\n    list: '^/[0-9]*$'\n"
+        ),
+    )
+    .unwrap();
+    let runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned());
+    runtime.init().expect("deploy the formula fixture");
+    let session = runtime.create_session().unwrap();
+    let type_keys = |keys: &str| {
+        session.reset().unwrap();
+        keys.bytes()
+            .map(|key| {
+                let mask = if key == b'+' { RIME_MOD_SHIFT } else { 0 };
+                session
+                    .process_key_result(u32::from(key), mask)
+                    .unwrap()
+                    .state
+            })
+            .last()
+            .unwrap()
+    };
+
+    assert!(
+        !type_keys("=1").candidates.is_empty(),
+        "the menu is open before the symbol"
+    );
+    assert_eq!(type_keys("=1+1").preedit, "=1+1");
+    assert_eq!(type_keys("=3-2").preedit, "=3-2");
+    assert_eq!(type_keys("/1+").preedit, "/1", "a list still pages");
+    assert_eq!(type_keys("aa+").page, 1, "words still page");
+
+    drop(session);
+    drop(runtime);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn configured_switch_chords_are_advertised_and_noop_shift_preserves_mode() {
     use keytao_core::{RIME_MOD_ALT, RIME_MOD_CONTROL, RIME_MOD_SHIFT, RIME_RELEASE_MASK};
 

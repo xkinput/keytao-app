@@ -1057,8 +1057,7 @@ impl PanelRenderer {
             .floor()
             .max(1.0);
 
-        // Preserve empty-panel rendering for tests that pass an empty non-prediction model.
-        let render_native = parts.shows_native || (!parts.shows_card && !ai_focus.prediction);
+        let render_native = parts.shows_native;
         let card_rendered = if parts.shows_card {
             self.render_card_panel(
                 &parts,
@@ -3583,7 +3582,7 @@ mod tests {
             theme.panel.shadow = false;
             let model = theme.candidate_panel_model(
                 CandidatePanelInput {
-                    preedit: String::new(),
+                    preedit: "a".into(),
                     candidates: Vec::new(),
                     highlighted_candidate_index: 0,
                     page: 0,
@@ -3614,7 +3613,6 @@ mod tests {
             let offset = ((y * panel.width + x) * 4) as usize;
             <[u8; 4]>::try_from(&panel.pixels[offset..offset + 4]).unwrap()
         };
-        // An empty panel is only as wide as its padding, which caps the corner radius.
         assert_eq!(pixel(&rounded, 1, 1)[3], 0);
         assert!(pixel(&square, 1, 1)[3] > 0);
         let background = pixel(&square, square.width / 2, 3);
@@ -3622,6 +3620,24 @@ mod tests {
         for (actual, channel) in background[..3].iter().zip([0xACu16, 0x68, 0x24]) {
             assert!((*actual as i32 - channel as i32).abs() <= 1);
         }
+    }
+
+    /// "=-" in 星猫键道: code without candidates. The application draws embedded code.
+    #[test]
+    fn embedded_code_without_candidates_draws_no_panel() {
+        let renderer = PanelRenderer::new(Arc::new(FontSet::empty()));
+        let theme = ResolvedImeTheme::default();
+        let mut state = ImeState::empty();
+        state.preedit = "=-".into();
+        state.cursor = 2;
+        let width = |embedded| {
+            let model = super::candidate_panel_model(&state, embedded, &theme);
+            renderer
+                .render(&model, 1.0, theme.clone(), 1920.0, None)
+                .width
+        };
+        assert_eq!(width(true), 0);
+        assert!(width(false) > 0);
     }
 
     #[test]

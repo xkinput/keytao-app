@@ -433,6 +433,16 @@ impl RimeBackend {
         {
             return None;
         }
+        // In a formula ("=1", "cC1") the symbol is input. Lists such as "/10" keep paging.
+        let formula = self.raw_input_locked().is_some_and(|input| {
+            !input.starts_with('/')
+                && input.chars().any(|ch| {
+                    (ch == '=' || ch.is_ascii_digit()) && !policy.speller_alphabet.contains(ch)
+                })
+        });
+        if formula {
+            return None;
+        }
         Some(PagingSymbol::Page(backward))
     }
 
