@@ -318,4 +318,109 @@ sys.exit(0 if isinstance(ent, dict) and len(ent) == 0 else 1)
     exit 1
 fi
 
+if [ -n "${KEYTAO_INSTALLER_IDENTITY:-}" ]; then
+    echo "==> Verifying Developer ID signatures across all Mach-O files and pkg..."
+    dev_id_failures=0
+    expected_team_id=""
+    macho_count=0
+
+    for bundle in "$MAIN_APP" "$IME_APP"; do
+        while IFS= read -r -d '' binary; do
+            case "$(file -b "$binary")" in
+                Mach-O*) ;;
+                *) continue ;;
+            esac
+            macho_count=$((macho_count + 1))
+            if ! sign_info="$(codesign -dv --verbose=4 "$binary" 2>&1)"; then
+                echo "ERROR: failed to read code signature for $binary:" >&2
+                printf '%s\n' "$sign_info" >&2
+                dev_id_failures=$((dev_id_failures + 1))
+                continue
+            fi
+            binary_failed=0
+            if ! grep -Eq '^CodeDirectory .*flags=0x[0-9a-fA-F]+\([^)]*\bruntime\b' <<<"$sign_info"; then
+                echo "ERROR: Mach-O binary is missing hardened runtime flag: $binary" >&2
+                dev_id_failures=$((dev_id_failures + 1))
+                binary_failed=1
+            fi
+            if ! grep -Eq '^Authority=Developer ID Application:' <<<"$sign_info"; then
+                echo "ERROR: Mach-O binary is not signed with a Developer ID Application authority: $binary" >&2
+                dev_id_failures=$((dev_id_failures + 1))
+                binary_failed=1
+            fi
+            timestamp_val="$(awk '/^Timestamp=/ { sub(/^[^=]*=/, ""); print; exit }' <<<"$sign_info")"
+            if [ -z "$timestamp_val" ] || [ "$timestamp_val" = "none" ]; then
+                echo "ERROR: Mach-O binary is missing a secure timestamp: $binary" >&2
+                dev_id_failures=$((dev_id_failures + 1))
+                binary_failed=1
+            fi
+            team_id="$(awk '/^TeamIdentifier=/ { sub(/^[^=]*=/, ""); print; exit }' <<<"$sign_info")"
+            if [ -z "$team_id" ] || [ "$team_id" = "not set" ]; then
+                echo "ERROR: Mach-O binary has no TeamIdentifier: $binary" >&2
+                dev_id_failures=$((dev_id_failures + 1))
+                binary_failed=1
+            elif [ -z "$expected_team_id" ]; then
+                expected_team_id="$team_id"
+            elif [ "$team_id" != "$expected_team_id" ]; then
+                echo "ERROR: Mach-O binary TeamIdentifier mismatch ($team_id != $expected_team_id): $binary" >&2
+                dev_id_failures=$((dev_id_failures + 1))
+                binary_failed=1
+            fi
+            if [ "$binary_failed" -ne 0 ]; then
+                printf '%s\n' "$sign_info" >&2
+            fi
+            bin_entitlements="$(codesign -d --entitlements - --xml "$binary" 2>/dev/null || true)"
+            if ! python3 -c '
+import plistlib, sys
+raw = sys.stdin.buffer.read().strip()
+if not raw:
+    sys.exit(0)
+try:
+    ent = plistlib.loads(raw)
+except Exception:
+    sys.exit(1)
+sys.exit(1 if isinstance(ent, dict) and "com.apple.security.get-task-allow" in ent else 0)
+' <<<"$bin_entitlements"; then
+                echo "ERROR: Mach-O binary carries com.apple.security.get-task-allow: $binary" >&2
+                if [ -n "$bin_entitlements" ]; then
+                    printf '%s\n' "$bin_entitlements" >&2
+                fi
+                dev_id_failures=$((dev_id_failures + 1))
+            fi
+        done < <(find "$bundle" -type f -print0)
+    done
+
+    if ! pkg_sig_output="$(pkgutil --check-signature "$PKG_PATH" 2>&1)"; then
+        echo "ERROR: pkg signature check failed for $PKG_PATH:" >&2
+        printf '%s\n' "$pkg_sig_output" >&2
+        dev_id_failures=$((dev_id_failures + 1))
+    else
+        pkg_sig_failed=0
+        if ! grep -Fq 'Status: signed by a developer certificate issued by Apple for distribution' <<<"$pkg_sig_output"; then
+            echo "ERROR: pkg is not signed by an Apple distribution developer certificate" >&2
+            dev_id_failures=$((dev_id_failures + 1))
+            pkg_sig_failed=1
+        fi
+        if ! grep -Eq '^[[:space:]]*1\.[[:space:]]+Developer ID Installer:' <<<"$pkg_sig_output"; then
+            echo "ERROR: pkg signing certificate is not a Developer ID Installer identity" >&2
+            dev_id_failures=$((dev_id_failures + 1))
+            pkg_sig_failed=1
+        fi
+        if ! grep -Fq 'Signed with a trusted timestamp on:' <<<"$pkg_sig_output"; then
+            echo "ERROR: pkg signature is missing a trusted timestamp" >&2
+            dev_id_failures=$((dev_id_failures + 1))
+            pkg_sig_failed=1
+        fi
+        if [ "$pkg_sig_failed" -ne 0 ]; then
+            printf '%s\n' "$pkg_sig_output" >&2
+        fi
+    fi
+
+    if [ "$dev_id_failures" -ne 0 ]; then
+        echo "ERROR: Developer ID pkg verification failed with $dev_id_failures issue(s)" >&2
+        exit 1
+    fi
+    echo "    Verified $macho_count Mach-O files (TeamIdentifier=$expected_team_id) and Developer ID Installer pkg signature"
+fi
+
 echo "==> macOS pkg verification passed"

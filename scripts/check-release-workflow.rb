@@ -31,7 +31,9 @@ check(nix['steps'].map { |s| s['run'] }.compact == [
 release = jobs.fetch('create-release')
 check(release['if'] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", 'Release must be tag-push-only')
 check(release['needs'].sort == (builds + ['prepare']).sort, 'Release must wait for every build')
-check(release['permissions'] == { 'contents' => 'write' }, 'Release needs contents write access')
+check(release['permissions'] == { 'contents' => 'write', 'id-token' => 'write', 'attestations' => 'write', 'artifact-metadata' => 'write' }, 'Release needs contents write access and the attestation permissions')
+release_uses = release.fetch('steps').map { |s| s['uses'].to_s.split('@').first }
+check(release_uses.index('actions/attest')&.between?(release_uses.index('actions/download-artifact'), release_uses.index('actions/github-script')), 'Attest the packages after the download and before the Release exists')
 check(release['concurrency'] == { 'group' => 'sync-keytao-public-cdn', 'cancel-in-progress' => false, 'queue' => 'max' }, 'Serialize publication with every writer of the CDN index')
 sync_cdn = YAML.safe_load(File.read('.github/workflows/sync-cdn.yml'))
 check(sync_cdn['concurrency'] == release['concurrency'], 'The CDN sync must share the concurrency group of the release')

@@ -22,6 +22,41 @@ if (( $# != 0 )); then
     exit 2
 fi
 
+RELEASE_SIGNING=0
+CODESIGN_TIMESTAMP_ARGS=()
+if [ -n "${KEYTAO_INSTALLER_IDENTITY:-}" ] ||
+    [ -n "${KEYTAO_NOTARY_KEY_FILE:-}" ] ||
+    [ -n "${KEYTAO_NOTARY_KEY_ID:-}" ] ||
+    [ -n "${KEYTAO_NOTARY_ISSUER_ID:-}" ]; then
+    missing_or_invalid=()
+    if [ -z "${KEYTAO_CODESIGN_IDENTITY:-}" ] || [ "$KEYTAO_CODESIGN_IDENTITY" = "-" ]; then
+        missing_or_invalid+=("KEYTAO_CODESIGN_IDENTITY")
+    fi
+    if [ -z "${KEYTAO_INSTALLER_IDENTITY:-}" ]; then
+        missing_or_invalid+=("KEYTAO_INSTALLER_IDENTITY")
+    fi
+    if [ -z "${KEYTAO_NOTARY_KEY_FILE:-}" ]; then
+        missing_or_invalid+=("KEYTAO_NOTARY_KEY_FILE")
+    elif [ ! -f "$KEYTAO_NOTARY_KEY_FILE" ] || [ ! -r "$KEYTAO_NOTARY_KEY_FILE" ] || [ ! -s "$KEYTAO_NOTARY_KEY_FILE" ]; then
+        missing_or_invalid+=("KEYTAO_NOTARY_KEY_FILE (must be a readable non-empty file: $KEYTAO_NOTARY_KEY_FILE)")
+    fi
+    if [ -z "${KEYTAO_NOTARY_KEY_ID:-}" ]; then
+        missing_or_invalid+=("KEYTAO_NOTARY_KEY_ID")
+    fi
+    if [ -z "${KEYTAO_NOTARY_ISSUER_ID:-}" ]; then
+        missing_or_invalid+=("KEYTAO_NOTARY_ISSUER_ID")
+    fi
+    if [ "${#missing_or_invalid[@]}" -gt 0 ]; then
+        echo "ERROR: incomplete macOS Developer ID signing/notarization configuration:" >&2
+        for item in "${missing_or_invalid[@]}"; do
+            echo "  - $item" >&2
+        done
+        exit 1
+    fi
+    RELEASE_SIGNING=1
+    CODESIGN_TIMESTAMP_ARGS=(--timestamp)
+fi
+
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LIBRIME_VERSION="${LIBRIME_VERSION:-$(source "$PROJECT_DIR/scripts/librime-versions.env"; printf '%s' "$LIBRIME_VERSION")}"
 IME_BUILD_DIR="$PROJECT_DIR/target/keytao-macos-ime"
@@ -119,6 +154,7 @@ trap 'rm -rf "$LIBJD_ENGINE_DIR"' EXIT
 python3 "$PROJECT_DIR/scripts/bundle-libjd-engine.py" macos-universal "$LIBJD_ENGINE_DIR" "$LIBJD_ENGINE_DIR"
 KEYTAO_MACOS_BUILD_DIR="$IME_BUILD_DIR" \
     KEYTAO_BUNDLED_LIBJD_DIR="$LIBJD_ENGINE_DIR" \
+    KEYTAO_CODESIGN_IDENTITY="-" \
     "$PROJECT_DIR/crates/keytao-macos-ime/build.sh" --release --skip-pkg --use-app-rime-data
 
 echo "==> Building KeyTao Flutter macOS app bundle..."
@@ -215,18 +251,75 @@ sign_bundle() {
     main_exec="$(plutil -extract CFBundleExecutable raw -o - "$bundle/Contents/Info.plist" 2>/dev/null || true)"
     # Sign from the inside out: dylibs, nested frameworks, auxiliary executables (without IME entitlements), app.
     while IFS= read -r -d '' code; do
-        codesign --force --sign "$SIGN_ID" --options runtime \
-            --entitlements "$entitlements" "$code"
+        codesign --force --sign "$SIGN_ID" ${CODESIGN_TIMESTAMP_ARGS[@]+"${CODESIGN_TIMESTAMP_ARGS[@]}"} \
+            --options runtime --entitlements "$entitlements" "$code"
     done < <(find "$bundle/Contents/Frameworks" -depth \( -type f -name '*.dylib' -o -type d -name '*.framework' \) -print0)
     while IFS= read -r -d '' code; do
         if [ "$(basename "$code")" = "$main_exec" ]; then
             continue
         fi
-        codesign --force --sign "$SIGN_ID" --options runtime "$code"
+        codesign --force --sign "$SIGN_ID" ${CODESIGN_TIMESTAMP_ARGS[@]+"${CODESIGN_TIMESTAMP_ARGS[@]}"} \
+            --options runtime "$code"
     done < <(find "$bundle/Contents/MacOS" -maxdepth 1 -type f -print0)
-    codesign --force --sign "$SIGN_ID" --options runtime \
-        --entitlements "$entitlements" "$bundle"
+    codesign --force --sign "$SIGN_ID" ${CODESIGN_TIMESTAMP_ARGS[@]+"${CODESIGN_TIMESTAMP_ARGS[@]}"} \
+        --options runtime --entitlements "$entitlements" "$bundle"
     codesign --verify --deep --strict --verbose=2 "$bundle"
+}
+
+notarize_and_staple_dmg() {
+    local dmg_path="$1"
+    local notary_timeout="${KEYTAO_NOTARY_TIMEOUT:-30m}"
+    local submit_json="" submit_rc=0 status="" submission_id=""
+
+    echo "==> Submitting DMG for notarization: $dmg_path"
+    if submit_json="$(xcrun notarytool submit "$dmg_path" \
+        --key "$KEYTAO_NOTARY_KEY_FILE" \
+        --key-id "$KEYTAO_NOTARY_KEY_ID" \
+        --issuer "$KEYTAO_NOTARY_ISSUER_ID" \
+        --wait \
+        --timeout "$notary_timeout" \
+        --output-format json)"; then
+        submit_rc=0
+    else
+        submit_rc=$?
+    fi
+
+    if [ -n "$submit_json" ]; then
+        {
+            IFS= read -r status || true
+            IFS= read -r submission_id || true
+        } < <(
+            python3 -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read())
+except Exception:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+print(str(data.get("status") or "").replace("\n", " "))
+print(str(data.get("id") or "").replace("\n", " "))
+' <<<"$submit_json"
+        )
+    fi
+
+    if [ "$submit_rc" -ne 0 ] || [ "$status" != "Accepted" ]; then
+        echo "ERROR: notarization failed for $dmg_path (exit=$submit_rc, status=${status:-<none>}, id=${submission_id:-<none>})" >&2
+        if [ -n "$submit_json" ]; then
+            printf '%s\n' "$submit_json" >&2
+        fi
+        if [ -n "$submission_id" ]; then
+            echo "==> Fetching notarization log for submission $submission_id..." >&2
+            xcrun notarytool log "$submission_id" \
+                --key "$KEYTAO_NOTARY_KEY_FILE" \
+                --key-id "$KEYTAO_NOTARY_KEY_ID" \
+                --issuer "$KEYTAO_NOTARY_ISSUER_ID" >&2 || true
+        fi
+        exit 1
+    fi
+
+    echo "==> Notarization accepted (id=$submission_id); stapling ticket..."
+    xcrun stapler staple "$dmg_path"
 }
 sign_bundle "$MAIN_APP" "$ENTITLEMENTS"
 sign_bundle "$IME_APP" "$PROJECT_DIR/crates/keytao-macos-ime/dev.entitlements.plist"
@@ -396,11 +489,20 @@ SCRIPTEOF
     mv "$PKG_CLEAN_OUTPUT" "$output.pkg"
     rm -rf "$PKG_REPACK_DIR"
 
+    if [ "$RELEASE_SIGNING" -eq 1 ]; then
+        echo "==> Signing installer pkg ($arch)..."
+        productsign --timestamp --sign "$KEYTAO_INSTALLER_IDENTITY" "$output.pkg" "$output.signed.pkg"
+        mv -f "$output.signed.pkg" "$output.pkg"
+    fi
+
     "$PROJECT_DIR/scripts/package-macos-dmg.sh" "$output.pkg" "$output.dmg"
     case "$SIGN_ID" in
         -) ;;
-        *) codesign --force --sign "$SIGN_ID" "$output.dmg" ;;
+        *) codesign --force --sign "$SIGN_ID" ${CODESIGN_TIMESTAMP_ARGS[@]+"${CODESIGN_TIMESTAMP_ARGS[@]}"} "$output.dmg" ;;
     esac
+    if [ "$RELEASE_SIGNING" -eq 1 ]; then
+        notarize_and_staple_dmg "$output.dmg"
+    fi
     mv -f "$output.pkg" "$final_output.pkg"
     mv -f "$output.dmg" "$final_output.dmg"
     echo "==> pkg complete: $final_output.pkg"

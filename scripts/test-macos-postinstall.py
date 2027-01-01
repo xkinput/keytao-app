@@ -23,6 +23,9 @@ class PostinstallConsoleTest(unittest.TestCase):
         "asuser", "501", "/usr/bin/sudo", "-u", "alice",
         "/Library/Input Methods/KeyTao.app/Contents/MacOS/KeyTaoIME",
         "--register-input-source",
+        "asuser", "501", "/usr/bin/sudo", "-u", "alice",
+        "/Library/Input Methods/KeyTao.app/Contents/MacOS/KeyTaoIME",
+        "--refresh-theme",
     ]
 
     def run_console(self, uid="501", user="alice", ci="", volume="/", cli=""):
