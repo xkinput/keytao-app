@@ -1013,6 +1013,19 @@ class MobileKeyboardPreview extends StatelessWidget {
                   .map(_PreviewKey.fromJson)
                   .toList(),
           ];
+    // The writing keyboard does not use the scheme: its space key keeps its own label.
+    final hasHandwritingPad =
+        (layout?['rows'] as List?)?.any(
+          (row) =>
+              row is List &&
+              row.any(
+                (key) =>
+                    key is Map &&
+                    key['action'] is Map &&
+                    key['action']['type'] == 'handwriting',
+              ),
+        ) ??
+        false;
     final numberRowEnabled =
         numberRowMode == 'auto' && keyboardSettings?.numberRowEnabled == true;
     final includeNumberRow =
@@ -1605,7 +1618,8 @@ class MobileKeyboardPreview extends StatelessWidget {
       );
       final label = switch (action) {
         'space'
-            when schemeName.isNotEmpty &&
+            when !hasHandwritingPad &&
+                schemeName.isNotEmpty &&
                 isDefaultSpaceLabel(shiftedLabel, spec.weight) =>
           schemeName,
         'mode' => customFnText ? shiftedLabel : '',

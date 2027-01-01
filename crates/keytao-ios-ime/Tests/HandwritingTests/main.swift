@@ -783,6 +783,16 @@ func testRule1LayoutAndRowSpan() {
         expect((globeEl != nil) == showsGlobe, "Rule 1: globe key presence matches showsGlobe=\(showsGlobe)")
     }
 
+    // The space key keeps its own label here, and shows the scheme on other keyboards.
+    var schemeState = KeyTaoImeState.empty
+    schemeState.schemaName = "键道6"
+    let hwView = makeKeyboardView(config: hwConfig)
+    hwView.update(state: schemeState)
+    expect(hwView.spaceKeyLabelForTesting == "空格", "handwriting space key (got \(hwView.spaceKeyLabelForTesting ?? "nil"))")
+    let letterView = makeKeyboardView(config: defaultConfig)
+    letterView.update(state: schemeState)
+    expect(letterView.spaceKeyLabelForTesting == "键道6", "letter space key (got \(letterView.spaceKeyLabelForTesting ?? "nil"))")
+
     // 1b. Custom row gaps and custom heights (own copies of keyboard)
     for (gap, height) in [(CGFloat(0), CGFloat(220)), (CGFloat(10), CGFloat(260)), (CGFloat(14), CGFloat(300)), (CGFloat(4), CGFloat(150))] {
         var custom = hwConfig

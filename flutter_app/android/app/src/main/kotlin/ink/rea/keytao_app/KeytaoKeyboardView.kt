@@ -435,7 +435,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun ensureResolvedKeyStates(layout: List<KeyRect>) {
         val english = isEnglishMode
         val shift = shiftState
-        val schema = state.schemaName
+        val schema = spaceSchemaName
         val enterOverride = enterLabelOverride
         val categorized = usesCategorizedSymbolKeyboard()
         val emojiEn = emojiSearchQuery != null && unifiedSearchEnglishMode
@@ -9121,7 +9121,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             shiftState = shiftState,
             shiftActive = isShiftActive(),
             shiftLocked = shiftState == KeyboardShiftState.LOCKED,
-            schemaName = state.schemaName,
+            schemaName = spaceSchemaName,
             enterLabelOverride = enterLabelOverride,
             categorized = usesCategorizedSymbolKeyboard(),
             emojiSearchEnglish = emojiSearchQuery != null && unifiedSearchEnglishMode,
@@ -10165,7 +10165,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             command = actionForMode(key),
             english = isEnglishMode,
             shiftState = shiftState,
-            schemaName = state.schemaName,
+            schemaName = spaceSchemaName,
             enterLabelOverride = enterLabelOverride,
             usesCategorizedSymbolKeyboard = usesCategorizedSymbolKeyboard(),
             emojiSearchEnglish = emojiSearchQuery != null && unifiedSearchEnglishMode,
@@ -13805,6 +13805,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     fun hasHandwritingLayout(): Boolean =
         activeHandwritingPadIndex >= 0 || config.rows.any { row -> row.any { it.action.type == KeyCommandTypes.HANDWRITING } }
+
+    /** The writing keyboard does not use the scheme, so its space key keeps its own label. */
+    private val spaceSchemaName: String
+        get() = if (hasHandwritingLayout()) "" else state.schemaName
 
     fun hasHandwritingCandidates(): Boolean = handwritingCandidates.isNotEmpty()
 

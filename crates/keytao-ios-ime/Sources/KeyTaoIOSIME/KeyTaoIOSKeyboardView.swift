@@ -2171,7 +2171,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             english: isEnglishMode,
             shiftState: shiftState,
             shiftHighlighted: isShiftKeyHighlighted,
-            schemaName: state.schemaName,
+            schemaName: spaceSchemaName,
             returnKeyLabel: hostTraits.returnKeyLabel,
             categorized: keyRectsCategorized,
             emojiSearchEnglish: isEmojiSearching && isSearchEnglish,
@@ -2199,7 +2199,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         let english = stamp?.english ?? isEnglishMode
         let shift = stamp?.shiftState ?? shiftState
         let shiftHighlighted = stamp?.shiftHighlighted ?? isShiftKeyHighlighted
-        let schemaName = stamp?.schemaName ?? state.schemaName
+        let schemaName = stamp?.schemaName ?? spaceSchemaName
         let returnKeyLabel = stamp?.returnKeyLabel ?? hostTraits.returnKeyLabel
         let categorized = stamp?.categorized ?? keyRectsCategorized
         let emojiSearchEnglish = stamp?.emojiSearchEnglish ?? (isEmojiSearching && isSearchEnglish)
@@ -3586,6 +3586,11 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     func alternatePanelRectForTesting(id: ObjectIdentifier) -> CGRect? {
         activeTouches[id]?.alternatePanel?.rect
+    }
+
+    var spaceKeyLabelForTesting: String? {
+        keyRects.first { $0.role == .key && actionForMode($0.spec).type == KeyTaoCommandType.space }
+            .map { displayLabel($0.spec) }
     }
 
     func resolvedKeyBackgroundForTesting(label: String) -> KeyTaoThemeColor? {
@@ -14858,13 +14863,19 @@ final class KeyTaoIOSKeyboardView: UIView {
         KeyTaoIMEInteractionTuning.backspaceProfile(for: KeyTaoDeleteSpeed(setting: config.deleteSpeed))
     }
 
+    /// The writing keyboard does not use the scheme, so its space key keeps its own label.
+    private var spaceSchemaName: String {
+        let hasPad = config.rows.contains { $0.contains { $0.action?.type == KeyTaoCommandType.handwriting } }
+        return hasPad ? "" : state.schemaName
+    }
+
     private func displayLabel(_ key: KeyTaoKeySpec) -> String {
         keyTaoDisplayLabel(
             key,
             command: actionForMode(key),
             english: isEnglishMode,
             shiftState: shiftState,
-            schemaName: state.schemaName,
+            schemaName: spaceSchemaName,
             returnKeyLabel: hostTraits.returnKeyLabel,
             categorizedSymbolKeyboard: keyRectsCategorized,
             emojiSearchEnglish: isEmojiSearching && isSearchEnglish,

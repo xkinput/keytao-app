@@ -128,6 +128,8 @@ void main() {
     expect(find.byKey(const ValueKey('keyboard-preview-key-？')), findsOneWidget);
     expect(find.byKey(const ValueKey('keyboard-preview-key-！')), findsOneWidget);
     expect(find.byKey(const ValueKey('keyboard-preview-key-123')), findsOneWidget);
+    expect(find.text('空格'), findsOneWidget);
+    expect(find.text('键道6'), findsNothing);
 
     if (shotDir != null && shotDir.isNotEmpty) {
       await _capturePng(
