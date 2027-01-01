@@ -509,7 +509,8 @@ public struct KeyTaoCandidateAiRowModel {
     @discardableResult
     public mutating func toggleHandle() -> Bool {
         let layout = currentLayout()
-        guard layout.isVisible, layout.placement == .overlay || layout.placement == .freeRoom else {
+        guard layout.isVisible, !visibleSuggestions.isEmpty,
+              layout.placement == .overlay || layout.placement == .freeRoom else {
             return false
         }
         userCollapsed.toggle()
@@ -521,7 +522,8 @@ public struct KeyTaoCandidateAiRowModel {
 
     public mutating func beginHandleDrag(atX x: CGFloat) -> Bool {
         let layout = currentLayout()
-        guard layout.isVisible, layout.placement == .overlay || layout.placement == .freeRoom else {
+        guard layout.isVisible, !visibleSuggestions.isEmpty,
+              layout.placement == .overlay || layout.placement == .freeRoom else {
             return false
         }
         isDraggingHandle = true
@@ -575,13 +577,12 @@ public struct KeyTaoCandidateAiRowModel {
     }
 
     public func currentLayout() -> KeyTaoCandidateAiRowLayout {
-        guard hasCandidateRow, rowWidth >= Self.minHandleWidth, !visibleSuggestions.isEmpty else {
-            return .hidden
-        }
+        guard hasCandidateRow, rowWidth >= Self.minHandleWidth else { return .hidden }
         switch mode {
         case .none:
             return .hidden
         case .afterCommit:
+            guard !visibleSuggestions.isEmpty else { return .hidden }
             return KeyTaoCandidateAiRowLayout(
                 placement: .afterCommit,
                 isVisible: true,
@@ -599,31 +600,38 @@ public struct KeyTaoCandidateAiRowModel {
                 predictionSource: predictionSource
             )
         case .typing:
-            guard visibleSuggestionsCode == currentCode,
-                  visibleSuggestionsGeneration == codeGeneration else {
-                return .hidden
+            let waiting = visibleSuggestions.isEmpty
+            if waiting {
+                guard compositionActive, isLoading else { return .hidden }
+            } else {
+                guard visibleSuggestionsCode == currentCode,
+                      visibleSuggestionsGeneration == codeGeneration else {
+                    return .hidden
+                }
             }
             let bounds = typingWidthBounds()
-            let collapsed = userCollapsed && !isDraggingHandle
+            let placement: KeyTaoCandidateAiPlacement = bounds.isFreeRoom ? .freeRoom : .overlay
+            // In free room the waiting `✦` already stands where the answer opens, as on Android;
+            // in a full row it covers only its own width.
+            let collapsed = waiting ? !bounds.isFreeRoom : (userCollapsed && !isDraggingHandle)
+            let dragging = !waiting && isDraggingHandle
             let width: CGFloat
-            if isDraggingHandle {
+            if dragging {
                 width = max(bounds.collapsed, min(bounds.open, handleDragCurrentWidth))
             } else {
                 width = collapsed ? bounds.collapsed : bounds.open
             }
-            let placement: KeyTaoCandidateAiPlacement = bounds.isFreeRoom ? .freeRoom : .overlay
-            let showsSoftEdge = placement == .overlay
-            let showsChips = !collapsed && (!isDraggingHandle || width > bounds.collapsed + 1)
-            let extraPadding: CGFloat = placement == .overlay ? width : 0
+            let showsChips = !waiting && !collapsed && (!dragging || width > bounds.collapsed + 1)
+            let extraPadding: CGFloat = (!waiting && placement == .overlay) ? width : 0
             return KeyTaoCandidateAiRowLayout(
                 placement: placement,
                 isVisible: true,
                 isCollapsed: collapsed,
-                isDraggingHandle: isDraggingHandle,
+                isDraggingHandle: dragging,
                 width: width,
                 openWidth: bounds.open,
                 collapsedWidth: bounds.collapsed,
-                showsSoftEdge: showsSoftEdge,
+                showsSoftEdge: placement == .overlay,
                 showsCloseButton: false,
                 showsChips: showsChips,
                 extraCandidateTrailingPadding: extraPadding,
@@ -645,7 +653,7 @@ public struct KeyTaoCandidateAiRowModel {
         tappedClose: Bool = false
     ) -> KeyTaoCandidateAiTapResult {
         let layout = currentLayout()
-        guard layout.isVisible else {
+        guard layout.isVisible, !visibleSuggestions.isEmpty else {
             if let hit = candidates.first(where: { $0.contains(tapX) }) {
                 return .candidate(hit.index)
             }
@@ -701,7 +709,9 @@ public struct KeyTaoCandidateAiRowModel {
 
     private mutating func applyTypingArrival(_ arrival: PendingArrival, nowMs: Int64) {
         let priorLayout = currentLayout()
-        let priorCovering = priorLayout.isVisible && priorLayout.placement == .overlay
+        // A waiting `✦` lets taps through, so it does not count as covering candidates.
+        let priorCovering = !visibleSuggestions.isEmpty
+            && priorLayout.isVisible && priorLayout.placement == .overlay
         let priorUncoveredRight: CGFloat = priorCovering
             ? max(0, rowWidth - priorLayout.width)
             : rowWidth

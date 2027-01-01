@@ -1705,6 +1705,12 @@ internal object KeytaoColorMath {
         return if (contrastRatio(light, opaqueBg) >= contrastRatio(dark, opaqueBg)) light else dark
     }
 
+    /**
+     * Same limit as `MIN_ACCENT_CONTRAST` on PC (`voice_bar.rs`): above it the AI mark
+     * keeps the theme colour instead of falling back to the text colour.
+     */
+    const val AI_MARK_MIN_CONTRAST = 2.2
+
     fun readableAccent(
         candidates: List<KeytaoRgba>,
         over: KeytaoRgba,

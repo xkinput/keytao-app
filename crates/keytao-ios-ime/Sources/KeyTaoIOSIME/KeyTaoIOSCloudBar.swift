@@ -52,9 +52,27 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
     static let habitSparkleColor = KeyTaoRgba(red: 0x8B, green: 0x93, blue: 0xA1, alpha: 0xFF)
 
     private(set) var usesHabitSparkleColorForTesting = false
+    var sparkleColorForTesting: UIColor? { handleControl.tintColor }
     var scrollContentOffsetXForTesting: CGFloat { scroll.contentOffset.x }
     func setScrollOffsetForTesting(_ x: CGFloat) {
         scroll.setContentOffset(CGPoint(x: x, y: 0), animated: false)
+    }
+    func simulateScrollGlideForTesting() {
+        scrollViewWillBeginDragging(scroll)
+        scrollViewDidEndDragging(scroll, willDecelerate: true)
+    }
+    @discardableResult
+    func tapChipForTesting(at index: Int) -> Bool {
+        guard chipPool.indices.contains(index), !chipPool[index].isHidden else { return false }
+        chipPool[index].simulateTapForTesting()
+        return true
+    }
+    func tapDismissForTesting() {
+        handleDismissTouchDown()
+        handleDismissTap()
+    }
+    func accessibilityActivateHandleForTesting() -> Bool {
+        handleControl.accessibilityActivate()
     }
 
     private struct StyleKey: Equatable {
@@ -514,8 +532,8 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         )
         let accentCandidates = [
             theme.ui.accentColor?.rgba,
-            style.selectedLabelColor.alpha >= 120 ? style.selectedLabelColor.rgba : nil,
             style.selectedBorderColor.alpha >= 120 ? style.selectedBorderColor.rgba : nil,
+            style.selectedLabelColor.alpha >= 120 ? style.selectedLabelColor.rgba : nil,
             toolbar.activeBorderColor.alpha >= 120 ? toolbar.activeBorderColor.rgba : nil,
             style.selectedBackground.alpha >= 120 ? style.selectedBackground.rgba : nil,
             fgRgba,
@@ -536,7 +554,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             candidates: accentCandidates,
             over: effectiveAreaBase,
             fallbackForeground: fgRgba,
-            minRatio: 3.0
+            minRatio: KeyTaoColorMath.aiMarkMinContrast
         )
 
         if layout.placement == .afterCommit {
@@ -580,13 +598,16 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         handleControl.tintColor = layout.usesHabitSparkleColor
             ? Self.habitSparkleColor.uiColor
             : accentRgba.uiColor
-        handleControl.isDraggable = (layout.placement == .overlay || layout.placement == .freeRoom)
-        handleControl.isUserInteractionEnabled = (layout.placement == .overlay || layout.placement == .freeRoom)
+        let handleVisible = !candidates.isEmpty
+        let handleInteractive = handleVisible && (layout.placement == .overlay || layout.placement == .freeRoom)
+        handleControl.isDraggable = handleInteractive
+        handleControl.isUserInteractionEnabled = handleInteractive
         handleControl.showsBackdropPill = hasBgImage
             && (layout.placement == .freeRoom || (layout.placement == .afterCommit && !areaFillIsOpaque))
         handleControl.backdropPillColor = overlayBase.uiColor.withAlphaComponent(0.90)
         handleControl.updateAccessibility(
-            interactive: layout.placement == .overlay || layout.placement == .freeRoom,
+            visible: handleVisible,
+            interactive: handleInteractive,
             collapsed: layout.isCollapsed
         )
 
@@ -654,6 +675,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         if candidatesChanged || sourceChanged {
             self.candidates = candidates
             ensureChipPool(count: candidates.count, height: chipHeight)
+            isScrollDragging = false
             scroll.setContentOffset(.zero, animated: false)
         }
 
@@ -694,7 +716,9 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
     }
 
     func accessibleChildren() -> [Any] {
-        guard currentLayout.isVisible, !isHidden else { return [] }
+        guard currentLayout.isVisible, !isHidden, !accessibilityElementsHidden, !candidates.isEmpty else {
+            return []
+        }
         var items: [Any] = [handleControl]
         if currentLayout.showsChips {
             for index in candidates.indices where index < chipPool.count {
@@ -750,6 +774,8 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             }
             chip.onTap = { [weak self] pointInKeyboard, downMs in
                 guard let self else { return }
+                // A tap stops the glide, even when the next list is the same and nothing is rebuilt.
+                self.isScrollDragging = false
                 self.onTap?(TapEvent(
                     pointInSuperview: pointInKeyboard,
                     touchDownTimeMs: downMs,
@@ -897,8 +923,15 @@ private final class KeyTaoIOSAiHandleControl: UIControl {
         sparkle.loadingPhase = phase
     }
 
-    func updateAccessibility(interactive: Bool, collapsed: Bool) {
-        isAccessibilityElement = true
+    func updateAccessibility(visible: Bool, interactive: Bool, collapsed: Bool) {
+        isAccessibilityElement = visible
+        guard visible else {
+            accessibilityLabel = nil
+            accessibilityTraits = []
+            accessibilityValue = nil
+            accessibilityHint = nil
+            return
+        }
         accessibilityLabel = "AI 联想"
         if interactive {
             accessibilityTraits = .button
@@ -1115,6 +1148,14 @@ private final class KeyTaoIOSCloudChipButton: UIButton {
                 execute: work
             )
         }
+    }
+
+    func simulateTapForTesting() {
+        touchDownTimeMs = Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
+        longPressConsumed = false
+        touchDownPointInKeyboard = convert(CGPoint(x: bounds.midX, y: bounds.midY), to: findKeyboardSuperview())
+        onTouchStateChanged?(true)
+        handleTouchUpInside()
     }
 
     @objc private func handleTouchUpInside() {

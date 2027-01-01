@@ -876,7 +876,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             && !rawKeyboardEnglishMode && !candidatePanelExpanded
             && voiceDisplayPhase == .idle && !functionPanelActive && !isEmojiSearching
             && !usesFullHeightSymbolKeyboard() && visibleClipboardSuggestions.isEmpty
-            && !handwritingHasCandidates
+            && !handwritingHasCandidates && candidateMenu == nil
     }
     private var handwritingPadView: KeyTaoIOSHandwritingPadView?
     private var handwritingPadKeyIndex: Int?
@@ -1246,13 +1246,16 @@ final class KeyTaoIOSKeyboardView: UIView {
     private var aiSparkleDisplayLink: CADisplayLink?
     private var aiSparkleStartTime: CFTimeInterval = 0
     private var aiPanelLoading = false
-    private var isAiWorking: Bool { aiPanelLoading || aiRowModel.currentLayout().shouldPulseSparkle }
+    private var isAiWorking: Bool { aiPanelLoading || aiRowModel.isLoading }
 
     func setAiPanelLoading(_ loading: Bool) {
         guard aiPanelLoading != loading else { return }
         aiPanelLoading = loading
         syncAiSparkleAnimation()
-        setNeedsDisplay(candidateBarDrawingBounds)
+        let dirty = candidateBarContent() == .toolbar
+            ? (visibleToolbarAiButtonDirtyRect() ?? candidateBarDrawingBounds)
+            : candidateBarDrawingBounds
+        setNeedsDisplay(dirty)
     }
 
     private func cloudCandidate(from item: KeyTaoCandidateAiItem) -> KeyTaoCandidate {
@@ -1281,6 +1284,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         let timestampMs = nowMs ?? Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
         let previousLayout = aiRowModel.currentLayout()
         let beforeBar = currentCandidateBarSnapshot()
+        let wasAiWorking = isAiWorking
         let clipboardBlocksAi = !visibleClipboardSuggestions.isEmpty
         let effectiveCandidates = clipboardBlocksAi ? [] : candidates
         let effectivePostCommit = clipboardBlocksAi ? false : postCommit
@@ -1312,6 +1316,10 @@ final class KeyTaoIOSKeyboardView: UIView {
         let afterBar = currentCandidateBarSnapshot()
         guard afterBar != (lastCandidateBarSnapshot ?? beforeBar) else {
             syncAiSparkleAnimation()
+            // The toolbar draws its own AI icon; start and end of the work are not in the snapshot.
+            if wasAiWorking != isAiWorking, let rect = visibleToolbarAiButtonDirtyRect() {
+                setNeedsDisplay(rect)
+            }
             return
         }
         if previousLayout.isVisible != nextLayout.isVisible
@@ -1319,7 +1327,6 @@ final class KeyTaoIOSKeyboardView: UIView {
             || previousLayout.placement != nextLayout.placement {
             animateNextAiBarTransition = true
         }
-        syncAiSparkleAnimation()
         if isAsyncPredictionUpdate
             && previousLayout.placement == .afterCommit
             && nextLayout.placement == .afterCommit
@@ -1329,6 +1336,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             animateNextAiBarTransition = false
             accessibilityElementsDirty = true
             layoutCandidateAiBar(frameOnly: false)
+            syncAiSparkleAnimation()
             if keyGlassGroup != nil { layoutKeyGlass() }
             if candidateBackdrop != nil { layoutCandidateBackdrop() }
             lastCandidateBarSnapshot = currentCandidateBarSnapshot()
@@ -1340,6 +1348,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         } else {
             invalidateLayoutAndDisplay()
         }
+        syncAiSparkleAnimation()
     }
 
     func presentHabitSuggestionMenuForTesting(_ text: String) {
@@ -1375,6 +1384,18 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     var candidateAiBarForTesting: KeyTaoIOSCloudBar { candidateAiBar }
+    var isAiWorkingForTesting: Bool { isAiWorking }
+    var shouldRunAiSparkleDisplayLinkForTesting: Bool { hasVisibleMovingAiMark }
+    var toolbarAiColorForTesting: UIColor { aiSparkleAccentColor() }
+    static var sparklePhaseForTesting: CGFloat?
+    var inlinePreeditRectForTesting: CGRect { inlinePreeditRect }
+    /// Without the 8 pt of spare room in the measured width.
+    var inlinePreeditTextWidthForTesting: CGFloat { inlineCandidateMetricsCache.preeditWidth - 8 }
+    var candidateScrollXForTesting: CGFloat { candidateScrollX }
+    func tickAiSparkleAnimationForTesting() { tickAiSparkleAnimation() }
+    func toggleCandidatePanelForTesting() { toggleCandidatePanel() }
+    func closeCandidateMenuForTesting() { activateCandidateMenuAction("close") }
+    func scrollToolbarForTesting(to offset: CGFloat) { _ = scrollToolbar(to: offset) }
     var visibleCloudSuggestionTextsForTesting: [String] { aiRowModel.visibleSuggestions.map(\.text) }
     var nextCandidatePageButtonFrameForTesting: CGRect? {
         toolbarRects.first(where: { $0.action.command.type == KeyTaoCommandType.nextCandidatePage })?.drawingRect
@@ -2584,7 +2605,7 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func dismissCloudRowForClipboardSuggestions() {
         guard !visibleClipboardSuggestions.isEmpty else { return }
-        let hadAi = aiRowModel.mode != .none || !aiRowModel.visibleSuggestions.isEmpty
+        let hadAi = aiRowModel.mode != .none || !aiRowModel.visibleSuggestions.isEmpty || aiRowModel.isLoading
         guard hadAi else { return }
         let nowMs = Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
         aiRowModel.syncEngineState(
@@ -3326,8 +3347,44 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
+    private var hasVisibleMovingAiMark: Bool {
+        guard isAiWorking else { return false }
+        if !candidateAiBar.isHidden && aiRowModel.currentLayout().shouldPulseSparkle {
+            return true
+        }
+        return visibleToolbarAiButtonDirtyRect() != nil
+    }
+
+    private func visibleToolbarAiButtonDirtyRect() -> CGRect? {
+        guard !replacesToolbarWithCloudBar else { return nil }
+        switch candidateBarContent() {
+        case .toolbar:
+            guard let item = toolbarRects.first(where: { $0.action.icon == .ai }) else { return nil }
+            let clipped = (item.drawingRect ?? item.rect)
+                .insetBy(dx: -keyDrawingPadding.width, dy: -keyDrawingPadding.height)
+                .intersection(toolbarViewportRect())
+            return clipped.isNull || clipped.isEmpty ? nil : clipped
+        case .candidates:
+            guard aiPanelLoading else { return nil }
+            let leftPadding = panelGap * 1.5
+            let badgeSize = min(18, max(12, config.candidateBarHeightDp - 10))
+            let badgeRight = inlineCandidateViewport.isEmpty
+                ? candidateBarContentWidth - leftPadding
+                : inlineCandidateViewport.maxX
+            let badgeLeft = inlineCandidateViewport.isEmpty ? leftPadding : inlineCandidateViewport.minX
+            return CGRect(
+                x: max(badgeLeft, badgeRight - 14 - badgeSize / 2),
+                y: (config.candidateBarHeightDp - badgeSize) / 2,
+                width: badgeSize,
+                height: badgeSize
+            ).insetBy(dx: -2, dy: -2)
+        default:
+            return nil
+        }
+    }
+
     private func syncAiSparkleAnimation() {
-        let shouldAnimate = isAiWorking && window != nil && !UIAccessibility.isReduceMotionEnabled
+        let shouldAnimate = hasVisibleMovingAiMark && window != nil && !UIAccessibility.isReduceMotionEnabled
         if shouldAnimate {
             if aiSparkleDisplayLink == nil {
                 aiSparkleStartTime = CACurrentMediaTime()
@@ -3347,19 +3404,21 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     @objc private func tickAiSparkleAnimation() {
-        let phase = aiSparklePhase()
-        if aiRowModel.currentLayout().shouldPulseSparkle {
-            candidateAiBar.setSparkleLoadingPhase(phase)
-        } else {
-            candidateAiBar.setSparkleLoadingPhase(nil)
+        guard hasVisibleMovingAiMark else {
+            stopAiSparkleAnimation()
+            return
         }
-        if aiPanelLoading {
-            setNeedsDisplay(candidateBarDrawingBounds)
+        let phase = aiSparklePhase()
+        let rowPulses = !candidateAiBar.isHidden && aiRowModel.currentLayout().shouldPulseSparkle
+        candidateAiBar.setSparkleLoadingPhase(rowPulses ? phase : nil)
+        if let rect = visibleToolbarAiButtonDirtyRect() {
+            setNeedsDisplay(rect)
         }
     }
 
     private func aiSparklePhase() -> CGFloat? {
         guard isAiWorking else { return nil }
+        if let fixed = Self.sparklePhaseForTesting { return fixed }
         if UIAccessibility.isReduceMotionEnabled { return 0.5 }
         let elapsed = CACurrentMediaTime() - aiSparkleStartTime
         return CGFloat((elapsed / 1.3).truncatingRemainder(dividingBy: 1.0))
@@ -5597,6 +5656,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         statusMessageDismissRect = barContent == .statusMessage ? statusMessageDismissLayout() : nil
         memoryReminderActionRect = barContent == .memoryReminder ? memoryReminderActionRectLayout() : nil
+        syncAiSparkleAnimation()
     }
 
     func update(memoryReminderStep step: Int?) {
@@ -6196,7 +6256,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
             elements.append(element)
         }
-        if !candidateAiBar.isHidden {
+        if !candidateAiBar.isHidden && !candidateAiBar.accessibilityElementsHidden {
             elements.append(contentsOf: candidateAiBar.accessibleChildren())
         }
         return elements
@@ -11177,12 +11237,17 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func layoutCandidateAiBar(frameOnly: Bool = false) {
         let aiLayout = aiRowModel.currentLayout()
-        guard aiLayout.isVisible, !aiRowModel.visibleSuggestions.isEmpty, bounds.width > 0,
+        let isWaiting = aiRowModel.visibleSuggestions.isEmpty
+        guard aiLayout.isVisible, bounds.width > 0,
               candidateMenu == nil, allowsCloudBar else {
             candidateAiBar.layer.removeAllAnimations()
             candidateAiBar.isHidden = true
             candidateAiBar.isUserInteractionEnabled = false
             candidateAiBar.releaseHiddenResources()
+            // A hidden row cannot be held by a finger; otherwise its old list would come back.
+            if aiRowModel.isInteractingWithSuggestions {
+                aiRowModel.endSuggestionInteraction(nowMs: Int64(ProcessInfo.processInfo.systemUptime * 1000.0))
+            }
             animateNextAiBarTransition = false
             return
         }
@@ -11206,7 +11271,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         let wasHidden = candidateAiBar.isHidden
         candidateAiBar.isHidden = false
-        candidateAiBar.isUserInteractionEnabled = true
+        candidateAiBar.isUserInteractionEnabled = !isWaiting
+        candidateAiBar.accessibilityElementsHidden = isWaiting
         if frameOnly && !wasHidden {
             candidateAiBar.updateLayoutFrameOnly(aiLayout)
             if candidateAiBar.frame != targetFrame {
@@ -11275,7 +11341,9 @@ final class KeyTaoIOSKeyboardView: UIView {
         } else {
             let nowMs = Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
             aiRowModel.endSuggestionInteraction(nowMs: nowMs)
-            invalidateLayoutAndDisplay()
+            if currentCandidateBarSnapshot() != lastCandidateBarSnapshot {
+                invalidateLayoutAndDisplay()
+            }
         }
     }
 
@@ -11310,6 +11378,9 @@ final class KeyTaoIOSKeyboardView: UIView {
         case .suggestion(let suggestionIndex):
             if aiRowModel.visibleSuggestions.indices.contains(suggestionIndex) {
                 let candidate = cloudCandidate(from: aiRowModel.visibleSuggestions[suggestionIndex])
+                // The tap ends the touch on this list; otherwise the next own words and the AI
+                // answer for them would be dropped as arriving under the finger.
+                aiRowModel.endSuggestionInteraction(nowMs: event.touchDownTimeMs)
                 performSelectionFeedback()
                 onSelectCloudCandidate?(candidate)
             }
@@ -11320,6 +11391,8 @@ final class KeyTaoIOSKeyboardView: UIView {
                 invalidateLayoutAndDisplay()
             }
         case .dismiss:
+            // ✕ also ends a glide; otherwise the dismissed list would stay.
+            aiRowModel.endSuggestionInteraction(nowMs: event.touchDownTimeMs)
             performSelectionFeedback(playSound: false)
             onDismissCloudPrediction?()
         }
@@ -13616,6 +13689,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         guard scrollX != toolbarScrollX else { return false }
         toolbarScrollX = scrollX
         toolbarRects = toolbarLayout()
+        syncAiSparkleAnimation()
         layoutKeyGlass()
         accessibilityElementsDirty = true
         setNeedsDisplay()

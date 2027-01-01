@@ -227,8 +227,22 @@ private func testLoadingWaitingAndAfterCommitAndHeightInvariance() {
     model.onKeyPressed(newCode: "sj", nowMs: 100)
     model.setLoading(true)
     let waitingLayout = model.currentLayout()
-    expect(!waitingLayout.isVisible, "nothing shown while waiting")
-    expect(!waitingLayout.shouldPulseSparkle, "no pulse when sparkle button is not present")
+    expect(waitingLayout.isVisible && waitingLayout.shouldPulseSparkle, "the moving sparkle shows that AI works")
+    expect(!waitingLayout.showsChips && waitingLayout.width == KeyTaoCandidateAiRowModel.minHandleWidth,
+           "a full row gives the waiting sparkle only its own width")
+    expect(waitingLayout.extraCandidateTrailingPadding == 0, "waiting adds no trailing padding so nothing jumps when AI ends empty")
+    // In free room the sparkle waits where the answer opens.
+    model.setGeometry(rowWidth: 320, candidatesNaturalWidth: 100)
+    let freeRoomWaiting = model.currentLayout()
+    expect(freeRoomWaiting.isVisible && freeRoomWaiting.placement == .freeRoom && freeRoomWaiting.shouldPulseSparkle,
+           "freeRoom waiting sparkle is visible and pulses")
+    expect(freeRoomWaiting.width == freeRoomWaiting.openWidth && !freeRoomWaiting.showsChips,
+           "free room: the sparkle does not jump when the answer arrives")
+    expect(freeRoomWaiting.extraCandidateTrailingPadding == 0, "freeRoom waiting adds zero trailing padding")
+    model.setGeometry(rowWidth: 320, candidatesNaturalWidth: 400)
+    model.setLoading(false)
+    expect(!model.currentLayout().isVisible, "without an answer the sparkle leaves again")
+    model.setLoading(true)
 
     model.onSuggestionsArrived(makeSuggestions("时间"), forCode: "sj", nowMs: 200)
     expect(model.currentLayout().shouldPulseSparkle, "sparkle may pulse when button is already there")
@@ -316,8 +330,11 @@ private func testSeededRandomWalks() {
             )
             expectClose(inset, 0, "walk \(walk) step \(step): topInset must stay 0")
 
-            // 2. Nothing stale is ever visible.
-            if layout.placement == .freeRoom || layout.placement == .overlay {
+            // 2. Nothing stale is ever visible; without a list only the moving sparkle may show.
+            if model.visibleSuggestions.isEmpty {
+                expect(!layout.isVisible || (layout.shouldPulseSparkle && !layout.showsChips),
+                       "walk \(walk) step \(step): empty row visible")
+            } else if layout.placement == .freeRoom || layout.placement == .overlay {
                 expect(model.visibleSuggestionsCode == model.currentCode, "walk \(walk) step \(step): stale code visible")
                 expect(model.visibleSuggestionsGeneration == model.codeGeneration, "walk \(walk) step \(step): stale generation visible")
                 expect(nowMs >= model.lastKeyPressTimeMs + model.delayMs, "walk \(walk) step \(step): suggestions visible before delayMs")
@@ -329,7 +346,7 @@ private func testSeededRandomWalks() {
                 let totalWithPad = nat + layout.extraCandidateTrailingPadding
                 let maxScroll = max(0, totalWithPad - rowWidth)
                 let lastRightAtMaxScroll = nat - maxScroll
-                let uncoveredRight: CGFloat = (layout.isVisible && layout.placement == .overlay)
+                let uncoveredRight: CGFloat = (!model.visibleSuggestions.isEmpty && layout.isVisible && layout.placement == .overlay)
                     ? (rowWidth - layout.width)
                     : rowWidth
                 expect(

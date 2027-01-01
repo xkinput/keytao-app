@@ -347,12 +347,20 @@ class KeytaoCloudPredictionTest {
     }
 
     @Test
-    fun waitingShowsNothingUnlessButtonAlreadyPresent() {
+    fun waitingShowsOnlyTheMovingSparkleAndLetsTapsThrough() {
         val model = AiCandidateRowModel()
         model.onKey(nowMs = 0L, nextCode = "sj", hasComposition = true)
-        model.setLoading(true)
         assertEquals(AiRowMode.HIDDEN, model.resolveMode(400f, 600f))
-        assertFalse(model.shouldPulseSparkle(model.resolveMode(400f, 600f)))
+        model.setLoading(true)
+        assertEquals(AiRowMode.FREE_ROOM, model.resolveMode(400f, 100f))
+        assertEquals(AiRowMode.OVERLAY_SHRUNK, model.resolveMode(400f, 600f))
+        assertTrue(model.shouldPulseSparkle(model.resolveMode(400f, 600f)))
+        val waiting = model.computeGeometry(0f, 400f, 600f, 40f, 40f, 4f)
+        assertEquals(40f, waiting.width, 0.01f)
+        assertEquals(AiTouchOwner.CANDIDATES, model.touchOwnerAt(390f, waiting, 10L, 3))
+        assertEquals(AiTapResult.CommitCandidate(3), model.resolveTap(10L, 390f, waiting, 3, null))
+        model.setLoading(false)
+        assertEquals(AiRowMode.HIDDEN, model.resolveMode(400f, 600f))
 
         // Once user shrunk an active overlay, the button is already there and may pulse while loading.
         model.syncFromEngineState(
@@ -626,6 +634,7 @@ class KeytaoCloudPredictionTest {
         )
 
         val samples = listOf(
+            Sample("keycap-light", false, KeytaoRgba(0xC8, 0xC0, 0xAD), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0x35, 0x33, 0x2F), KeytaoRgba(0xC2, 0x48, 0x15), KeytaoRgba(0xFF, 0xFF, 0xFF), KeytaoRgba(0xF4, 0xEE, 0xE0), KeytaoRgba(0x35, 0x33, 0x2F), KeytaoRgba(0xC2, 0x48, 0x15)),
             Sample("blank-light", false, KeytaoRgba(0xF5, 0xF5, 0xF2), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0x1C, 0x1C, 0x1A), KeytaoRgba(0x3F, 0x6F, 0xD8), KeytaoRgba(0xFF, 0xFF, 0xFF), KeytaoRgba(0xFF, 0xFF, 0xFF), KeytaoRgba(0x1C, 0x1C, 0x1A), KeytaoRgba(0x3F, 0x6F, 0xD8)),
             Sample("blank-dark", true, KeytaoRgba(0x11, 0x11, 0x10), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0xF1, 0xF0, 0xEC), KeytaoRgba(0x4F, 0x7F, 0xE8), KeytaoRgba(0xFF, 0xFF, 0xFF), KeytaoRgba(0x28, 0x28, 0x26), KeytaoRgba(0xF1, 0xF0, 0xEC), KeytaoRgba(0x6E, 0xA8, 0xFF)),
             Sample("ridge-light", false, KeytaoRgba(0xEF, 0xE9, 0xDB), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0x2C, 0x26, 0x20), KeytaoRgba(0xA9, 0x2C, 0x1D), KeytaoRgba(0xFB, 0xF4, 0xE6), KeytaoRgba(0xFB, 0xF7, 0xEC, 0xCC), KeytaoRgba(0x2C, 0x26, 0x20), KeytaoRgba(0xA9, 0x2C, 0x1D)),
@@ -677,10 +686,7 @@ class KeytaoCloudPredictionTest {
                 "${s.name} chip contrast must be >= 4.5",
                 KeytaoColorMath.contrastRatio(colors.chipForeground, colors.chipBackground) >= 4.5,
             )
-            assertTrue(
-                "${s.name} accent contrast must be >= 3.0",
-                KeytaoColorMath.contrastRatio(colors.accent, colors.overlayBackground) >= 3.0,
-            )
+            assertEquals("${s.name} AI mark keeps the theme colour", s.accent, colors.accent)
         }
     }
 
@@ -1006,5 +1012,98 @@ class KeytaoCloudPredictionTest {
                 viewSrc.contains("\"忘记\"") &&
                 viewSrc.contains("onForgetHabitSuggestion(menu.text)"),
         )
+    }
+
+    @Test
+    fun waitingSparkleDoesNotClipCandidateAccessibilityTouchRect() {
+        val model = AiCandidateRowModel()
+        model.onKey(nowMs = 100L, nextCode = "sj", hasComposition = true)
+        model.setLoading(true)
+
+        // Full candidate row while waiting: opaque backdrop is shown behind ✦, but no suggestions exist,
+        // so TalkBack must keep candidates' full touch rects instead of clipping a 40dp dead zone.
+        val waitingGeo = model.computeGeometry(0f, 400f, 600f, 40f, 40f, 4f)
+        assertEquals(AiRowMode.OVERLAY_SHRUNK, waitingGeo.mode)
+        assertTrue(waitingGeo.visible && waitingGeo.opaqueBackdrop)
+        assertFalse(model.hasVisibleSuggestions)
+        assertFalse(
+            "waiting sparkle must not clip candidate TalkBack touch rects",
+            model.clipsCandidateAccessibilityTouch(waitingGeo),
+        )
+
+        // Once suggestions arrive in overlay mode, TalkBack exposes AI handle/chips and clips underlying candidates.
+        model.syncFromEngineState(
+            nowMs = 300L,
+            state = composingAiState("sj", listOf("时间还没定"), nativeCount = 5),
+            rowWidth = 400f,
+            candidatesContentWidth = 600f,
+        )
+        val expandedGeo = model.computeGeometry(0f, 400f, 600f, 40f, 40f, 4f)
+        assertEquals(AiRowMode.OVERLAY_EXPANDED, expandedGeo.mode)
+        assertTrue(model.clipsCandidateAccessibilityTouch(expandedGeo))
+
+        // Shrunk overlay with real suggestions still exposes the expandable handle and clips beneath it.
+        model.onCandidateScrollStarted(400f, 600f)
+        val shrunkWithSuggestionsGeo = model.computeGeometry(0f, 400f, 600f, 40f, 40f, 4f)
+        assertEquals(AiRowMode.OVERLAY_SHRUNK, shrunkWithSuggestionsGeo.mode)
+        assertTrue(model.clipsCandidateAccessibilityTouch(shrunkWithSuggestionsGeo))
+
+        // Free-room mode never overlaps candidates so it never clips them.
+        val freeRoomGeo = model.computeGeometry(0f, 400f, 100f, 40f, 40f, 4f)
+        assertEquals(AiRowMode.FREE_ROOM, freeRoomGeo.mode)
+        assertFalse(model.clipsCandidateAccessibilityTouch(freeRoomGeo))
+    }
+
+    @Test
+    fun isTypingVisibleFollowsSameRuleAsResolveModeWhileWaiting() {
+        val model = AiCandidateRowModel()
+        // Inline English / 0 native candidates while composing and AI is working.
+        model.onKey(nowMs = 100L, nextCode = "Documetn", hasComposition = true)
+        assertFalse(model.isTypingVisible())
+        assertEquals(AiRowMode.HIDDEN, model.resolveMode(rowWidth = 400f, candidatesContentWidth = 0f))
+
+        model.setLoading(true)
+        assertEquals(AiRowMode.FREE_ROOM, model.resolveMode(rowWidth = 400f, candidatesContentWidth = 0f))
+        assertTrue(
+            "isTypingVisible() must be true while waiting in composing even when userShrunk is false",
+            model.isTypingVisible(),
+        )
+        assertEquals(AiRowMode.OVERLAY_SHRUNK, model.resolveMode(rowWidth = 400f, candidatesContentWidth = 600f))
+        assertTrue(model.isTypingVisible())
+
+        model.setLoading(false)
+        assertFalse(model.isTypingVisible())
+        assertEquals(AiRowMode.HIDDEN, model.resolveMode(rowWidth = 400f, candidatesContentWidth = 0f))
+
+        // Disallowed must hide both.
+        model.setLoading(true)
+        model.setAiAllowed(false)
+        assertFalse(model.isTypingVisible())
+        assertEquals(AiRowMode.HIDDEN, model.resolveMode(rowWidth = 400f, candidatesContentWidth = 0f))
+    }
+
+    @Test
+    fun waitingAddsNoExtraCandidateTrailingSpace() {
+        val model = AiCandidateRowModel()
+        model.onKey(nowMs = 100L, nextCode = "sj", hasComposition = true)
+        model.setLoading(true)
+        val waiting = model.computeGeometry(0f, 400f, 600f, 40f, 40f, 4f)
+        assertEquals(AiRowMode.OVERLAY_SHRUNK, waiting.mode)
+        assertEquals(
+            "waiting sparkle must not add extra candidate trailing space that snaps when AI ends empty",
+            0f,
+            waiting.extraCandidateTrailingSpace,
+            0.001f,
+        )
+        // Once real suggestions arrive, overlay reserves trailing space so scrolled candidates remain reachable.
+        model.syncFromEngineState(
+            nowMs = 300L,
+            state = composingAiState("sj", listOf("时间还没定"), nativeCount = 5),
+            rowWidth = 400f,
+            candidatesContentWidth = 600f,
+        )
+        val expanded = model.computeGeometry(0f, 400f, 600f, 40f, 40f, 4f)
+        assertEquals(AiRowMode.OVERLAY_EXPANDED, expanded.mode)
+        assertEquals(expanded.width, expanded.extraCandidateTrailingSpace, 0.01f)
     }
 }

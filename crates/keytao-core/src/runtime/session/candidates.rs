@@ -28,7 +28,6 @@ impl ImeRuntimeSession {
         // iOS uses page indices for cloud chips and global indices for expanded native candidates.
         let select_cloud = !cfg!(target_os = "ios") || !global;
         if select_cloud && commits.composing_candidate(index).is_some() {
-            commits.space = cfg!(target_os = "ios");
             return self.select_composing_prediction(index, AiAcceptSource::Other, commits);
         }
         if select_cloud {
@@ -36,7 +35,6 @@ impl ImeRuntimeSession {
                 if state.committed.is_some() && is_ai {
                     commits.record_ai_accept(AiAcceptSource::Other, is_correction);
                 }
-                commits.space = cfg!(target_os = "ios");
                 return Some(state);
             }
         }

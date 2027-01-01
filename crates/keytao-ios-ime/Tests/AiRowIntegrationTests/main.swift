@@ -396,9 +396,14 @@ final class MockDocumentProxy: NSObject, UITextDocumentProxy {
 final class TestKeyboardController: KeyTaoKeyboardViewController {
     var mockHasFullAccess = true
     let mockProxy = MockDocumentProxy()
+    var recordedCandidateSelections: [(index: Int, global: Bool)] = []
 
     override var hasFullAccess: Bool { mockHasFullAccess }
     override var textDocumentProxy: UITextDocumentProxy { mockProxy }
+    override func keyboardView(_ view: KeyTaoIOSKeyboardView, didSelectCandidate index: Int, global: Bool) {
+        recordedCandidateSelections.append((index, global))
+        super.keyboardView(view, didSelectCandidate: index, global: global)
+    }
 }
 
 // MARK: - Helpers
@@ -1699,6 +1704,531 @@ func test15_WordCardCodeSuggestWiring() {
     StubRuntime.shared.schemasJson = nil
 }
 
+/// A tap on a suggestion ends the touch on the old list: the next own words show at once
+/// and the AI answer for them still arrives, exactly as on a PC.
+func test16_ChipTapKeepsNextListAndAi() {
+    let vc = makeController()
+    let kbView = vc.keyboardViewForTesting()!
+    vc.beginAppearanceTransition(true, animated: false)
+    vc.endAppearanceTransition()
+    let first = makePostCommitState(texts: ["下午", "开会"], predictionSource: "habit")
+    StubRuntime.shared.currentState = first
+    vc.applyStateForTesting(first)
+    kbView.layoutIfNeeded()
+    var next = makePostCommitState(texts: ["三点", "见"], predictionSource: "habit")
+    next.committed = "下午"
+    next.accepted = true
+    StubRuntime.shared.onSelectCandidate = { _ in next }
+    defer { StubRuntime.shared.onSelectCandidate = nil }
+    vc.mockProxy.resetCounters()
+    expect(kbView.candidateAiBarForTesting.tapChipForTesting(at: 0), "T16: suggestion chip exists and taps")
+    kbView.layoutIfNeeded()
+    expect(vc.mockProxy.insertedTexts == ["下午"], "T16: tap commits, got \(vc.mockProxy.insertedTexts)")
+    expect(kbView.visibleCloudSuggestionTextsForTesting == ["三点", "见"],
+           "T16: tap shows the next own words, got \(kbView.visibleCloudSuggestionTextsForTesting)")
+
+    StubRuntime.shared.currentState = makePostCommitState(texts: ["三点半", "三点", "见"], predictionSource: "mixed")
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    expect(kbView.visibleCloudSuggestionTextsForTesting == ["三点半", "三点", "见"],
+           "T16: AI supplements the next own words, got \(kbView.visibleCloudSuggestionTextsForTesting)")
+}
+
+/// The AI icon moves from the first moment AI works, with or without a list, as on a PC.
+func test17_AiIconMovesWhileAiWorksWithoutList() {
+    let vc = makeController()
+    let kbView = vc.keyboardViewForTesting()!
+    vc.beginAppearanceTransition(true, animated: false)
+    vc.endAppearanceTransition()
+    let bar = kbView.candidateAiBarForTesting
+
+    // After a commit without own words the toolbar stays and its AI icon moves.
+    let idle = KeyTaoImeState.empty
+    StubRuntime.shared.currentState = idle
+    vc.applyStateForTesting(idle)
+    kbView.layoutIfNeeded()
+    expect(!kbView.isAiWorkingForTesting, "T17: icon rests while AI does nothing")
+    var loading = idle
+    loading.predictionLoading = true
+    StubRuntime.shared.currentState = loading
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    kbView.layoutIfNeeded()
+    expect(kbView.isAiWorkingForTesting && bar.isHidden, "T17: toolbar AI icon moves while AI works after a commit")
+    StubRuntime.shared.currentState = idle
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    expect(!kbView.isAiWorkingForTesting, "T17: icon rests when AI ends without an answer")
+
+    // While typing, the sparkle waits where the answer will open and lets taps through.
+    let typing = makeTypingState(preedit: "sj")
+    StubRuntime.shared.currentState = typing
+    vc.applyStateForTesting(typing)
+    kbView.layoutIfNeeded()
+    expect(bar.isHidden, "T17: nothing covers the candidates before AI works")
+    var typingLoading = typing
+    typingLoading.predictionLoading = true
+    StubRuntime.shared.currentState = typingLoading
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    kbView.layoutIfNeeded()
+    expect(!bar.isHidden && kbView.cloudAiRowLayoutForTesting.shouldPulseSparkle, "T17: moving sparkle shows while typing")
+    expect(!bar.isUserInteractionEnabled, "T17: taps reach the candidates below the waiting sparkle")
+    expect(bar.sparkleColorForTesting == kbView.toolbarAiColorForTesting, "T17: the sparkle keeps the theme colour")
+    StubRuntime.shared.currentState = typing
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    kbView.layoutIfNeeded()
+    expect(bar.isHidden, "T17: sparkle leaves when AI ends without an answer")
+}
+
+/// MF1: VoiceOver must not reach or activate the waiting sparkle; candidates below stay reachable.
+func test18_WaitingSparkleHiddenFromVoiceOver() {
+    let view = makeKeyboardView(width: 411)
+    let delegate = TestKeyboardController()
+    view.delegate = delegate
+    let bar = view.candidateAiBarForTesting
+
+    var typingLoading = makeTypingState(
+        preedit: "sj",
+        nativeTexts: ["时间", "事件", "世间", "实践", "实际", "设计", "手机", "数据"]
+    )
+    typingLoading.predictionLoading = true
+    view.update(state: typingLoading)
+    view.updateCloudPredictions(candidates: [], postCommit: false, loading: true, nowMs: 100)
+    view.layoutIfNeeded()
+    expect(!bar.isHidden && view.cloudAiRowLayoutForTesting.shouldPulseSparkle, "T18/MF1: waiting sparkle visible")
+
+    let a11yElements = (view.accessibilityElements as? [NSObject]) ?? []
+    let hasAiHandle = a11yElements.contains {
+        ($0 as? UIView)?.accessibilityIdentifier == "keytao-cloud-handle"
+            || ($0 as? UIAccessibilityIdentification)?.accessibilityIdentifier == "keytao-cloud-handle"
+            || $0.accessibilityLabel == "AI 联想"
+    }
+    expect(!hasAiHandle, "T18/MF1: waiting sparkle must not appear in keyboard accessibilityElements")
+    expect(bar.accessibleChildren().isEmpty, "T18/MF1: waiting cloud bar must expose zero accessibleChildren")
+
+    expect(!bar.accessibilityActivateHandleForTesting(), "T18/MF1: waiting sparkle must not activate via VoiceOver")
+    expect(delegate.recordedCandidateSelections.isEmpty, "T18/MF1: activating waiting handle must not select anything")
+
+    let candidateElements = a11yElements.filter {
+        (($0 as? UIAccessibilityIdentification)?.accessibilityIdentifier ?? "").hasPrefix("keytao-candidate-")
+    }
+    expect(candidateElements.count >= 4, "T18/MF1: candidates stay reachable in VoiceOver, got \(candidateElements.count)")
+    if let lastCand = candidateElements.last {
+        expect(lastCand.accessibilityActivate(), "T18/MF1: candidate under waiting sparkle remains activatable")
+        expect(delegate.recordedCandidateSelections.count == 1,
+               "T18/MF1: activating candidate selects it, got \(delegate.recordedCandidateSelections)")
+    }
+
+    // Once real AI suggestions arrive, the handle becomes reachable again.
+    let arrived = makeTypingState(
+        preedit: "sj",
+        nativeTexts: ["时间", "事件", "世间", "实践"],
+        cloudTexts: ["时间还没定"]
+    )
+    view.update(state: arrived)
+    view.updateCloudPredictions(candidates: arrived.cloudCandidates, postCommit: false, loading: false, nowMs: 200)
+    view.layoutIfNeeded()
+    let arrivedElements = (view.accessibilityElements as? [NSObject]) ?? []
+    let hasHandleAfter = arrivedElements.contains {
+        (($0 as? UIView)?.accessibilityIdentifier == "keytao-cloud-handle"
+            || ($0 as? UIAccessibilityIdentification)?.accessibilityIdentifier == "keytao-cloud-handle")
+            && $0.accessibilityLabel == "AI 联想"
+    }
+    expect(hasHandleAfter, "T18/MF1: AI handle becomes reachable once suggestions arrive")
+}
+
+/// MF2: Tapping a post-commit suggestion chip while the list is still gliding must not lock the next list.
+func test19_ChipTapWhileGlidingDoesNotLockNextList() {
+    let vc = makeController()
+    let kbView = vc.keyboardViewForTesting()!
+    vc.beginAppearanceTransition(true, animated: false)
+    vc.endAppearanceTransition()
+    let bar = kbView.candidateAiBarForTesting
+
+    let first = makePostCommitState(
+        texts: ["下午", "开会", "讨论", "项目", "进度", "安排", "计划", "总结"],
+        predictionSource: "habit"
+    )
+    StubRuntime.shared.currentState = first
+    vc.applyStateForTesting(first)
+    kbView.layoutIfNeeded()
+
+    var next = makePostCommitState(texts: ["三点", "见"], predictionSource: "habit")
+    next.committed = "下午"
+    next.accepted = true
+    StubRuntime.shared.onSelectCandidate = { _ in
+        StubRuntime.shared.currentState = next
+        return next
+    }
+    defer { StubRuntime.shared.onSelectCandidate = nil }
+
+    bar.simulateScrollGlideForTesting()
+    expect(bar.tapChipForTesting(at: 0), "T19/MF2: chip tap while gliding succeeds")
+    kbView.layoutIfNeeded()
+    expect(kbView.visibleCloudSuggestionTextsForTesting == ["三点", "见"],
+           "T19/MF2: next own-word list shows, got \(kbView.visibleCloudSuggestionTextsForTesting)")
+
+    StubRuntime.shared.currentState = makePostCommitState(texts: ["三点半", "三点", "见"], predictionSource: "mixed")
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    kbView.layoutIfNeeded()
+    expect(kbView.visibleCloudSuggestionTextsForTesting == ["三点半", "三点", "见"],
+           "T19/MF2: AI answer supplements next list after gliding tap, got \(kbView.visibleCloudSuggestionTextsForTesting)")
+
+    // The same list again: nothing is rebuilt, and the AI answer must still get in.
+    bar.simulateScrollGlideForTesting()
+    next = makePostCommitState(texts: ["三点半", "三点", "见"], predictionSource: "mixed")
+    next.committed = "三点半"
+    next.accepted = true
+    expect(bar.tapChipForTesting(at: 0), "T19: chip tap on the same list succeeds")
+    StubRuntime.shared.currentState = makePostCommitState(texts: ["开会", "三点半"], predictionSource: "mixed")
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    kbView.layoutIfNeeded()
+    expect(kbView.visibleCloudSuggestionTextsForTesting == ["开会", "三点半"],
+           "T19: AI answer gets in after an identical list, got \(kbView.visibleCloudSuggestionTextsForTesting)")
+}
+
+/// A dismissed or cleared list must not come back after a panel closes, even when it was still gliding.
+func test23_DismissedGlidingListStaysAwayAfterPanel() {
+    for viaDismiss in [true, false] {
+        let vc = makeController()
+        let kbView = vc.keyboardViewForTesting()!
+        kbView.update(clipboardFullAccess: true)
+        vc.beginAppearanceTransition(true, animated: false)
+        vc.endAppearanceTransition()
+        let list = makePostCommitState(
+            texts: ["下午", "开会", "讨论", "项目", "进度", "安排", "计划", "总结"],
+            predictionSource: "habit"
+        )
+        StubRuntime.shared.currentState = list
+        vc.applyStateForTesting(list)
+        kbView.layoutIfNeeded()
+        expect(kbView.visibleCloudSuggestionTextsForTesting.count == 8, "T23: list shows before the glide")
+
+        kbView.candidateAiBarForTesting.simulateScrollGlideForTesting()
+        if viaDismiss {
+            StubRuntime.shared.currentState = KeyTaoImeState.empty
+            kbView.candidateAiBarForTesting.tapDismissForTesting()
+            kbView.layoutIfNeeded()
+            expect(kbView.visibleCloudSuggestionTextsForTesting.isEmpty,
+                   "T23: ✕ removes a gliding list at once, got \(kbView.visibleCloudSuggestionTextsForTesting)")
+        }
+        kbView.dispatchKeyCommandForTesting(.panel("clipboard"))
+        kbView.layoutIfNeeded()
+        StubRuntime.shared.currentState = KeyTaoImeState.empty
+        StubRuntime.shared.triggerPredictionCallback()
+        drainMainQueue()
+        kbView.dispatchKeyCommandForTesting(.panel("close"))
+        kbView.layoutIfNeeded()
+        expect(kbView.visibleCloudSuggestionTextsForTesting.isEmpty,
+               "T23: old list stays away after the panel (✕ \(viaDismiss)), got \(kbView.visibleCloudSuggestionTextsForTesting)")
+    }
+}
+
+/// MF4: Icon stops when AI stops (and late answers show) regardless of which panel was open meanwhile,
+/// and the display link runs only while a moving AI mark is actually on screen.
+func test20_AiIconStopsAndLateAnswerShowsAcrossAllPanels() {
+    let vc = makeController()
+    let kbView = vc.keyboardViewForTesting()!
+    kbView.update(clipboardFullAccess: true)
+    vc.beginAppearanceTransition(true, animated: false)
+    vc.endAppearanceTransition()
+
+    func startPostCommitLoading() {
+        let idle = KeyTaoImeState.empty
+        StubRuntime.shared.currentState = idle
+        vc.applyStateForTesting(idle)
+        var loading = idle
+        loading.predictionLoading = true
+        StubRuntime.shared.currentState = loading
+        StubRuntime.shared.triggerPredictionCallback()
+        drainMainQueue()
+        kbView.layoutIfNeeded()
+        expect(kbView.isAiWorkingForTesting && kbView.shouldRunAiSparkleDisplayLinkForTesting,
+               "T20/MF4: setup post-commit toolbar loading active")
+    }
+
+    // 1. Word card: AI stops while open -> icon rests after close; late answer while open -> shows after close.
+    startPostCommitLoading()
+    vc.openWordCardForTesting()
+    kbView.layoutIfNeeded()
+    expect(!kbView.isAiWorkingForTesting && !kbView.shouldRunAiSparkleDisplayLinkForTesting,
+           "T20/MF4: word card suppresses loading and display link")
+    StubRuntime.shared.currentState = KeyTaoImeState.empty
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    vc.closeWordCardForTesting()
+    kbView.layoutIfNeeded()
+    expect(!kbView.isAiWorkingForTesting, "T20/MF4: word card close does not revive stopped AI")
+
+    startPostCommitLoading()
+    vc.openWordCardForTesting()
+    let latePost = makePostCommitState(texts: ["晚点说", "好的"], predictionSource: "ai")
+    StubRuntime.shared.currentState = latePost
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    vc.closeWordCardForTesting()
+    kbView.layoutIfNeeded()
+    expect(kbView.visibleCloudSuggestionTextsForTesting == ["晚点说", "好的"],
+           "T20/MF4: late answer shows after word card closes, got \(kbView.visibleCloudSuggestionTextsForTesting)")
+
+    // 2. AI panel: AI stops while open -> rests; late answer -> shows.
+    startPostCommitLoading()
+    vc.openAiPanelForTesting()
+    kbView.layoutIfNeeded()
+    expect(!kbView.isAiWorkingForTesting, "T20/MF4: AI panel suppresses toolbar prediction loading")
+    StubRuntime.shared.currentState = KeyTaoImeState.empty
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    vc.closeAiPanelForTesting()
+    kbView.layoutIfNeeded()
+    expect(!kbView.isAiWorkingForTesting, "T20/MF4: AI panel close does not revive stopped AI")
+
+    startPostCommitLoading()
+    vc.openAiPanelForTesting()
+    StubRuntime.shared.currentState = latePost
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    vc.closeAiPanelForTesting()
+    kbView.layoutIfNeeded()
+    expect(kbView.visibleCloudSuggestionTextsForTesting == ["晚点说", "好的"],
+           "T20/MF4: late answer shows after AI panel closes, got \(kbView.visibleCloudSuggestionTextsForTesting)")
+
+    // 3. Function panel: display link stops while open; AI stops -> rests; late answer -> shows.
+    startPostCommitLoading()
+    kbView.dispatchKeyCommandForTesting(.panel("clipboard"))
+    kbView.layoutIfNeeded()
+    expect(!kbView.shouldRunAiSparkleDisplayLinkForTesting,
+           "T20/MF4: function panel stops display link")
+    StubRuntime.shared.currentState = KeyTaoImeState.empty
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    kbView.dispatchKeyCommandForTesting(.panel("close"))
+    kbView.layoutIfNeeded()
+    expect(!kbView.isAiWorkingForTesting && !kbView.shouldRunAiSparkleDisplayLinkForTesting,
+           "T20/MF4: function panel close does not revive stopped AI")
+
+    startPostCommitLoading()
+    kbView.dispatchKeyCommandForTesting(.panel("clipboard"))
+    kbView.layoutIfNeeded()
+    StubRuntime.shared.currentState = latePost
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    kbView.dispatchKeyCommandForTesting(.panel("close"))
+    kbView.layoutIfNeeded()
+    expect(kbView.visibleCloudSuggestionTextsForTesting == ["晚点说", "好的"],
+           "T20/MF4: late answer shows after function panel closes, got \(kbView.visibleCloudSuggestionTextsForTesting)")
+
+    // 4. Expanded candidate list: display link stops while open; AI stops -> waiting sparkle gone; late answer -> shows.
+    let typing = makeTypingState(preedit: "sj", nativeTexts: ["时间", "事件", "世间", "实践"])
+    var typingLoading = typing
+    typingLoading.predictionLoading = true
+    StubRuntime.shared.currentState = typingLoading
+    vc.applyStateForTesting(typingLoading)
+    kbView.layoutIfNeeded()
+    expect(kbView.shouldRunAiSparkleDisplayLinkForTesting, "T20/MF4: typing waiting sparkle runs display link")
+    kbView.toggleCandidatePanelForTesting()
+    kbView.layoutIfNeeded()
+    expect(!kbView.shouldRunAiSparkleDisplayLinkForTesting, "T20/MF4: expanded list stops display link")
+    StubRuntime.shared.currentState = typing
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    kbView.toggleCandidatePanelForTesting()
+    kbView.layoutIfNeeded()
+    expect(!kbView.isAiWorkingForTesting && kbView.candidateAiBarForTesting.isHidden,
+           "T20/MF4: expanded list close does not revive stopped waiting sparkle")
+
+    StubRuntime.shared.currentState = typingLoading
+    vc.applyStateForTesting(typingLoading)
+    kbView.layoutIfNeeded()
+    kbView.toggleCandidatePanelForTesting()
+    kbView.layoutIfNeeded()
+    let lateTyping = makeTypingState(preedit: "sj", nativeTexts: ["时间", "事件", "世间", "实践"], cloudTexts: ["时间还没定"])
+    StubRuntime.shared.currentState = lateTyping
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    kbView.toggleCandidatePanelForTesting()
+    kbView.layoutIfNeeded()
+    expect(kbView.visibleCloudSuggestionTextsForTesting == ["时间还没定"],
+           "T20/MF4: late typing answer shows after expanded list closes, got \(kbView.visibleCloudSuggestionTextsForTesting)")
+
+    // 5. Candidate menu: display link stops while open; AI stops -> rests; late answer -> shows.
+    StubRuntime.shared.currentState = typingLoading
+    vc.applyStateForTesting(typingLoading)
+    kbView.layoutIfNeeded()
+    kbView.presentCandidateMenuForTesting(word: "时间", code: "sj")
+    kbView.layoutIfNeeded()
+    expect(!kbView.shouldRunAiSparkleDisplayLinkForTesting, "T20/MF4: candidate menu stops display link")
+    StubRuntime.shared.currentState = typing
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    kbView.closeCandidateMenuForTesting()
+    kbView.layoutIfNeeded()
+    expect(!kbView.isAiWorkingForTesting && kbView.candidateAiBarForTesting.isHidden,
+           "T20/MF4: candidate menu close does not revive stopped AI")
+
+    StubRuntime.shared.currentState = typingLoading
+    vc.applyStateForTesting(typingLoading)
+    kbView.layoutIfNeeded()
+    kbView.presentCandidateMenuForTesting(word: "时间", code: "sj")
+    kbView.layoutIfNeeded()
+    StubRuntime.shared.currentState = lateTyping
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    kbView.closeCandidateMenuForTesting()
+    kbView.layoutIfNeeded()
+    expect(kbView.visibleCloudSuggestionTextsForTesting == ["时间还没定"],
+           "T20/MF4: late typing answer shows after candidate menu closes, got \(kbView.visibleCloudSuggestionTextsForTesting)")
+
+    // 6. Clipboard strip: suppresses loading and display link immediately, and stays stopped after dismiss.
+    startPostCommitLoading()
+    let now = Date().timeIntervalSince1970
+    kbView.update(clipboardSuggestions: [KeyTaoClipboardSuggestionItem(key: "剪贴板", text: "剪贴板", copiedAt: now)])
+    kbView.layoutIfNeeded()
+    expect(!kbView.isAiWorkingForTesting && !kbView.shouldRunAiSparkleDisplayLinkForTesting,
+           "T20/MF4: clipboard strip stops toolbar loading and display link")
+    StubRuntime.shared.currentState = KeyTaoImeState.empty
+    kbView.clearClipboardSuggestion(consume: false)
+    kbView.layoutIfNeeded()
+    expect(!kbView.isAiWorkingForTesting && !kbView.shouldRunAiSparkleDisplayLinkForTesting,
+           "T20/MF4: clearing clipboard strip does not revive stopped AI")
+
+    // 7. Voice: display link stops while listening; AI stops -> rests; late answer -> shows.
+    startPostCommitLoading()
+    kbView.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: .listening)
+    kbView.layoutIfNeeded()
+    expect(!kbView.shouldRunAiSparkleDisplayLinkForTesting, "T20/MF4: voice listening stops display link")
+    StubRuntime.shared.currentState = KeyTaoImeState.empty
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    kbView.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: .idle)
+    kbView.layoutIfNeeded()
+    expect(!kbView.isAiWorkingForTesting, "T20/MF4: voice close does not revive stopped AI")
+
+    startPostCommitLoading()
+    kbView.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: .listening)
+    kbView.layoutIfNeeded()
+    StubRuntime.shared.currentState = latePost
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    kbView.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: .idle)
+    kbView.layoutIfNeeded()
+    expect(kbView.visibleCloudSuggestionTextsForTesting == ["晚点说", "好的"],
+           "T20/MF4: late answer shows after voice closes, got \(kbView.visibleCloudSuggestionTextsForTesting)")
+
+    // 8. Display link only runs when a moving .ai toolbar button is actually visible (not removed or scrolled off-screen).
+    startPostCommitLoading()
+    var noAiConfig = kbView.currentConfig()
+    noAiConfig.toolbarButtons = ["rime", "clipboard", "emoji", "layout"].map { KeyTaoToolbarButtonSpec(id: $0) }
+    kbView.update(config: noAiConfig)
+    kbView.layoutIfNeeded()
+    expect(!kbView.shouldRunAiSparkleDisplayLinkForTesting,
+           "T20/MF4: display link must not run when .ai button is removed from toolbar")
+
+    var wideToolbarConfig = kbView.currentConfig()
+    wideToolbarConfig.toolbarButtons = ["rime", "language", "editor", "clipboard", "emoji", "phrases", "addWord", "layout", "ai"]
+        .map { KeyTaoToolbarButtonSpec(id: $0) }
+    kbView.update(config: wideToolbarConfig)
+    kbView.layoutIfNeeded()
+    kbView.scrollToolbarForTesting(to: 0)
+    let aiHiddenAtZero = !kbView.shouldRunAiSparkleDisplayLinkForTesting
+    kbView.scrollToolbarForTesting(to: 1000)
+    let aiVisibleAtEnd = kbView.shouldRunAiSparkleDisplayLinkForTesting
+    expect(aiHiddenAtZero && aiVisibleAtEnd,
+           "T20/MF4: display link tracks whether .ai toolbar button is scrolled into view (at0=\(!aiHiddenAtZero), atEnd=\(aiVisibleAtEnd))")
+}
+
+/// S1: Toolbar sparkle ticks invalidate only the .ai button rect, and a chip tap drops the extra full invalidation.
+func test21_ToolbarSparkleRedrawsOnlyButtonAndChipTapSkipsExtraInvalidation() {
+    let vc = makeController()
+    let kbView = vc.keyboardViewForTesting()!
+    vc.beginAppearanceTransition(true, animated: false)
+    vc.endAppearanceTransition()
+
+    // Part A: toolbar .ai animation tick invalidates only the .ai button rect, not the full bar.
+    var loading = KeyTaoImeState.empty
+    loading.predictionLoading = true
+    StubRuntime.shared.currentState = loading
+    vc.applyStateForTesting(loading)
+    kbView.layoutIfNeeded()
+
+    kbView.recordInvalidationsForTesting = false
+    kbView.recordInvalidationsForTesting = true
+    kbView.tickAiSparkleAnimationForTesting()
+    let fullRedraws = kbView.keyboardFullRedrawCountForTesting
+    let rects = kbView.keyboardInvalidatedRectsForTesting
+    kbView.recordInvalidationsForTesting = false
+    expect(fullRedraws == 0, "T21/S1: toolbar sparkle tick must not trigger full redraw, got \(fullRedraws)")
+    expect(rects.count == 1, "T21/S1: toolbar sparkle tick must invalidate one rect, got \(rects.count)")
+    if let rect = rects.first {
+        expect(rect.width > 0 && rect.width < kbView.bounds.width * 0.4,
+               "T21/S1: toolbar sparkle tick must redraw only the .ai button rect (width=\(rect.width), bar=\(kbView.bounds.width))")
+    }
+
+    // Part B: tapping a post-commit chip does not add a trailing full invalidation from onTouchStateChanged(false).
+    let first = makePostCommitState(texts: ["下午", "开会"], predictionSource: "habit")
+    StubRuntime.shared.currentState = first
+    vc.applyStateForTesting(first)
+    kbView.layoutIfNeeded()
+    var next = makePostCommitState(texts: ["三点", "见"], predictionSource: "habit")
+    next.committed = "下午"
+    next.accepted = true
+    StubRuntime.shared.onSelectCandidate = { _ in
+        StubRuntime.shared.currentState = next
+        return next
+    }
+    defer { StubRuntime.shared.onSelectCandidate = nil }
+
+    kbView.recordInvalidationsForTesting = false
+    kbView.recordInvalidationsForTesting = true
+    expect(kbView.candidateAiBarForTesting.tapChipForTesting(at: 0), "T21/S1: chip tap executes")
+    let tapFullRedraws = kbView.keyboardFullRedrawCountForTesting
+    kbView.recordInvalidationsForTesting = false
+    expect(tapFullRedraws == 0,
+           "T21/S1: chip tap must not trigger needless trailing full invalidation, got \(tapFullRedraws)")
+}
+
+/// S2: While waiting, preedit is shortened no more than the sparkle needs, and no trailing padding jumps scroll.
+func test22_WaitingSparkleNoPreeditShrinkOrScrollJump() {
+    let view = makeKeyboardView(width: 411)
+
+    // Part A: short candidate (free room) -> the sparkle waits where the answer opens and the code stays whole.
+    let freeRoomTyping = makeTypingState(preedit: "abcdefghij", nativeTexts: ["词"])
+    view.update(state: freeRoomTyping)
+    view.updateCloudPredictions(candidates: [], postCommit: false, loading: true, nowMs: 150)
+    view.layoutIfNeeded()
+    let waitingLayout = view.cloudAiRowLayoutForTesting
+    expect(waitingLayout.isVisible && waitingLayout.placement == .freeRoom && !waitingLayout.showsChips,
+           "T22/S2: freeRoom waiting active")
+    expect(waitingLayout.width == waitingLayout.openWidth, "T22/S2: sparkle waits where the answer opens")
+    expect(view.inlinePreeditRectForTesting.width >= view.inlinePreeditTextWidthForTesting,
+           "T22/S2: the code is not cut while AI works")
+
+    // Part B: long candidate list scrolled to end -> no trailing padding added/dropped, scroll does not jump.
+    let longList = makeTypingState(
+        preedit: "sj",
+        nativeTexts: ["时间", "事件", "世间", "实践", "实际", "设计", "手机", "数据", "世界", "世纪", "视觉", "时机"]
+    )
+    view.update(state: longList)
+    view.updateCloudPredictions(candidates: [], postCommit: false, loading: true, nowMs: 200)
+    view.layoutIfNeeded()
+    expect(view.cloudAiRowLayoutForTesting.extraCandidateTrailingPadding == 0,
+           "T22/S2: waiting layout adds zero trailing padding, got \(view.cloudAiRowLayoutForTesting.extraCandidateTrailingPadding)")
+    view.scrollInlineCandidatesForTesting(to: 10_000)
+    view.layoutIfNeeded()
+    let scrollWhileWaiting = view.candidateScrollXForTesting
+    expect(scrollWhileWaiting > 0, "T22/S2: scrolled to end of long candidate list")
+
+    view.updateCloudPredictions(candidates: [], postCommit: false, loading: false, nowMs: 300)
+    view.layoutIfNeeded()
+    let scrollAfterEnd = view.candidateScrollXForTesting
+    expect(abs(scrollAfterEnd - scrollWhileWaiting) < 0.5,
+           "T22/S2: scroll must not jump when waiting ends without answer (\(scrollWhileWaiting) -> \(scrollAfterEnd))")
+}
+
 let benchOnly = CommandLine.arguments.contains("--bench")
 if benchOnly {
     runPerfBenchmark()
@@ -1717,6 +2247,14 @@ if benchOnly {
     test13_WordCardFinishesEmbeddedHostText()
     test14_InputHabitsFullFlowAndMemory()
     test15_WordCardCodeSuggestWiring()
+    test16_ChipTapKeepsNextListAndAi()
+    test17_AiIconMovesWhileAiWorksWithoutList()
+    test18_WaitingSparkleHiddenFromVoiceOver()
+    test19_ChipTapWhileGlidingDoesNotLockNextList()
+    test20_AiIconStopsAndLateAnswerShowsAcrossAllPanels()
+    test21_ToolbarSparkleRedrawsOnlyButtonAndChipTapSkipsExtraInvalidation()
+    test22_WaitingSparkleNoPreeditShrinkOrScrollJump()
+    test23_DismissedGlidingListStaysAwayAfterPanel()
     testStartupOrderAndPasswordToggle()
     testDigitNeverCommitsUnlabeledAi()
     runPerfBenchmark()

@@ -790,6 +790,9 @@ do {
         activeConfig.rows = rows
     }
     var (container, kbView, store) = makeView(config: activeConfig, theme: activeTheme, delegate: delegate)
+    // The moving AI icon would differ between two pictures taken at different moments.
+    KeyTaoIOSKeyboardView.sparklePhaseForTesting = 0.25
+    defer { KeyTaoIOSKeyboardView.sparklePhaseForTesting = nil }
     let totalSteps = 1200
     var failedSteps = 0
     var firstFailureSummary: String?

@@ -2962,6 +2962,10 @@ public enum KeyTaoColorMath {
         return contrastRatio(light, opaqueBg) >= contrastRatio(dark, opaqueBg) ? light : dark
     }
 
+    /// Same limit as `MIN_ACCENT_CONTRAST` on PC (`voice_bar.rs`): above it the AI
+    /// mark keeps the theme colour instead of falling back to the text colour.
+    public static let aiMarkMinContrast = 2.2
+
     public static func readableAccent(
         candidates: [KeyTaoRgba],
         over background: KeyTaoRgba,

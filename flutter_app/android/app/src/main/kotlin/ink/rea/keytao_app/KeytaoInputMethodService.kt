@@ -511,6 +511,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private var lastReadiness: Readiness? = null
     private var presentationLoadedWithoutRoot = false
     private var inputViewShown = false
+    private var windowHidden = false
     private var candidateStripOnly = false
     private var configuredKeyboard = Configuration.KEYBOARD_UNDEFINED
     private var configuredHardKeyboardHidden = Configuration.HARDKEYBOARDHIDDEN_UNDEFINED
@@ -934,6 +935,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             editorIdentity(info) == lastEditorIdentity
         keptFloatingRestart = false
         inputViewShown = true
+        windowHidden = false
         if (keptRestart) {
             migrateOpenCompositionPresentation(defaultPreeditPresentation())
             keyboardView?.updateState(currentState)
@@ -1052,6 +1054,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val started = System.nanoTime()
         super.onWindowShown()
         windowHiddenDuringConfigChange = false
+        windowHidden = false
+        keyboardView?.setCloudSuggestionsAllowed(canUseCloudBar())
         if (::engine.isInitialized) engine.runInBackground { engine.syncInputHabits() }
         keyboardView?.post { scheduleMemoryReminderCheck() }
         keyboardView?.syncHandwritingPadOnShow()
@@ -1093,6 +1097,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         memoryReminderController.onKeyboardHidden()
         consumedKeyUps.clear()
         releaseHardwareChordKeys()
+        windowHidden = true
+        keyboardView?.setCloudSuggestionsAllowed(false)
         keyboardView?.clearActiveKeyTouches()
         keyboardView?.onKeyboardHidden()
         leaveVoiceInput()
@@ -2369,6 +2375,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                             discardPendingHostBackspace()
                             backspaceRestoreStack.clear()
                             rememberCommit(result)
+                            // Suggestions for the old sentence do not fit the rewritten one.
+                            discardPredictionAfterHostDelete()
                         }
                         committed
                     }
@@ -2579,6 +2587,15 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     override fun isCloudSuggestionsAllowed(): Boolean = canUseCloudBar()
 
+    override fun refreshCloudPredictionState(): KeytaoImeState? {
+        if (serviceDestroyed || editorUpdatePending || !::engine.isInitialized || !engine.nativeReady) {
+            return null
+        }
+        val state = engine.state()
+        currentState = state
+        return state
+    }
+
     override fun onHandwritingPadVisibilityChanged(visible: Boolean) {
         handwritingController.onPadVisibleChanged(visible)
     }
@@ -2633,7 +2650,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         return canShowAiSuggestions(
             AiRowAvailabilityInput(
                 serviceDestroyed = serviceDestroyed,
-                inputViewShown = inputViewShown,
+                inputViewShown = inputViewShown && !windowHidden,
                 editorUpdatePending = editorUpdatePending,
                 inputAvailable = inputAvailable,
                 hasInputConnection = currentInputConnection != null,
@@ -6674,8 +6691,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         )
         popupRef = popup
         quickAddPopup = popup
-        keyboardView?.setCloudSuggestionsAllowed(canUseCloudBar())
-        syncFloatingCodeView()
         val shown = popup.show(
             anchor = anchor,
             cursorLineTop = cursorLineTopInWindow,
@@ -6685,6 +6700,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (!shown) {
             clearCompositionAndFinishQuickAddDismiss(popup)
             keyboardView?.showMessage("无法打开词条卡片", durationMs = 1800L)
+        } else {
+            keyboardView?.setCloudSuggestionsAllowed(canUseCloudBar())
+            syncFloatingCodeView()
         }
         return shown
     }

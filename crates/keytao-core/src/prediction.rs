@@ -323,7 +323,10 @@ mod runtime {
 
     impl ImeState {
         pub(crate) fn can_request_composing(&self) -> bool {
-            self.page == 0
+            // A list shown after a commit is no composition: phones attach own words to the
+            // commit itself, and the AI request for the next word must still go out.
+            !self.prediction
+                && self.page == 0
                 && self.schema_id != ".default"
                 && !self.is_package_switcher()
                 && (!self.candidates.is_empty()

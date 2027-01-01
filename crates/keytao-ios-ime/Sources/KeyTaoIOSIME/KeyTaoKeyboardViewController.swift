@@ -315,6 +315,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var runtimeReleased = false
     private var runtimeResumeFailed = false
     private var keyboardVisible = false
+    private var wasCloudPredictionAllowed = false
     private var engineControlWatcher: DispatchSourceFileSystemObject?
     private var memoryReclamation = KeyTaoMemoryReclamationPolicy()
     private var hiddenMemoryReleaseWorkItem: DispatchWorkItem?
@@ -1137,6 +1138,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     func keyboardViewDidUpdateInteractiveRects(_ view: KeyTaoIOSKeyboardView) {
         updateInputModeSwitchButton()
+        if isCloudPredictionAllowedNow() != wasCloudPredictionAllowed {
+            updateCloudBar()
+        }
     }
 
     func keyboardViewWillEnterDirectInputPage(_ view: KeyTaoIOSKeyboardView) -> Bool {
@@ -1301,6 +1305,18 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     func openWordCardForTesting(word: String = "", code: String = "", packageKey: String? = nil) {
         openWordCard(word: word, code: code, packageKey: packageKey, fromCandidateMenu: false)
+    }
+
+    func closeWordCardForTesting() {
+        closeWordCard()
+    }
+
+    func openAiPanelForTesting() {
+        openAiPanel()
+    }
+
+    func closeAiPanelForTesting() {
+        closeAiPanel(animated: false)
     }
 
     func submitWordCardFromButtonForTesting() {
@@ -3863,6 +3879,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 self.editUndoStack.removeAll()
                 self.editRedoStack.removeAll()
                 self.lastCommittedText = result
+                // Suggestions for the old sentence do not fit the rewritten one.
+                self.discardPredictionAfterHostDelete()
                 return true
             },
             hasFullAccess: { [weak self] in self?.hasFullAccess == true },
@@ -4060,7 +4078,16 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             card.isUserInteractionEnabled = false
             wordCardHeightConstraint?.constant = 0
         }
-        let canShowCloud = isCloudPredictionAllowedNow() && !keyboardView.hasVisibleClipboardSuggestions
+        let canShowCloud = isCloudPredictionAllowedNow()
+        let becameAllowed = canShowCloud && !wasCloudPredictionAllowed
+        wasCloudPredictionAllowed = canShowCloud
+        if becameAllowed, !isAsyncPredictionUpdate, engine.nativeReady, !resettingInputContext {
+            let liveState = engine.state().withoutTransientCommit()
+            if liveState != currentState {
+                currentState = liveState
+                keyboardView.update(state: handwritingOverlaidState(from: currentState))
+            }
+        }
         let candidates = canShowCloud ? currentState.cloudCandidates : []
         let postCommit = canShowCloud && currentState.prediction && !candidates.isEmpty
         let loading = canShowCloud && currentState.predictionLoading

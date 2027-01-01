@@ -1004,3 +1004,52 @@ fn repeat_shift_digit_capslock_and_highlight_stability() {
     let enter_take = f.session.process_enter().unwrap();
     assert!(enter_take.accepted && enter_take.state.committed.as_deref() == Some("下午"));
 }
+
+/// Phones show own words with the commit itself; the AI answer then supplements them, both
+/// after a typed word and after a tapped suggestion, exactly as on a PC.
+#[test]
+fn phone_own_words_are_followed_by_ai_after_typing_and_after_a_tap() {
+    let settings =
+        r#"{"cloudPrediction":{"enabled":true,"delayMs":50},"inputHabits":{"enabled":true}}"#;
+    let dict = "明天\tmt\n下午\txw\n开会\tkh\n";
+    let f = TestFixture::new(Some(settings), true, dict);
+    f.session.set_instant_habits(true);
+    for _ in 0..2 {
+        for code in ["mt", "xw", "kh"] {
+            f.commit_code(code, 0);
+            f.drain_requests();
+        }
+        f.session.invalidate_prediction_context();
+    }
+    let rx = f.requests.as_ref().unwrap();
+    let follow = |shown: ImeState, own: &str, ai: &str| -> ImeState {
+        assert_eq!(shown.prediction_source, Some(PredictionSource::Habit));
+        assert_eq!(shown.candidates[0].text, own);
+        let req = loop {
+            let req = rx.recv_timeout(TIMEOUT).unwrap();
+            if req._query.composing.is_none() {
+                break req;
+            }
+            let _ = req.reply.send(Ok(Vec::new()));
+        };
+        assert_eq!(req._query.habits, [own]);
+        let mut st = f.session.peek_state();
+        while !st.prediction_loading {
+            st = f.wait_overlay();
+        }
+        req.reply.send(Ok(items(&[ai]))).unwrap();
+        while st.prediction_source != Some(PredictionSource::Mixed) || st.prediction_loading {
+            st = f.wait_overlay();
+        }
+        let texts: Vec<_> = st.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, [ai, own]);
+        st
+    };
+    f.drain_arrivals();
+    let typed = f.commit_code("mt", 0);
+    follow(typed, "下午", "上午");
+    f.session.mark_prediction_in_use();
+    let tapped = f.session.select_candidate_on_page(1).unwrap();
+    assert_eq!(tapped.committed.as_deref(), Some("下午"));
+    follow(tapped, "开会", "三点");
+}

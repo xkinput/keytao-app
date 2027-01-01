@@ -85,6 +85,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         fun onForgetHabitSuggestion(text: String) {}
         fun onMemoryReminderLoginTapped() {}
         fun isCloudSuggestionsAllowed(): Boolean = true
+        fun refreshCloudPredictionState(): KeytaoImeState? = null
         fun onKeyboardSizeChanged() {}
         fun onKeyboardPositionChanged() {}
         fun onCandidateIsUserPhrase(index: Int): Boolean
@@ -387,6 +388,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         voiceBarView?.updateState(voiceState, config.candidateBarHeightDp.toFloat())
         if (!changed) return
+        syncAiSparkleAnimator()
         invalidate()
     }
 
@@ -1503,11 +1505,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var predictionLoadingActive = false
     private var aiPanelWorkingActive = false
     private val aiWorkingActive: Boolean
-        get() = aiPanelWorkingActive || (predictionLoadingActive && aiRowModel.shouldPulseSparkle(aiGeometry.mode))
+        get() = aiPanelWorkingActive || (predictionLoadingActive && aiRowModel.aiAllowed)
     private var aiSparkleAnimator: ValueAnimator? = null
-    private var aiSparklePhase = 0f
+    private var aiSparklePhase = AI_SPARKLE_REST_PHASE
 
-    internal fun setCloudSuggestionsAllowed(allowed: Boolean) {
+    private fun applyCloudSuggestionsAllowed(allowed: Boolean): Boolean {
         val wasAllowed = aiRowModel.aiAllowed
         aiRowModel.setAiAllowed(allowed)
         if (!allowed) {
@@ -1516,13 +1518,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             aiAnimatedWidthPx = null
             resetAiTouch(cancelled = true)
         } else if (!wasAllowed) {
-            lastFullImeState?.let { pending ->
-                if (pending.cloudCandidates.isNotEmpty() || pending.predictionLoading) {
-                    syncAiModelForCurrentLayout(pending, SystemClock.uptimeMillis())
-                }
+            // What AI did while a panel, card or strip hid the row is only in the engine.
+            (listener?.refreshCloudPredictionState() ?: lastFullImeState)?.let { fresh ->
+                lastFullImeState = fresh
+                predictionLoadingActive = fresh.predictionLoading
+                syncAiModelForCurrentLayout(fresh, SystemClock.uptimeMillis())
             }
         }
-        syncAiSparkleAnimator()
+        return wasAllowed != allowed
+    }
+
+    internal fun setCloudSuggestionsAllowed(allowed: Boolean) {
+        applyCloudSuggestionsAllowed(allowed)
         rebuildInteractiveRects()
         invalidate()
     }
@@ -1544,6 +1551,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (aiPanelWorkingActive == working) return
         aiPanelWorkingActive = working
         syncAiSparkleAnimator()
+        invalidate()
     }
 
     internal fun aiToolbarAnchorCenter(): android.graphics.PointF? {
@@ -1558,42 +1566,34 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         return android.graphics.PointF(width * 0.35f, dp(config.candidateBarHeightDp) * 0.5f)
     }
 
-    private fun updatePredictionLoading(loading: Boolean) {
-        if (predictionLoadingActive == loading) return
-        predictionLoadingActive = loading
-        syncAiSparkleAnimator()
+    private fun isAiSparkleOnScreen(): Boolean {
+        if (!isAttachedToWindow || windowVisibility != VISIBLE || voiceState != KeytaoVoiceInput.State.IDLE) return false
+        return when (candidateBarContent()) {
+            CandidateBarContent.CANDIDATES, CandidateBarContent.POST_COMMIT_AI ->
+                aiRowModel.shouldPulseSparkle(aiGeometry.mode)
+            CandidateBarContent.TOOLBAR -> aiWorkingActive && toolbarRects.any { it.icon == ToolbarIcon.AI }
+            else -> false
+        }
     }
 
+    /** Runs only while a moving mark is really on screen; otherwise the mark rests in its middle form. */
     private fun syncAiSparkleAnimator() {
-        val active = aiWorkingActive
-        if (active) {
-            val animEnabled = if (Build.VERSION.SDK_INT >= 26) {
-                ValueAnimator.areAnimatorsEnabled()
-            } else {
-                android.provider.Settings.Global.getFloat(
-                    context.contentResolver,
-                    android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
-                    1f,
-                ) != 0f
-            }
-            if (animEnabled && aiSparkleAnimator == null) {
-                aiSparkleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                    duration = 1300L
-                    repeatCount = ValueAnimator.INFINITE
-                    interpolator = android.view.animation.LinearInterpolator()
-                    addUpdateListener { anim ->
-                        aiSparklePhase = anim.animatedValue as Float
-                        postInvalidateOnAnimation()
-                    }
-                    start()
-                }
-            }
-        } else {
+        if (!isAiSparkleOnScreen() || !systemKeyAnimationsEnabled()) {
             aiSparkleAnimator?.cancel()
             aiSparkleAnimator = null
-            aiSparklePhase = 0f
+            aiSparklePhase = AI_SPARKLE_REST_PHASE
+        } else if (aiSparkleAnimator == null) {
+            aiSparkleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 1300L
+                repeatCount = ValueAnimator.INFINITE
+                interpolator = android.view.animation.LinearInterpolator()
+                addUpdateListener { anim ->
+                    aiSparklePhase = anim.animatedValue as Float
+                    postInvalidateOnAnimation()
+                }
+                start()
+            }
         }
-        invalidate()
     }
 
     fun updateState(fullState: KeytaoImeState, isAsyncPredictionUpdate: Boolean = false) {
@@ -1649,14 +1649,25 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val prevSource = aiRowModel.predictionSource
         val prevPostCommit = aiRowModel.isPostCommit
         val prevLoading = aiRowModel.loading
-        listener?.let { aiRowModel.setAiAllowed(it.isCloudSuggestionsAllowed()) }
+        val prevPredictionLoading = predictionLoadingActive
+        listener?.let {
+            val allowed = it.isCloudSuggestionsAllowed()
+            aiRowModel.setAiAllowed(allowed)
+            if (!allowed) {
+                aiWidthAnimator?.cancel()
+                aiWidthAnimator = null
+                aiAnimatedWidthPx = null
+                resetAiTouch(cancelled = true)
+            }
+        }
         syncAiModelForCurrentLayout(fullState, SystemClock.uptimeMillis(), isAsyncPredictionUpdate)
-        updatePredictionLoading(fullState.predictionLoading)
+        predictionLoadingActive = fullState.predictionLoading
         if (isAsyncPredictionUpdate &&
             aiRowModel.suggestions == prevSuggestions &&
             aiRowModel.predictionSource == prevSource &&
             aiRowModel.isPostCommit == prevPostCommit &&
             aiRowModel.loading == prevLoading &&
+            predictionLoadingActive == prevPredictionLoading &&
             wasEnglish == isEnglishMode &&
             wasExpanded == candidatePanelExpanded
         ) {
@@ -1672,7 +1683,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         ) {
             animateAiOverlayWidth(prevAiWidth, aiGeometry.width)
         }
-        syncAiSparkleAnimator()
         if (wasExpanded != candidatePanelExpanded) {
             startContentTransition()
             KeytaoRuntimeLog.event("ui", "panel_close", KeytaoRuntimeLog.elapsedMs(started))
@@ -1750,23 +1760,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             statusMessageActionLabel = null
         }
         listener?.let {
-            val allowed = nextAllowed
-            val wasAllowed = aiRowModel.aiAllowed
-            aiRowModel.setAiAllowed(allowed)
-            if (allowed && !wasAllowed) {
-                lastFullImeState?.let { pending ->
-                    if (pending.cloudCandidates.isNotEmpty() || pending.predictionLoading) {
-                        syncAiModelForCurrentLayout(pending, SystemClock.uptimeMillis())
-                    }
-                }
-            }
+            applyCloudSuggestionsAllowed(nextAllowed)
         }
         if (wasReady == ready && previousStatus == statusMessage && previousAllowed == nextAllowed && !rimePanelOpen) {
             return
         }
         if (rimePanelOpen) invalidateExpandedCandidateItemsCache()
         rebuildInteractiveRects()
-        syncAiSparkleAnimator()
         invalidate()
     }
 
@@ -1878,7 +1878,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             clearRecentClipboardSuggestion()
             return
         }
-        if (aiRowModel.isPostCommitVisible() || lastFullImeState?.prediction == true) {
+        if (aiRowModel.isPostCommitVisible() ||
+            lastFullImeState?.prediction == true ||
+            (!state.hasComposition && predictionLoadingActive)
+        ) {
             aiRowModel.onDismissPostCommit()
             listener?.onDismissCloudPrediction()
         }
@@ -1888,8 +1891,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         clipboardSuggestionTimeoutMs = timeoutMs
         if (!idsChanged && !thumbsChanged) {
             recentClipboardSuggestions = valid
-            listener?.let { aiRowModel.setAiAllowed(it.isCloudSuggestionsAllowed()) }
+            val allowedChanged = listener?.let { applyCloudSuggestionsAllowed(it.isCloudSuggestionsAllowed()) } == true
             if (timeoutChanged) scheduleClipboardSuggestionExpiry()
+            if (allowedChanged) {
+                rebuildInteractiveRects()
+                invalidate()
+            }
             return
         }
         if (idsChanged) {
@@ -1906,10 +1913,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         } else {
             recentClipboardSuggestions = valid
         }
-        listener?.let { aiRowModel.setAiAllowed(it.isCloudSuggestionsAllowed()) }
+        listener?.let { applyCloudSuggestionsAllowed(it.isCloudSuggestionsAllowed()) }
         scheduleClipboardSuggestionExpiry()
         rebuildInteractiveRects()
-        syncAiSparkleAnimator()
         invalidate()
     }
 
@@ -1928,9 +1934,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (pressedToolbar?.suggestionChip != null) {
             pressedToolbar = null
         }
-        listener?.let { aiRowModel.setAiAllowed(it.isCloudSuggestionsAllowed()) }
+        listener?.let { applyCloudSuggestionsAllowed(it.isCloudSuggestionsAllowed()) }
         rebuildInteractiveRects()
-        syncAiSparkleAnimator()
         invalidate()
     }
 
@@ -1946,9 +1951,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             recentClipboardSuggestions = next
             scheduleClipboardSuggestionExpiry()
         }
-        listener?.let { aiRowModel.setAiAllowed(it.isCloudSuggestionsAllowed()) }
+        listener?.let { applyCloudSuggestionsAllowed(it.isCloudSuggestionsAllowed()) }
         rebuildInteractiveRects()
-        syncAiSparkleAnimator()
         invalidate()
     }
 
@@ -1971,9 +1975,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 clipboardSuggestionScrollX = 0f
                 clipboardSuggestionContentWidth = 0f
             }
-            listener?.let { aiRowModel.setAiAllowed(it.isCloudSuggestionsAllowed()) }
+            listener?.let { applyCloudSuggestionsAllowed(it.isCloudSuggestionsAllowed()) }
             rebuildInteractiveRects()
-            syncAiSparkleAnimator()
             invalidate()
         }
         scheduleClipboardSuggestionExpiry()
@@ -2694,6 +2697,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         syncHandwritingPadSurface()
         interactiveRectsDirty = false
         accessibilityTargetCache = null
+        syncAiSparkleAnimator()
     }
 
     private fun candidateBarContent(): CandidateBarContent {
@@ -3424,8 +3428,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 )
             }
         }
+        val clipCandidateTouchForAi = aiRowModel.clipsCandidateAccessibilityTouch(aiGeometry)
         candidateRects.forEachIndexed { index, candidate ->
-            val touchRect = if (aiGeometry.visible && aiGeometry.opaqueBackdrop) {
+            val touchRect = if (clipCandidateTouchForAi) {
                 val visibleRight = min(candidate.rect.right, aiGeometry.areaLeft)
                 if (visibleRight > candidate.rect.left) {
                     RectF(candidate.rect.left, candidate.rect.top, visibleRight, candidate.rect.bottom)
@@ -3445,7 +3450,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 ) { activateInlineCandidate(candidate) }
             )
         }
-        if (aiGeometry.visible) {
+        if (aiGeometry.visible && aiRowModel.hasVisibleSuggestions) {
             val barHeight = dp(config.candidateBarHeightDp)
             val handleRect = RectF(aiGeometry.handleLeft, 0f, aiGeometry.handleRight, barHeight)
             val handleLabel = when (aiGeometry.mode) {
@@ -3871,6 +3876,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        syncAiSparkleAnimator()
         customKeySoundPlayer.reopen()
         val currentConfig = config
         backgroundImageExecutor.execute { customKeySoundPlayer.updateConfig(currentConfig) }
@@ -3935,6 +3941,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
         }
         super.onWindowVisibilityChanged(visibility)
+        syncAiSparkleAnimator()
     }
 
     private fun showPointerCandidateMenu(x: Float, y: Float): Boolean {
@@ -13780,7 +13787,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         aiWidthAnimator = null
         aiAnimatedWidthPx = null
         resetAiTouch(cancelled = true)
-        syncAiSparkleAnimator()
+        aiSparkleAnimator?.cancel()
+        aiSparkleAnimator = null
         lastHandwritingPadVisible = false
         cancelHandwritingAnimationsAndTouches()
         cancelDeferredKeySoundWarmUp()
@@ -14414,6 +14422,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     companion object {
+        /** Middle of the twinkle, same as on iPhone. */
+        private const val AI_SPARKLE_REST_PHASE = 0.5f
         private val defaultModeLabels = setOf("中", "英", "En", "en", "EN", "中/英", "中/En")
         internal const val MODE_ICON_CHINESE = "\uf8c5"
         internal const val MODE_ICON_ENGLISH = "\uf1e1"

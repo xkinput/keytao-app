@@ -277,8 +277,8 @@ internal fun resolveAiRowColors(
     val rawAccentCandidates = listOfNotNull(
         accentColor.takeIf { it.alpha >= 120 },
         candidateSelectedBorder?.takeIf { it.alpha >= 120 },
-        toolbarActiveBorder?.takeIf { it.alpha >= 120 },
         selectedLabelColor.takeIf { it.alpha >= 120 },
+        toolbarActiveBorder?.takeIf { it.alpha >= 120 },
     )
     val tintSource = rawAccentCandidates.firstOrNull() ?: if (isDark) KeytaoRgba(110, 168, 255) else KeytaoRgba(63, 111, 216)
 
@@ -298,7 +298,7 @@ internal fun resolveAiRowColors(
         candidates = rawAccentCandidates + fgRgba,
         over = overlayBg,
         fallbackForeground = fgRgba,
-        minRatio = 3.0,
+        minRatio = KeytaoColorMath.AI_MARK_MIN_CONTRAST,
     )
     val closeFg = KeytaoColorMath.readableForeground(
         preferred = fgRgba,
@@ -460,8 +460,11 @@ internal class AiCandidateRowModel {
     fun isPostCommitVisible(): Boolean = aiAllowed && isPostCommit && suggestions.isNotEmpty()
 
     fun isTypingVisible(): Boolean = aiAllowed && !isPostCommit && (
-        suggestions.isNotEmpty() || (userShrunk && compositionActive && loading)
+        suggestions.isNotEmpty() || (compositionActive && loading)
     )
+
+    fun clipsCandidateAccessibilityTouch(geometry: AiRowGeometry): Boolean =
+        geometry.visible && geometry.opaqueBackdrop && hasVisibleSuggestions
 
     fun setAiAllowed(allowed: Boolean) {
         if (aiAllowed == allowed) return
@@ -765,11 +768,10 @@ internal class AiCandidateRowModel {
 
     fun resolveMode(rowWidth: Float, candidatesContentWidth: Float): AiRowMode {
         if (!aiAllowed || rowWidth <= 0f) return AiRowMode.HIDDEN
-        if (isPostCommit && suggestions.isNotEmpty()) return AiRowMode.POST_COMMIT
-        if (suggestions.isEmpty()) {
-            return if (userShrunk && compositionActive && loading) AiRowMode.OVERLAY_SHRUNK else AiRowMode.HIDDEN
-        }
+        if (isPostCommitVisible()) return AiRowMode.POST_COMMIT
+        if (!isTypingVisible()) return AiRowMode.HIDDEN
         if (hasFreeRoom(rowWidth, candidatesContentWidth)) return AiRowMode.FREE_ROOM
+        if (suggestions.isEmpty()) return AiRowMode.OVERLAY_SHRUNK
         if (draggingHandle) return AiRowMode.OVERLAY_DRAGGING
         return if (userShrunk) AiRowMode.OVERLAY_SHRUNK else AiRowMode.OVERLAY_EXPANDED
     }
@@ -857,7 +859,7 @@ internal class AiCandidateRowModel {
                 out.chipsRight = areaRight
                 out.closeLeft = areaRight
                 out.closeRight = areaRight
-                out.extraCandidateTrailingSpace = displayedW
+                out.extraCandidateTrailingSpace = if (suggestions.isNotEmpty()) displayedW else 0f
                 out.showShadow = true
                 out.opaqueBackdrop = true
             }
@@ -901,7 +903,7 @@ internal class AiCandidateRowModel {
         nowMs: Long,
         underlyingCandidateIndexAtX: Int?,
     ): AiTouchOwner {
-        if (!geometry.visible) {
+        if (!geometry.visible || suggestions.isEmpty()) {
             return AiTouchOwner.CANDIDATES
         }
         return when (geometry.mode) {
@@ -940,7 +942,7 @@ internal class AiCandidateRowModel {
         underlyingCandidateIndexAtX: Int?,
         aiChipAtX: KeytaoCandidate?,
     ): AiTapResult {
-        if (!geometry.visible) {
+        if (!geometry.visible || suggestions.isEmpty()) {
             return underlyingCandidateIndexAtX?.let { AiTapResult.CommitCandidate(it) } ?: AiTapResult.None
         }
         return when (geometry.mode) {
