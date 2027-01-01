@@ -74,9 +74,9 @@ const _learningSentence = [
   ('。', ''),
 ];
 
-// Real 键道6 (keytao-v1.4.8.zip, schema v2.2, page_size 6, default schema
+// Real 键道6 (keytao-v1.4.10.zip, schema v2.2, page_size 6, default schema
 // options with topup_hint=true -> ⎵) candidate states captured from librime
-// 1.18.0 (vendor/librime/macos-universal) against .agent-runs/readme/keytao6-cdn/data
+// 1.19.0 (vendor/librime/macos-universal) against .agent-runs/readme/keytao6-cdn/data
 // layered over general Rime files with a fresh empty user directory.
 // Full capture: .agent-runs/readme/keytao6-candidates.json.
 const _keytaoPreviewPreedit = 'f';
@@ -264,6 +264,17 @@ const _sampleAdoption = <String, dynamic>{
   },
 };
 
+// What macOS takes from the font lists of 远山 and 荧屏.
+const _serif = 'Readme Songti';
+const _mono = 'Readme Menlo';
+
+/// A font collection that starts with the face [index]: a test loads only the first.
+Future<ByteData> _face(String path, int index) async {
+  final bytes = ByteData.sublistView(await File(path).readAsBytes());
+  bytes.setUint32(12, bytes.getUint32(12 + 4 * index));
+  return bytes;
+}
+
 class _ReadmeCore extends SkinCore {
   _ReadmeCore({String initialTheme = 'keytao.blank'}) {
     current = initialTheme;
@@ -286,7 +297,14 @@ class _ReadmeCore extends SkinCore {
   @override
   Map<String, dynamic> resolve(Map<String, dynamic> source, bool dark) {
     final look = super.resolve(source, dark);
-    (look['font'] as Map)['effectiveFamily'] ??= '.AppleSystemUIFont';
+    final font = look['font'] as Map;
+    final family = font['effectiveFamily'] as String?;
+    font['effectiveFamily'] = switch (family) {
+      null => '.AppleSystemUIFont',
+      _ when family.contains('Songti SC') => _serif,
+      _ when family.contains('Menlo') => _mono,
+      _ => family,
+    };
     return look;
   }
 
@@ -373,7 +391,7 @@ class _ReadmeController extends SkinController with KeyboardCalls {
   }) : super(userRoot: _userRoot) {
     versions = ComponentVersionsDto(
       appVersion: '4.0.0',
-      librimeVersion: '1.18.0',
+      librimeVersion: '1.19.0',
       openccVersion: '1.4.2',
       dataDir: defaultDir,
     );
@@ -399,7 +417,7 @@ class _ReadmeController extends SkinController with KeyboardCalls {
     installedPackages = [
       InstalledPackageDto(
         schemeKey: 'keytao',
-        version: 'v1.4.8',
+        version: 'v1.4.10',
         active: true,
         hasPackageZip: true,
         supportsUserWords: true,
@@ -474,7 +492,7 @@ class _ReadmeController extends SkinController with KeyboardCalls {
     wanxiang = const AddonStatusDto(
       installed: true,
       deployed: true,
-      version: 'v18.4.2',
+      version: 'v18.4.3',
       variant: 'base',
       englishAvailable: false,
     );
@@ -559,15 +577,15 @@ class _ReadmeController extends SkinController with KeyboardCalls {
           'usage': {
             'remaining': {
               'dailyPredict': 932,
-              'dailyTransform': 68,
+              'dailyTransform': 112,
               'monthlyPredict': 19158,
-              'monthlyTransform': 986,
+              'monthlyTransform': 1684,
             },
             'limits': {
               'dailyPredict': 1200,
-              'dailyTransform': 80,
+              'dailyTransform': 130,
               'monthlyPredict': 25000,
-              'monthlyTransform': 1200,
+              'monthlyTransform': 2000,
             },
             'bonus': {'predict': 0, 'transform': 0},
           },
@@ -742,12 +760,18 @@ Future<void> _captureAppStill(
   required Size logicalSize,
   required double pixelRatio,
   required AppPage page,
-  String initialTheme = 'keytao.blank',
+  String? initialTheme,
   bool withAi = false,
   void Function(_ReadmeController c)? prepare,
   Future<void> Function(_ReadmeController c)? afterOpen,
 }) async {
-  final core = _ReadmeCore(initialTheme: initialTheme);
+  final core = _ReadmeCore(
+    initialTheme:
+        initialTheme ??
+        (platform == BridgePlatform.ios
+            ? 'keytao.liquid-glass'
+            : 'keytao.macos'),
+  );
   RustLib.initMock(api: core);
   final controller = _ReadmeController(platform, core, withAi: withAi);
   prepare?.call(controller);
@@ -776,7 +800,7 @@ Future<void> _captureAppStill(
 void main() {
   setUpAll(() async {
     if (!shotsEnabled) return;
-    // macOS draws U+23B5 (⎵, keytao6 v1.4.8 topup_hint) from Apple Symbols as a
+    // macOS draws U+23B5 (⎵, keytao6 v1.4.10 topup_hint) from Apple Symbols as a
     // system fallback. Register Apple Symbols into the last macOS/iOS fallback
     // family BEFORE loadShotFonts() so every route (including pushed subpages)
     // resolves ⎵ cleanly in comment colour; no color emoji appear in this test.
@@ -787,6 +811,13 @@ void main() {
       ).readAsBytes().then(ByteData.sublistView),
     );
     await symbolFallback.load();
+    const songti = '/System/Library/Fonts/Supplemental/Songti.ttc';
+    await (FontLoader(_serif)
+          ..addFont(_face(songti, 6))
+          ..addFont(_face(songti, 1)))
+        .load();
+    await (FontLoader(_mono)..addFont(_face('/System/Library/Fonts/Menlo.ttc', 0)))
+        .load();
     await loadShotFonts();
     final backgroundsLink = Link('$_userRoot/theme-backgrounds');
     if (backgroundsLink.existsSync()) backgroundsLink.deleteSync();
@@ -932,7 +963,7 @@ void main() {
                   const FakeAccessibilityFeatures(disableAnimations: false);
             await _precacheCommonImages(tester);
             final theme = core.resolve(
-              core.find('keytao.blank').source,
+              core.find('keytao.liquid-glass').source,
               brightness == Brightness.dark,
             );
             await tester.pumpWidget(
@@ -1002,7 +1033,7 @@ void main() {
                   const FakeAccessibilityFeatures(disableAnimations: false);
             await _precacheCommonImages(tester);
             final theme = core.resolve(
-              core.find('keytao.blank').source,
+              core.find('keytao.macos').source,
               brightness == Brightness.dark,
             );
             await tester.pumpWidget(
@@ -1059,8 +1090,7 @@ void main() {
         );
         _installChannelMocks(tester);
 
-        // 7. skin (1280x800, 2x) — 图片 tab with 深海潮汐 active so both
-        // previews and the card grid showcase colour & illustrated backgrounds.
+        // 7. skin (1280x800, 2x) — 晴空 active, so both previews show a picture theme.
         await _captureAppStill(
           tester,
           name: 'skin',
@@ -1071,16 +1101,9 @@ void main() {
           page: AppPage.skin,
           initialTheme: 'keytao.sky',
           prepare: (c) => openSkin(c, SkinTab.theme),
-          afterOpen: (_) async {
-            final imageTab = find.textContaining(RegExp(r'^图片 \d'));
-            if (imageTab.evaluate().isNotEmpty) {
-              await tester.tap(imageTab.last, warnIfMissed: false);
-              await _settle(tester, 8);
-            }
-          },
         );
 
-        // 8. editor-desktop (1280x800, 2x) — colourful theme (樱梅) with a full
+        // 8. editor-desktop (1280x800, 2x) — colourful theme (蜜桃) with a full
         // category (动效与特效) open.
         await _captureAppStill(
           tester,
@@ -1112,6 +1135,31 @@ void main() {
               await tester.tap(motionCategory.last, warnIfMissed: false);
               await _settle(tester, 6);
             }
+          },
+        );
+
+        // 8b. the same editor for the candidate panel of computers
+        await _captureAppStill(
+          tester,
+          name: 'editor-candidate',
+          brightness: brightness,
+          platform: BridgePlatform.macOs,
+          logicalSize: const Size(1280, 800),
+          pixelRatio: 2,
+          page: AppPage.skin,
+          initialTheme: 'keytao.flow',
+          prepare: (c) => openSkin(c, SkinTab.theme),
+          afterOpen: (_) async {
+            await tester.tap(find.bySemanticsLabel('编辑主题').last);
+            await _settle(tester, 8);
+            await tester.tap(find.text('PC').last, warnIfMissed: false);
+            await _settle(tester, 8);
+            if (brightness == Brightness.dark) {
+              await tester.tap(find.text('深色').last, warnIfMissed: false);
+              await _settle(tester, 8);
+            }
+            await tester.tap(find.text('候选').last, warnIfMissed: false);
+            await _settle(tester, 6);
           },
         );
 
@@ -1347,8 +1395,8 @@ void main() {
         ];
 
         // Real 键道6 keystroke sequence j-m-d-z-i ("键道") from
-        // .agent-runs/readme/keytao6-candidates.json (librime 1.18.0, keytao
-        // v1.4.8, default schema options with topup_hint=true -> ⎵).
+        // .agent-runs/readme/keytao6-candidates.json (librime 1.19.0, keytao
+        // v1.4.10, default schema options with topup_hint=true -> ⎵).
         const strokes = [
           (
             key: (1, 6), // j
@@ -1570,6 +1618,14 @@ void main() {
         );
         await _settle(tester, 8);
 
+        // Pictures decode outside the clock of the test.
+        Future<void> loadPictures() => tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 150)),
+        );
+        await tester.tap(find.text('PC').last, warnIfMissed: false);
+        await _settle(tester, 4);
+        await loadPictures();
+
         // Start on 移动端 -> 全局与按键 so all key controls are right in view.
         await tester.tap(find.text('移动端').last, warnIfMissed: false);
         await _settle(tester, 8);
@@ -1614,6 +1670,7 @@ void main() {
           await capture(count: 2);
           await tester.tap(finder, warnIfMissed: false);
           await tester.pump(step);
+          await loadPictures();
           pointer.value = _PointerState(pos: center, pressed: false);
           await capture(count: hold);
         }
@@ -1678,9 +1735,9 @@ void main() {
         // and 背景与材质 is already the active PC category.
         await clickFinder(find.text('PC').last, hold: 10);
 
-        // Step 5: Set a background picture (沙丘 then 雾山) in 背景与材质
-        await clickFinder(find.text('沙丘').last, hold: 12);
-        await clickFinder(find.text('雾山').last, hold: 14);
+        // Step 5: Set a background picture in 背景与材质
+        await clickFinder(find.text('晴空候选框（浅色）').last, hold: 12);
+        await clickFinder(find.text('远山候选框（浅色）').last, hold: 14);
 
         pointer.value = const _PointerState();
         await capture(count: 6);
@@ -1737,7 +1794,7 @@ void main() {
         ];
 
         final resolvedTheme = core.resolve(
-          core.find('keytao.blank').source,
+          core.find('keytao.liquid-glass').source,
           false,
         );
 

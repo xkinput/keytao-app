@@ -47,6 +47,7 @@ STILLS=(
   candidate
   skin
   editor-desktop
+  editor-candidate
   editor-phone
   layout-editor
   library

@@ -13,7 +13,7 @@ KeyTao 是开源的系统输入法，支持 macOS、Windows、Linux、Android �
   </picture>
 </p>
 
-<p align="center"><sub>截图来自 4.0 预览版 · <a href="docs/images/showcase.jpg">浅色大图</a> · <a href="docs/images/showcase-dark.jpg">深色大图</a> · <a href="docs/images/showcase/">各端原图</a></sub></p>
+<p align="center"><sub>截图来自 4.0 · <a href="docs/images/showcase.jpg">浅色大图</a> · <a href="docs/images/showcase-dark.jpg">深色大图</a> · <a href="docs/images/showcase/">各端原图</a></sub></p>
 
 ## 特性
 
@@ -45,7 +45,7 @@ App 内置 13 套主题（分纯色和定制两组，含各系统默认外观与
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/skin-dark.webp">
-    <img src="docs/images/showcase/skin-light.webp" width="840" alt="桌面端皮肤与键盘页，展示深海潮汐图片主题与双端实时预览">
+    <img src="docs/images/showcase/skin-light.webp" width="840" alt="桌面端皮肤与键盘页，正在使用「晴空」主题，可同时预览候选框和手机键盘">
   </picture>
 </p>
 
@@ -70,7 +70,7 @@ App 内置 13 套主题（分纯色和定制两组，含各系统默认外观与
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/layout-editor-dark.webp">
-    <img src="docs/images/showcase/layout-editor-light.webp" width="840" alt="键盘布局编辑器，选中单个按键编辑显示与滑动动作">
+    <img src="docs/images/showcase/layout-editor-light.webp" width="840" alt="键盘布局编辑器，正在编辑键道6分号键盘的一个按键">
   </picture>
 </p>
 
