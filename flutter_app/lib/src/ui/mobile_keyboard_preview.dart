@@ -673,6 +673,7 @@ class MobileKeyboardPreview extends StatelessWidget {
     this.logo,
     this.candidates = const [],
     this.showCandidates = false,
+    this.topRow,
     this.editorPreview = false,
     this.showToolbar = true,
     this.fullHeight = false,
@@ -711,6 +712,9 @@ class MobileKeyboardPreview extends StatelessWidget {
   final Widget? logo;
   final List<({String text, String comment})> candidates;
   final bool showCandidates;
+
+  /// Drawn in the row above the keys in place of candidates or the toolbar.
+  final Widget? topRow;
   final bool editorPreview;
   final bool showToolbar;
   final bool fullHeight;
@@ -3649,7 +3653,14 @@ class MobileKeyboardPreview extends StatelessWidget {
             ? buildTabbedPageSurface(tabbedPage)
             : Column(
                 children: [
-            if (showToolbar &&
+            if (showToolbar && topRow != null)
+              Container(
+                height: barHeight,
+                color: _color(candidateBar, 'background'),
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: topRow,
+              )
+            else if (showToolbar &&
                 candidateField != 'expandedBackground' &&
                 (showCandidates || candidateField != null))
               edit(

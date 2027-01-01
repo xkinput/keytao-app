@@ -714,10 +714,19 @@ void main() {
                       feature.id == 'mobile-correction' &&
                       s == 2) {
                     final chipText = find.text('吃饭');
-                    final stripClip = find
-                        .ancestor(of: chipText, matching: find.byType(ClipRRect))
-                        .first;
-                    final stripRect = tester.getRect(stripClip);
+                    // The suggestion sits in the keyboard's own top row.
+                    final row = find.ancestor(
+                      of: chipText,
+                      matching: find.byKey(const ValueKey('ai-phone-row')),
+                    );
+                    expect(
+                      find.ancestor(
+                        of: row,
+                        matching: find.byType(MobileKeyboardPreview),
+                      ),
+                      findsOneWidget,
+                    );
+                    final stripRect = tester.getRect(row);
                     final textRect = tester.getRect(chipText);
                     expect(
                       (textRect.center.dy - stripRect.center.dy).abs(),

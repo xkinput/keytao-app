@@ -1019,39 +1019,19 @@ class ShowcaseDemoScene extends StatelessWidget {
           tagDone: true,
         ),
       ),
-      if (step == 1 || step == 2)
-        _phoneStripPosition(
-          _themeSurface(
-            context,
-            height: 38,
-            expandWidth: true,
-            alignment: Alignment.centerLeft,
-            padding: const EdgeInsets.symmetric(horizontal: 5),
-            child: Row(
-              spacing: 4,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6),
-                  child: _sparkle(busy: step == 1),
-                ),
-                if (step == 2)
-                  Flexible(
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: Alignment.centerLeft,
-                      child: _chips(
-                        context,
-                        const ['哪玩', '露营', '看电影'],
-                        selectedIndex: 1,
-                        phone: true,
-                      ),
-                    ),
-                  ),
-              ],
-            ),
+      _phoneKeyboard(
+        context,
+        row: switch (step) {
+          1 => _phoneAiRow(
+            busy: true,
+            child: _chips(context, const ['哪玩'], phone: true),
           ),
-        ),
-      _phoneKeyboard(context),
+          2 => _phoneAiRow(
+            child: _chips(context, const ['露营', '哪玩', '看电影'], phone: true),
+          ),
+          _ => null,
+        },
+      ),
     ];
   }
 
@@ -1073,29 +1053,37 @@ class ShowcaseDemoScene extends StatelessWidget {
           tagDone: true,
         ),
       ),
-      if (step == 1 || step == 2)
-        _phoneStripPosition(
-          _themeSurface(
-            context,
-            height: 38,
-            expandWidth: true,
-            alignment: Alignment.centerLeft,
-            padding: const EdgeInsets.symmetric(horizontal: 5),
-            child: Row(
-              spacing: 4,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6),
-                  child: _sparkle(busy: step == 1),
-                ),
-                if (step == 2) _fixChip(context, '吃反', '吃饭', phone: true),
-              ],
-            ),
-          ),
-        ),
-      _phoneKeyboard(context),
+      _phoneKeyboard(
+        context,
+        row: step == 2
+            ? _phoneAiRow(child: _fixChip(context, '吃反', '吃饭', phone: true))
+            : null,
+      ),
     ];
   }
+
+  /// Suggestions take the candidate row of the keyboard, closed with the ✕.
+  Widget _phoneAiRow({required Widget child, bool busy = false}) => Row(
+    key: const ValueKey('ai-phone-row'),
+    spacing: 4,
+    children: [
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        child: _sparkle(busy: busy),
+      ),
+      Expanded(
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: child,
+        ),
+      ),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Icon(AppIcons.x, size: 20, color: tokens.toolFg),
+      ),
+    ],
+  );
 
   Widget _phoneEditorPosition(Widget child) =>
       Positioned(left: 10, right: 10, top: 10, child: child);
@@ -1103,7 +1091,7 @@ class ShowcaseDemoScene extends StatelessWidget {
   Widget _phoneStripPosition(Widget child) =>
       Positioned(left: 9, right: 9, top: 62, height: 38, child: child);
 
-  Widget _phoneKeyboard(BuildContext context) {
+  Widget _phoneKeyboard(BuildContext context, {Widget? row}) {
     final c = controller;
     final raw = tokens.raw;
     if (raw == null || !tokens.canRenderMobileKeyboard) {
@@ -1112,7 +1100,7 @@ class ShowcaseDemoScene extends StatelessWidget {
         right: 0,
         top: 106,
         bottom: 0,
-        child: _fallbackKeyboard(context),
+        child: _fallbackKeyboard(context, row: row),
       );
     }
     final keyboard = c.isMobile
@@ -1192,7 +1180,7 @@ class ShowcaseDemoScene extends StatelessWidget {
                     c.candidatePageSize ?? c.candidatePreviewPageSize ?? 6,
                 candidates: c.candidatePreviewCandidates,
                 keyboard: true,
-                showKeyboardCandidates: false,
+                keyboardTopRow: row,
                 editorPreview: true,
                 keyboardSettings: previewSettings,
                 keyboardLayoutJsonOverride: keyboard?.previewLayoutJson,
@@ -1209,12 +1197,13 @@ class ShowcaseDemoScene extends StatelessWidget {
     );
   }
 
-  Widget _fallbackKeyboard(BuildContext context) => Container(
+  Widget _fallbackKeyboard(BuildContext context, {Widget? row}) => Container(
     color: tokens.sheetBg,
     padding: const EdgeInsets.all(10),
     child: Column(
       spacing: 8,
       children: [
+        if (row != null) SizedBox(height: 40, child: row),
         for (final count in const [10, 9, 9, 5])
           Expanded(
             child: Row(

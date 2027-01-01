@@ -406,6 +406,7 @@ class CandidatePanelPreview extends StatelessWidget {
     this.candidates = const [],
     this.keyboard = false,
     this.showKeyboardCandidates = false,
+    this.keyboardTopRow,
     this.keyboardSchemeName = 'KeyTao',
     this.keyboardLogo,
     this.keyboardSettings,
@@ -434,6 +435,7 @@ class CandidatePanelPreview extends StatelessWidget {
   final List<({String text, String comment})> candidates;
   final bool keyboard;
   final bool showKeyboardCandidates;
+  final Widget? keyboardTopRow;
   final String keyboardSchemeName;
   final Widget? keyboardLogo;
   final AndroidImeInputSettingsDto? keyboardSettings;
@@ -538,6 +540,7 @@ class CandidatePanelPreview extends StatelessWidget {
           spaceVoiceAvailable: spaceVoiceAvailable,
           candidates: this.candidates,
           showCandidates: showKeyboardCandidates,
+          topRow: keyboardTopRow,
           editorPreview: editorPreview,
           fontFamily: family,
           highlightPath: highlightPath,
