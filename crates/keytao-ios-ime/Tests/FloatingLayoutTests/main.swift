@@ -456,6 +456,112 @@ print("keyboard command/settings round trips require UIKit; skipped on the host"
 #endif
 
 if failures.isEmpty {
+    // Tall handwriting pad sizing rules (361 Rule 1, Common Rule 3, 361 Rule 4)
+    let standard = KeyTaoHandwritingTallPadSizing.calculate(
+        screenHeight: 844,
+        normalKeyboardHeight: 229,
+        candidateBarHeight: 50,
+        topInset: 0,
+        floatingVerticalMargin: 0,
+        normalPadWidth: 315,
+        normalPadHeight: 176,
+        isPadFloating: false
+    )
+    expect(standard.canUseTallMode, "390x844 portrait enables tall handwriting pad")
+    expectScale(standard.targetPadHeight, 340, "176 normal pad grows to 340 in tall mode")
+    expectScale(standard.extraHeight, 164, "176 -> 340 adds exact 164 pt")
+    expect(229 + 50 + standard.extraHeight <= 844 * 0.62 + 0.001, "total stays <= 62% of screen")
+    expect(844 - (229 + 50 + standard.extraHeight) >= 200 - 0.001, "leaves >= 200 pt for App")
+
+    let smallPortrait = KeyTaoHandwritingTallPadSizing.calculate(
+        screenHeight: 568,
+        normalKeyboardHeight: 190,
+        candidateBarHeight: 50,
+        topInset: 0,
+        floatingVerticalMargin: 0,
+        normalPadWidth: 255,
+        normalPadHeight: 140,
+        isPadFloating: false
+    )
+    expect(smallPortrait.canUseTallMode, "320x568 small portrait still wins >= 40 pt")
+    expect(190 + 50 + smallPortrait.extraHeight <= 568 * 0.62 + 0.001, "small portrait capped at 62% of screen")
+    expect(568 - (190 + 50 + smallPortrait.extraHeight) >= 200 - 0.001, "small portrait leaves >= 200 pt for App")
+
+    let smallLandscape = KeyTaoHandwritingTallPadSizing.calculate(
+        screenHeight: 320,
+        normalKeyboardHeight: 140,
+        candidateBarHeight: 36,
+        topInset: 0,
+        floatingVerticalMargin: 0,
+        normalPadWidth: 460,
+        normalPadHeight: 105,
+        isPadFloating: false
+    )
+    expect(!smallLandscape.canUseTallMode && smallLandscape.extraHeight == 0, "small phone landscape disables tall mode")
+
+    let bigLandscape = KeyTaoHandwritingTallPadSizing.calculate(
+        screenHeight: 430,
+        normalKeyboardHeight: 190,
+        candidateBarHeight: 46,
+        topInset: 0,
+        floatingVerticalMargin: 0,
+        normalPadWidth: 700,
+        normalPadHeight: 140,
+        isPadFloating: false
+    )
+    expect(!bigLandscape.canUseTallMode && bigLandscape.extraHeight == 0, "430 pt landscape leaves < 40 pt gain after 200 pt App floor")
+
+    // Exact 39 pt vs 40 pt gain boundary
+    let gain39 = KeyTaoHandwritingTallPadSizing.calculate(
+        screenHeight: 500,
+        normalKeyboardHeight: 211,
+        candidateBarHeight: 50,
+        topInset: 0,
+        floatingVerticalMargin: 0,
+        normalPadWidth: 260,
+        normalPadHeight: 150,
+        isPadFloating: false
+    ) // maxKeyboardTotal = min(310, 300) = 300; normalTotal = 261; maxGain = 39 < 40
+    expect(!gain39.canUseTallMode && gain39.extraHeight == 0, "39 pt gain is rejected (< 40 pt)")
+
+    let gain40 = KeyTaoHandwritingTallPadSizing.calculate(
+        screenHeight: 500,
+        normalKeyboardHeight: 210,
+        candidateBarHeight: 50,
+        topInset: 0,
+        floatingVerticalMargin: 0,
+        normalPadWidth: 260,
+        normalPadHeight: 150,
+        isPadFloating: false
+    ) // maxGain = 40 >= 40
+    expect(gain40.canUseTallMode && gain40.extraHeight == 40, "40 pt gain is accepted")
+
+    // Minimum pad dimensions 120 x 100
+    let narrowPad = KeyTaoHandwritingTallPadSizing.calculate(
+        screenHeight: 844, normalKeyboardHeight: 229, candidateBarHeight: 50, topInset: 0,
+        floatingVerticalMargin: 0, normalPadWidth: 119, normalPadHeight: 176, isPadFloating: false
+    )
+    expect(!narrowPad.canUseTallMode, "pad narrower than 120 disables tall mode")
+    let shortPad = KeyTaoHandwritingTallPadSizing.calculate(
+        screenHeight: 844, normalKeyboardHeight: 229, candidateBarHeight: 50, topInset: 0,
+        floatingVerticalMargin: 0, normalPadWidth: 300, normalPadHeight: 99, isPadFloating: false
+    )
+    expect(!shortPad.canUseTallMode, "pad shorter than 100 disables tall mode")
+
+    // iPad docked vs floating
+    let ipadDocked = KeyTaoHandwritingTallPadSizing.calculate(
+        screenHeight: 1024, normalKeyboardHeight: 256, candidateBarHeight: 50, topInset: 0,
+        floatingVerticalMargin: 0, normalPadWidth: 620, normalPadHeight: 189, isPadFloating: false
+    )
+    expect(ipadDocked.canUseTallMode && ipadDocked.extraHeight >= 150, "iPad docked allows tall mode")
+    let ipadFloating = KeyTaoHandwritingTallPadSizing.calculate(
+        screenHeight: 1024, normalKeyboardHeight: 256, candidateBarHeight: 50, topInset: 0,
+        floatingVerticalMargin: 0, normalPadWidth: 255, normalPadHeight: 176, isPadFloating: true
+    )
+    expect(!ipadFloating.canUseTallMode && ipadFloating.extraHeight == 0, "iPad floating forbids tall mode")
+}
+
+if failures.isEmpty {
     print("floating layout decode tests passed")
 } else {
     for failure in failures {

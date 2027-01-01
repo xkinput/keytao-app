@@ -50,6 +50,9 @@ out = [
 skip = {
     'keytao_free_string',
     'keytao_utf16_offset_from_chars',
+    'keytao_resolve_keyboard_json',
+    'keytao_engine_enabled_at',
+    'keytao_apply_keyboard',
     'keytao_handwriting_model_info_json',
     'keytao_handwriting_model_is_ready',
     'keytao_handwriting_models_dir',

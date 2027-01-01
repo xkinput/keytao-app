@@ -307,3 +307,77 @@ struct KeyTaoIOSKeyboardLayoutState: Equatable {
         )
     }
 }
+
+public struct KeyTaoHandwritingTallPadCalculation: Equatable, Sendable {
+    public let normalPadHeight: CGFloat
+    public let targetPadHeight: CGFloat
+    public let extraHeight: CGFloat
+    public let canUseTallMode: Bool
+
+    public static let unavailable = KeyTaoHandwritingTallPadCalculation(
+        normalPadHeight: 0,
+        targetPadHeight: 0,
+        extraHeight: 0,
+        canUseTallMode: false
+    )
+}
+
+public enum KeyTaoHandwritingTallPadSizing {
+    /// Target pad height ratio from approved page (176 -> 340, about 1.9x).
+    public static let targetHeightRatio: CGFloat = 340.0 / 176.0
+    /// Whole keyboard height may not exceed 62% of the screen height.
+    public static let maxScreenHeightFraction: CGFloat = 0.62
+    /// At least 200 pt must remain for the host App.
+    public static let minAppRemainingHeight: CGFloat = 200.0
+    /// Less than 40 pt gained -> no button and no big mode.
+    public static let minHeightGain: CGFloat = 40.0
+    /// Minimum pad size (120 x 100) to show the toggle button and enable big mode.
+    public static let minPadWidth: CGFloat = 120.0
+    public static let minPadHeight: CGFloat = 100.0
+    /// Distance threshold (in pt) separating a corner toggle tap from starting a stroke.
+    public static let toggleTouchSlop: CGFloat = 10.0
+
+    public static func calculate(
+        screenHeight: CGFloat,
+        normalKeyboardHeight: CGFloat,
+        candidateBarHeight: CGFloat,
+        topInset: CGFloat,
+        floatingVerticalMargin: CGFloat,
+        normalPadWidth: CGFloat,
+        normalPadHeight: CGFloat,
+        isPadFloating: Bool
+    ) -> KeyTaoHandwritingTallPadCalculation {
+        guard !isPadFloating,
+              screenHeight > 0,
+              normalKeyboardHeight > 0,
+              normalPadWidth >= minPadWidth,
+              normalPadHeight >= minPadHeight else {
+            return .unavailable
+        }
+        let normalTotalHeight = normalKeyboardHeight
+            + max(0, candidateBarHeight)
+            + max(0, topInset)
+            + max(0, floatingVerticalMargin)
+        let maxKeyboardTotal = min(
+            screenHeight * maxScreenHeightFraction,
+            screenHeight - minAppRemainingHeight
+        )
+        let maxGain = max(0, maxKeyboardTotal - normalTotalHeight)
+        let wantedGain = max(0, (normalPadHeight * (targetHeightRatio - 1.0)).rounded())
+        let gain = floor(min(wantedGain, maxGain))
+        guard gain >= minHeightGain else {
+            return KeyTaoHandwritingTallPadCalculation(
+                normalPadHeight: normalPadHeight,
+                targetPadHeight: normalPadHeight,
+                extraHeight: 0,
+                canUseTallMode: false
+            )
+        }
+        return KeyTaoHandwritingTallPadCalculation(
+            normalPadHeight: normalPadHeight,
+            targetPadHeight: normalPadHeight + gain,
+            extraHeight: gain,
+            canUseTallMode: true
+        )
+    }
+}

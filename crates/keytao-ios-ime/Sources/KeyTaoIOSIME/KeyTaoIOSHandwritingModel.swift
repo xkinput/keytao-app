@@ -348,8 +348,8 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
     private var activePointerID: Int?
     private var ignoringActivePointer: Bool = false
     private var pendingKeys: [KeyTag] = []
-    private var lastAreaWidth: Float = 0
-    private var lastAreaHeight: Float = 0
+    public private(set) var lastAreaWidth: Float = 0
+    public private(set) var lastAreaHeight: Float = 0
     private var deferredRecognize: KeyTaoHandwritingRecognizeRequest?
     private var lastStrokeUpTimeMs: Int64?
     private var readinessCheckInFlight: Bool = false
@@ -365,10 +365,12 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
 
     public init(
         session: KeyTaoHandwritingSessionProtocol,
-        modelInfo: KeyTaoHandwritingModelInfo = .fallbackIPhone
+        modelInfo: KeyTaoHandwritingModelInfo = .fallbackIPhone,
+        isKeyboardVisible: Bool = false
     ) {
         self.session = session
         self.modelInfo = modelInfo
+        self.isKeyboardVisible = isKeyboardVisible
         completedPointsXY.reserveCapacity(512)
         completedStrokeLengths.reserveCapacity(32)
         activePointsXY.reserveCapacity(128)
@@ -424,7 +426,7 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
             }
             return outputs
         }
-        if isKeyboardVisible {
+        if !wasVisible && isKeyboardVisible {
             outputs.append(.cancelIdleUnload)
             appendReadinessRequestIfNeeded(into: &outputs)
         }

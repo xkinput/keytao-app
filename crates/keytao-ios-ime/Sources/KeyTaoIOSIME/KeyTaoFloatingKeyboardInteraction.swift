@@ -84,6 +84,16 @@ final class KeyTaoIOSKeyboardLayoutStateStore {
         defaults.set(normalized.side.rawValue, forKey: "\(prefix)_side")
     }
 
+    private static let handwritingTallModeKey = "keytao_layout_v2_handwriting_tall"
+
+    func loadHandwritingTallMode() -> Bool {
+        defaults.bool(forKey: Self.handwritingTallModeKey)
+    }
+
+    func saveHandwritingTallMode(_ enabled: Bool) {
+        defaults.set(enabled, forKey: Self.handwritingTallModeKey)
+    }
+
     private func orientationPrefix(_ isLandscape: Bool) -> String {
         isLandscape ? "keytao_layout_v2_landscape" : "keytao_layout_v2_portrait"
     }

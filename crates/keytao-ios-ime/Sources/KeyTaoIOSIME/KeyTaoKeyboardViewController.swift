@@ -111,7 +111,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var runtimeMetricsEnabled = true
     private let engine = KeyTaoIOSEngine()
     private let candidateQueue = DispatchQueue(label: "ink.rea.keytao-app.keyboard.candidates", qos: .userInitiated)
-    private let layoutStateStore = KeyTaoIOSKeyboardLayoutStateStore()
+    var layoutStateStore = KeyTaoIOSKeyboardLayoutStateStore()
     private var keyboardView: KeyTaoIOSKeyboardView?
     private var keyboardContainer: KeyTaoResizableKeyboardContainerView?
     private let floatingShadow = CAShapeLayer()
@@ -141,7 +141,23 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var handwritingReplaceableText: String?
     private var handwritingReplaceContext: KeyTaoHandwritingReplaceContext?
     private var handwritingBackspaceConsumedSession: Bool = false
+    private var handwritingTallPreferred: Bool = false
+    private var appliedHandwritingTallExtraHeight: CGFloat = 0
+    private var appliedHandwritingTallAvailable: Bool = false
+    private var pendingHandwritingTallSync: Bool = false
+    private var isApplyingKeyboardPresentation: Bool = false
     private let deferredEdgeGestureRecognizers = NSHashTable<UIGestureRecognizer>.weakObjects()
+    var overrideScreenBoundsForTesting: CGRect?
+    var overrideUserInterfaceIdiomForTesting: UIUserInterfaceIdiom?
+    var overrideHorizontalSizeClassForTesting: UIUserInterfaceSizeClass?
+    var overrideVerticalSizeClassForTesting: UIUserInterfaceSizeClass?
+    var overrideVoiceActiveForTesting: Bool?
+    var applyPresentationCountForTesting: Int = 0
+    var handwritingTallExtraHeightForTesting: CGFloat { appliedHandwritingTallExtraHeight }
+    var handwritingTallPreferredForTesting: Bool { handwritingTallPreferred }
+    var handwritingTallAvailableForTesting: Bool { appliedHandwritingTallAvailable }
+    var keyboardHeightConstraintConstantForTesting: CGFloat { keyboardHeightConstraint?.constant ?? 0 }
+    var rootHeightConstraintConstantForTesting: CGFloat { heightConstraint?.constant ?? 0 }
 
     public override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
         if keyboardView?.hasVisibleHandwritingPad == true {
@@ -338,7 +354,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private lazy var voiceProxyAdapter = KeyTaoVoiceProxyAdapter(controller: self)
 
     private var isVoiceDictationActive: Bool {
-        voiceManager?.isActive == true
+        overrideVoiceActiveForTesting ?? (voiceManager?.isActive == true)
     }
 
     private var voiceFeatureAvailable: Bool {
@@ -488,6 +504,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         if handwritingModel != nil {
             resetHandwritingForContextChange()
         }
+        handwritingTallPreferred = layoutStateStore.loadHandwritingTallMode()
         refreshRuntimeLogCollection()
         view.update(hapticsAvailable: hasFullAccess)
         applyKeyboardPresentation(config: config)
@@ -538,13 +555,17 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             isLandscape: isLandscape,
             fallback: config.floating.profile(isLandscape: isLandscape)
         ).normalized()
+        let persistedTall = layoutStateStore.loadHandwritingTallMode()
+        let tallPreferenceChanged = persistedTall != handwritingTallPreferred
+        handwritingTallPreferred = persistedTall
         let needsPresentation = presentationNeedsReapply
+            || tallPreferenceChanged
             || config != baseKeyboardConfig
             || persistedLayout != layoutState
             || lastPresentationLandscape != isLandscape
             || lastPresentationWideTablet != isWideTabletKeyboard
-            || lastPresentationHorizontalSizeClass != traitCollection.horizontalSizeClass
-            || lastPresentationVerticalSizeClass != traitCollection.verticalSizeClass
+            || lastPresentationHorizontalSizeClass != effectiveHorizontalSizeClass()
+            || lastPresentationVerticalSizeClass != effectiveVerticalSizeClass()
         if needsPresentation {
             presentationNeedsReapply = false
             applyKeyboardPresentation(config: config)
@@ -749,6 +770,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         applyKeyboardPresentationIfOrientationChanged(
             force: previousTraitCollection?.verticalSizeClass != traitCollection.verticalSizeClass
+                || previousTraitCollection?.horizontalSizeClass != traitCollection.horizontalSizeClass
         )
         if previousTraitCollection?.preferredContentSizeCategory != traitCollection.preferredContentSizeCategory,
            wordCardModel.isOpen {
@@ -3803,6 +3825,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         self.aiPanel = nil
         keyboardView?.accessibilityElementsHidden = false
         updateCloudBar()
+        syncHandwritingTallPresentationIfNeeded()
         if animated && !aiPanel.live && !UIAccessibility.isReduceMotionEnabled {
             departingAiPanel = aiPanel
             let anchor = aiPanelAnchorInContainer
@@ -3902,6 +3925,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         keyboardView.accessibilityElementsHidden = true
         container.addSubview(panel)
         updateCloudBar()
+        syncHandwritingTallPresentationIfNeeded()
         layoutAiPanel()
         if !UIAccessibility.isReduceMotionEnabled {
             panel.transform = aiPanelCollapsedTransform(for: panel, anchor: anchor)
@@ -4062,6 +4086,31 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         let wordCardVisible = wordCardModel.isOpen
         let wordCardHeight = wordCardModel.cardHeight
+        let canShowCloud = isCloudPredictionAllowedNow()
+        let becameAllowed = canShowCloud && !wasCloudPredictionAllowed
+        wasCloudPredictionAllowed = canShowCloud
+        if becameAllowed, !isAsyncPredictionUpdate, engine.nativeReady, !resettingInputContext {
+            let liveState = engine.state().withoutTransientCommit()
+            if liveState != currentState {
+                currentState = liveState
+                keyboardView.update(state: handwritingOverlaidState(from: currentState))
+            }
+        }
+        let candidates = canShowCloud ? currentState.cloudCandidates : []
+        let postCommit = canShowCloud && currentState.prediction && !candidates.isEmpty
+        let loading = canShowCloud && currentState.predictionLoading
+        let source = canShowCloud ? currentState.predictionSource : nil
+        let inset = KeyTaoKeyboardTopBarInset.topInset(
+            aiLiveHeight: aiLiveHeight,
+            hasTypingAiSuggestions: !postCommit && !candidates.isEmpty,
+            hasAfterCommitAiSuggestions: postCommit,
+            wordCardHeight: wordCardHeight
+        )
+        let delta = inset - keyboardCloudInset.constant
+        if delta != 0, appliedHandwritingTallExtraHeight > 0, hasAnyFingerDownForHandwritingTallGuard {
+            pendingHandwritingTallSync = true
+            return
+        }
         if wordCardVisible {
             let card = ensureWordCardView()
             card.isHidden = false
@@ -4078,20 +4127,6 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             card.isUserInteractionEnabled = false
             wordCardHeightConstraint?.constant = 0
         }
-        let canShowCloud = isCloudPredictionAllowedNow()
-        let becameAllowed = canShowCloud && !wasCloudPredictionAllowed
-        wasCloudPredictionAllowed = canShowCloud
-        if becameAllowed, !isAsyncPredictionUpdate, engine.nativeReady, !resettingInputContext {
-            let liveState = engine.state().withoutTransientCommit()
-            if liveState != currentState {
-                currentState = liveState
-                keyboardView.update(state: handwritingOverlaidState(from: currentState))
-            }
-        }
-        let candidates = canShowCloud ? currentState.cloudCandidates : []
-        let postCommit = canShowCloud && currentState.prediction && !candidates.isEmpty
-        let loading = canShowCloud && currentState.predictionLoading
-        let source = canShowCloud ? currentState.predictionSource : nil
         keyboardView.updateCloudPredictions(
             candidates: candidates,
             postCommit: postCommit,
@@ -4099,17 +4134,15 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             predictionSource: source,
             isAsyncPredictionUpdate: isAsyncPredictionUpdate
         )
-        let inset = KeyTaoKeyboardTopBarInset.topInset(
-            aiLiveHeight: aiLiveHeight,
-            hasTypingAiSuggestions: !postCommit && !candidates.isEmpty,
-            hasAfterCommitAiSuggestions: postCommit,
-            wordCardHeight: wordCardHeight
-        )
-        let delta = inset - keyboardCloudInset.constant
         guard delta != 0 else { return }
         keyboardCloudInset.constant = inset
+        if appliedHandwritingTallExtraHeight > 0, !isApplyingKeyboardPresentation,
+           syncHandwritingTallPresentationIfNeeded() {
+            return
+        }
         if let keyboardHeightConstraint { keyboardHeightConstraint.constant += delta }
         if let heightConstraint { heightConstraint.constant += delta }
+        guard !isApplyingKeyboardPresentation else { return }
         if keyboardVisible && !UIAccessibility.isReduceMotionEnabled {
             UIView.animate(withDuration: 0.16, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
                 self.view.layoutIfNeeded()
@@ -4169,6 +4202,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 _ = engine.setInputPolicy(composing: true, learning: false)
             }
             updateCloudBar()
+            syncHandwritingTallPresentationIfNeeded()
             syncWordCardSuggestTrigger()
         }
     }
@@ -4194,6 +4228,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             _ = engine.setInputPolicy(composing: composing, learning: learning)
         }
         updateCloudBar()
+        syncHandwritingTallPresentationIfNeeded()
     }
 
     private func selectWordCardField(_ field: KeyTaoWordCardField) {
@@ -4829,8 +4864,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     /// `textDocumentProxy` inherits `UITextInputTraits`; it is the only channel
     /// through which an iOS host declares what it expects from the keyboard.
-    private func applyHostTraits() {
-        let traits = KeyTaoHostTraits(proxy: textDocumentProxy)
+    private func applyHostTraits(_ overrideTraits: KeyTaoHostTraits? = nil) {
+        let traits = overrideTraits ?? KeyTaoHostTraits(proxy: textDocumentProxy)
         keyboardView?.update(clipboardFullAccess: hasFullAccess)
         if !hasFullAccess && clipboardMediaCapturePending {
             resetClipboardState()
@@ -4898,6 +4933,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         if traits.forcedLayer != previousForcedLayer {
             keyboardView?.resetNavigation(forcedLayer: traits.forcedLayer)
         }
+        syncHandwritingTallPresentationIfNeeded()
     }
 
     /// Secure or non-composing host fields must never reach librime: no
@@ -4958,7 +4994,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         let isLandscape = currentInterfaceIsLandscape()
         guard force || lastPresentationLandscape != isLandscape
-            || lastPresentationWideTablet != isWideTabletKeyboard else {
+            || lastPresentationWideTablet != isWideTabletKeyboard
+            || lastPresentationHorizontalSizeClass != effectiveHorizontalSizeClass()
+            || lastPresentationVerticalSizeClass != effectiveVerticalSizeClass() else {
             return
         }
         applyKeyboardPresentation(config: config)
@@ -4983,8 +5021,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let state = layoutStateStore.load(isLandscape: isLandscape, fallback: fallbackProfile)
         lastPresentationLandscape = isLandscape
         lastPresentationWideTablet = isWideTabletKeyboard
-        lastPresentationHorizontalSizeClass = traitCollection.horizontalSizeClass
-        lastPresentationVerticalSizeClass = traitCollection.verticalSizeClass
+        lastPresentationHorizontalSizeClass = effectiveHorizontalSizeClass()
+        lastPresentationVerticalSizeClass = effectiveVerticalSizeClass()
         applyKeyboardPresentation(config: config, state: state)
     }
 
@@ -4996,6 +5034,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
               let container = keyboardContainer else {
             return
         }
+        let wasApplying = isApplyingKeyboardPresentation
+        isApplyingKeyboardPresentation = true
+        defer { isApplyingKeyboardPresentation = wasApplying }
+        applyPresentationCountForTesting += 1
+
         let normalized = state.normalized()
         let isLandscape = currentInterfaceIsLandscape()
         let presentation = keyboardLayoutPresentation(state: normalized, isLandscape: isLandscape)
@@ -5003,6 +5046,23 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         layoutPresentation = presentation
         let settingsConfig = screenSizedKeyboardConfig(config, isLandscape: isLandscape)
         let presentedConfig = presentedKeyboardConfig(settingsConfig, state: normalized, presentation: presentation)
+        let tall = resolveHandwritingTallPresentation(
+            config: config,
+            presentedConfig: presentedConfig,
+            state: normalized,
+            presentation: presentation,
+            isLandscape: isLandscape
+        )
+        let previousTallExtra = appliedHandwritingTallExtraHeight
+        appliedHandwritingTallAvailable = tall.available
+        appliedHandwritingTallExtraHeight = tall.activeExtraHeight
+        pendingHandwritingTallSync = false
+
+        keyboardView.updateHandwritingTallPresentation(
+            available: tall.available,
+            isTall: tall.activeExtraHeight > 0,
+            extraHeight: tall.activeExtraHeight
+        )
         keyboardView.update(settingsConfig: settingsConfig)
         keyboardView.update(config: presentedConfig)
         keyboardView.updateLayoutPresentation(presentation)
@@ -5022,9 +5082,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             multiplier: presentation.isCompact ? normalized.scale : 1
         )
         let extraSearch = searchExtraHeight(for: presentedConfig, presentation: presentation)
+        let totalKeyboardHeight = presentedConfig.effectiveKeyboardHeightDp
+            + presentedConfig.candidateBarHeightDp
+            + extraSearch
+            + tall.activeExtraHeight
+            + (keyboardCloudInset?.constant ?? 0)
         keyboardHeightConstraint = container.heightAnchor.constraint(
-            equalToConstant: presentedConfig.effectiveKeyboardHeightDp + presentedConfig.candidateBarHeightDp
-                + extraSearch + (keyboardCloudInset?.constant ?? 0)
+            equalToConstant: totalKeyboardHeight
         )
         keyboardLeadingConstraint = container.leadingAnchor.constraint(
             equalTo: self.view.leadingAnchor
@@ -5034,11 +5098,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         )
         let margin = presentation.isCompact ? config.floating.marginDp : 0
         heightConstraint = self.view.heightAnchor.constraint(
-            equalToConstant: presentedConfig.effectiveKeyboardHeightDp
-                + presentedConfig.candidateBarHeightDp
-                + extraSearch
-                + (keyboardCloudInset?.constant ?? 0)
-                + (presentation.isCompact ? margin * 2 : 0)
+            equalToConstant: totalKeyboardHeight + (presentation.isCompact ? margin * 2 : 0)
         )
         heightConstraint?.priority = .defaultHigh
         NSLayoutConstraint.activate(
@@ -5053,7 +5113,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         )
         container.configure(state: normalized, presentation: presentation)
         updateCloudBar()
+        self.view.setNeedsLayout()
         self.view.layoutIfNeeded()
+        if abs(previousTallExtra - tall.activeExtraHeight) > 0.5 {
+            keyboardView.setNeedsDisplay()
+        }
         updateKeyboardPositionConstraints()
         updateLayoutAppearance()
         updateLayoutSideButton()
@@ -5151,17 +5215,36 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         )
     }
 
+    private func effectiveScreenBounds() -> CGRect {
+        if let override = overrideScreenBoundsForTesting {
+            return override
+        }
+        return view.window?.windowScene?.screen.bounds ?? UIScreen.main.bounds
+    }
+
+    private func effectiveUserInterfaceIdiom() -> UIUserInterfaceIdiom {
+        overrideUserInterfaceIdiomForTesting ?? traitCollection.userInterfaceIdiom
+    }
+
+    private func effectiveHorizontalSizeClass() -> UIUserInterfaceSizeClass {
+        overrideHorizontalSizeClassForTesting ?? traitCollection.horizontalSizeClass
+    }
+
+    private func effectiveVerticalSizeClass() -> UIUserInterfaceSizeClass {
+        overrideVerticalSizeClassForTesting ?? traitCollection.verticalSizeClass
+    }
+
     private var isWideTabletKeyboard: Bool {
-        guard traitCollection.userInterfaceIdiom == .pad else { return false }
-        let screen = view.window?.windowScene?.screen.bounds ?? UIScreen.main.bounds
+        guard effectiveUserInterfaceIdiom() == .pad else { return false }
+        let screen = effectiveScreenBounds()
         let width = view.bounds.width > 0 ? view.bounds.width : screen.width
         return width >= 600
     }
 
     private func screenSizedKeyboardConfig(_ config: KeyTaoIOSImeConfig, isLandscape: Bool) -> KeyTaoIOSImeConfig {
-        let idiom = traitCollection.userInterfaceIdiom
+        let idiom = effectiveUserInterfaceIdiom()
         guard idiom == .pad || (idiom == .phone && !isLandscape) else { return config }
-        let bounds = view.window?.windowScene?.screen.bounds ?? UIScreen.main.bounds
+        let bounds = effectiveScreenBounds()
         return config.fittedToDefaultHeight(screenHeight: bounds.height, wide: isWideTabletKeyboard)
     }
 
@@ -5174,11 +5257,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         guard wanted > 0 else { return 0 }
         let baseTotal = presentedConfig.effectiveKeyboardHeightDp + presentedConfig.candidateBarHeightDp
         let isCompactLandscape = presentation.mode == .full
-            && traitCollection.userInterfaceIdiom == .phone
-            && traitCollection.verticalSizeClass == .compact
+            && effectiveUserInterfaceIdiom() == .phone
+            && effectiveVerticalSizeClass() == .compact
             && currentInterfaceIsLandscape()
         if isCompactLandscape {
-            let screenH = (view.window?.windowScene?.screen.bounds ?? UIScreen.main.bounds).height
+            let screenH = effectiveScreenBounds().height
             let maxTotal = screenH > 0 ? screenH * 0.55 : baseTotal
             return max(0, min(wanted, maxTotal - baseTotal))
         }
@@ -5197,13 +5280,161 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let profile = keyboardLayoutProfile(state: state, presentation: presentation)
         let presented = config.scaledForFloating(profile, heightScale: state.heightScale)
         guard presentation.mode == .full,
-              traitCollection.userInterfaceIdiom == .phone,
-              traitCollection.verticalSizeClass == .compact,
+              effectiveUserInterfaceIdiom() == .phone,
+              effectiveVerticalSizeClass() == .compact,
               currentInterfaceIsLandscape() else {
             return presented
         }
-        let bounds = view.window?.windowScene?.screen.bounds ?? UIScreen.main.bounds
+        let bounds = effectiveScreenBounds()
         return presented.fittedToCompactLandscape(screenHeight: bounds.height)
+    }
+
+    private var hasAnyFingerDownForHandwritingTallGuard: Bool {
+        if keyboardView?.hasAnyActiveTouch == true { return true }
+        if let model = handwritingModel, model.isTrackingPointer { return true }
+        return false
+    }
+
+    private func resolveHandwritingTallPresentation(
+        config: KeyTaoIOSImeConfig,
+        presentedConfig: KeyTaoIOSImeConfig,
+        state: KeyTaoIOSKeyboardLayoutState,
+        presentation: KeyTaoIOSKeyboardLayoutPresentation,
+        isLandscape: Bool
+    ) -> (available: Bool, activeExtraHeight: CGFloat, targetPadSize: CGSize?) {
+        guard let keyboardView else { return (false, 0, nil) }
+        // Keyboards without a pad exit after a single check.
+        guard keyboardView.isHandwritingPadSurfaceActive(for: presentedConfig) else {
+            return (false, 0, nil)
+        }
+        let liveTraits = KeyTaoHostTraits(proxy: textDocumentProxy)
+        guard aiPanel == nil,
+              !wordCardModel.isOpen,
+              !isVoiceDictationActive,
+              !hostTraits.isSensitive,
+              !hostTraits.bypassesRime,
+              hostTraits.forcedLayer == nil,
+              !liveTraits.isSensitive,
+              !liveTraits.bypassesRime,
+              liveTraits.forcedLayer == nil else {
+            return (false, 0, nil)
+        }
+        guard let model = handwritingModel, case .ready = model.downloadState else {
+            return (false, 0, nil)
+        }
+        let idiom = effectiveUserInterfaceIdiom()
+        let screen = effectiveScreenBounds()
+        let hostWidth = view.bounds.width > 0 ? view.bounds.width : screen.width
+        let isPadFloating = idiom == .pad
+            && (presentation.isCompact || effectiveHorizontalSizeClass() == .compact || hostWidth < 600)
+        guard !isPadFloating else {
+            return (false, 0, nil)
+        }
+        let keyboardWidth = hostWidth * (presentation.isCompact ? state.scale : 1.0)
+        let compactLandscape = presentation.mode == .full
+            && idiom == .phone
+            && effectiveVerticalSizeClass() == .compact
+            && isLandscape
+        guard let normalPadSize = keyboardView.estimatedNormalHandwritingPadSize(
+            for: presentedConfig,
+            keyboardWidth: keyboardWidth,
+            compactLandscape: compactLandscape
+        ) else {
+            return (false, 0, nil)
+        }
+        let margin = presentation.isCompact ? config.floating.marginDp * 2 : 0
+        let topInset = keyboardCloudInset?.constant ?? 0
+        let calc = KeyTaoHandwritingTallPadSizing.calculate(
+            screenHeight: screen.height,
+            normalKeyboardHeight: presentedConfig.effectiveKeyboardHeightDp,
+            candidateBarHeight: presentedConfig.candidateBarHeightDp,
+            topInset: topInset,
+            floatingVerticalMargin: margin,
+            normalPadWidth: normalPadSize.width,
+            normalPadHeight: normalPadSize.height,
+            isPadFloating: false
+        )
+        guard calc.canUseTallMode else {
+            return (false, 0, nil)
+        }
+        let activeExtra = handwritingTallPreferred ? calc.extraHeight : 0
+        let targetPadSize = CGSize(width: normalPadSize.width, height: normalPadSize.height + activeExtra)
+        return (true, activeExtra, targetPadSize)
+    }
+
+    @discardableResult
+    private func syncHandwritingTallPresentationIfNeeded() -> Bool {
+        guard !isApplyingKeyboardPresentation,
+              let keyboardView,
+              let config = baseKeyboardConfig else {
+            return false
+        }
+        if appliedHandwritingTallExtraHeight == 0
+            && !appliedHandwritingTallAvailable
+            && !keyboardView.hasHandwritingKeyInConfig {
+            return false
+        }
+        let normalized = layoutState.normalized()
+        let isLandscape = currentInterfaceIsLandscape()
+        let presentation = keyboardLayoutPresentation(state: normalized, isLandscape: isLandscape)
+        let settingsConfig = screenSizedKeyboardConfig(config, isLandscape: isLandscape)
+        let presentedConfig = presentedKeyboardConfig(settingsConfig, state: normalized, presentation: presentation)
+        let tall = resolveHandwritingTallPresentation(
+            config: config,
+            presentedConfig: presentedConfig,
+            state: normalized,
+            presentation: presentation,
+            isLandscape: isLandscape
+        )
+        let extraChanged = abs(tall.activeExtraHeight - appliedHandwritingTallExtraHeight) > 0.5
+        let availableChanged = tall.available != appliedHandwritingTallAvailable
+
+        guard extraChanged || availableChanged else {
+            pendingHandwritingTallSync = false
+            return false
+        }
+
+        if extraChanged {
+            // Task Rule 2: never change height while a finger is down; defer expansion only
+            // when active strokes were drawn on a pad of a different size.
+            let strokesDrawnAtAnotherSize: Bool = {
+                guard tall.activeExtraHeight > 0,
+                      appliedHandwritingTallExtraHeight == 0,
+                      let model = handwritingModel,
+                      model.hasActiveStrokes else {
+                    return false
+                }
+                guard let targetSize = tall.targetPadSize,
+                      model.lastAreaWidth > 0, model.lastAreaHeight > 0 else {
+                    return true
+                }
+                return abs(CGFloat(model.lastAreaWidth) - targetSize.width) > 0.5
+                    || abs(CGFloat(model.lastAreaHeight) - targetSize.height) > 0.5
+            }()
+            if hasAnyFingerDownForHandwritingTallGuard || strokesDrawnAtAnotherSize {
+                pendingHandwritingTallSync = true
+                if availableChanged {
+                    appliedHandwritingTallAvailable = tall.available
+                    keyboardView.updateHandwritingTallPresentation(
+                        available: tall.available,
+                        isTall: appliedHandwritingTallExtraHeight > 0,
+                        extraHeight: appliedHandwritingTallExtraHeight
+                    )
+                }
+                return false
+            }
+            applyKeyboardPresentation(config: config, state: normalized)
+            return true
+        }
+
+        appliedHandwritingTallAvailable = tall.available
+        pendingHandwritingTallSync = false
+        keyboardView.updateHandwritingTallPresentation(
+            available: tall.available,
+            isTall: appliedHandwritingTallExtraHeight > 0,
+            extraHeight: appliedHandwritingTallExtraHeight
+        )
+        return false
     }
 
     private func updateKeyboardPositionConstraints() {
@@ -5350,14 +5581,14 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return false
         }
         // The keyboard view is always wider than tall, so only the screen tells orientation.
-        let bounds = view.window?.windowScene?.screen.bounds ?? UIScreen.main.bounds
+        let bounds = effectiveScreenBounds()
         if bounds.width > 0, bounds.height > 0 {
             return bounds.width > bounds.height
         }
-        if traitCollection.verticalSizeClass == .compact {
+        if effectiveVerticalSizeClass() == .compact {
             return true
         }
-        return traitCollection.horizontalSizeClass == .regular
+        return effectiveHorizontalSizeClass() == .regular
     }
 
     private func currentSystemColorScheme() -> KeyTaoEffectiveColorScheme {
@@ -5671,6 +5902,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             created.onActiveChanged = { [weak self] active in
                 guard let self else { return }
                 self.keyboardView?.setVoiceAnimationVisible(active && self.keyboardVisible)
+                self.syncHandwritingTallPresentationIfNeeded()
             }
             created.onPollingChanged = { [weak self] active in
                 if active {
@@ -5800,7 +6032,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         let info = KeyTaoIOSHandwritingRuntime.modelInfo()
         let nativeSession = KeyTaoIOSHandwritingNativeSession()
-        let model = KeyTaoIOSHandwritingModel<KeyTaoKeyCommand>(session: nativeSession, modelInfo: info)
+        let model = KeyTaoIOSHandwritingModel<KeyTaoKeyCommand>(
+            session: nativeSession,
+            modelInfo: info,
+            isKeyboardVisible: keyboardVisible
+        )
         handwritingModel = model
         if handwritingRuntime == nil {
             handwritingRuntime = KeyTaoIOSHandwritingRuntime()
@@ -5844,6 +6080,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         guard padVisible || handwritingModel != nil else { return }
         let model = ensureHandwritingModel()
         let hasGroup = KeyTaoIOSAppGroup.resolve() != nil
+        if model.isKeyboardVisible && model.isPadVisible == padVisible
+            && model.hasFullAccess == hasFullAccess && model.hasAppGroup == hasGroup {
+            configureHandwritingEdgeTouches(enabled: padVisible)
+            return
+        }
         let outputs = model.onKeyboardAppear(
             hasFullAccess: hasFullAccess,
             hasAppGroup: hasGroup,
@@ -6146,6 +6387,63 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         applyHandwritingOutputs(outputs)
     }
 
+    func keyboardViewDidTapHandwritingTallToggle(_ view: KeyTaoIOSKeyboardView) {
+        guard !hasAnyFingerDownForHandwritingTallGuard else { return }
+        guard let model = handwritingModel,
+              case .ready = model.downloadState,
+              !model.hasActiveStrokes,
+              !model.isTrackingPointer,
+              view.handwritingPadViewForTesting?.hasInk != true,
+              appliedHandwritingTallAvailable,
+              let config = baseKeyboardConfig else {
+            return
+        }
+        handwritingTallPreferred.toggle()
+        layoutStateStore.saveHandwritingTallMode(handwritingTallPreferred)
+        applyKeyboardPresentation(config: config, state: layoutState)
+    }
+
+    func keyboardViewSyncHandwritingTallPresentationIfNeeded(_ view: KeyTaoIOSKeyboardView) -> Bool {
+        syncHandwritingTallPresentationIfNeeded()
+    }
+
+    func keyboardViewDidFinishAllTouches(_ view: KeyTaoIOSKeyboardView) {
+        if pendingHandwritingTallSync {
+            if !syncHandwritingTallPresentationIfNeeded() {
+                updateCloudBar()
+            }
+        }
+    }
+
+    func setHandwritingModelForTesting(_ model: KeyTaoIOSHandwritingModel<KeyTaoKeyCommand>, config: KeyTaoIOSImeConfig) {
+        inputDocumentIdentifier = currentDocumentIdentifier()
+        handwritingModel = model
+        handwritingTallPreferred = layoutStateStore.loadHandwritingTallMode()
+        applyKeyboardPresentation(config: config)
+        let info = model.modelInfo
+        keyboardView?.updateHandwritingUI(downloadState: model.downloadState, modelInfo: info, animateReadyFade: false)
+        syncHandwritingTallPresentationIfNeeded()
+    }
+
+    func applyHostTraitsForTesting(_ traits: KeyTaoHostTraits) {
+        applyHostTraits(traits)
+    }
+
+    func triggerVoiceActiveForTesting(_ active: Bool) {
+        overrideVoiceActiveForTesting = active
+        syncHandwritingTallPresentationIfNeeded()
+    }
+
+    func applyHandwritingReadinessForTesting(ready: Bool, modelPath: String?) {
+        guard let model = handwritingModel else { return }
+        let outputs = model.onReadinessResult(ready: ready, modelPath: modelPath, hasFullAccess: true, hasAppGroup: true)
+        applyHandwritingOutputs(outputs)
+    }
+
+    func simulateOrientationChangeForTesting() {
+        applyKeyboardPresentationIfOrientationChanged(force: true)
+    }
+
     private func applyHandwritingOutputs(_ outputs: [KeyTaoHandwritingModelOutput<KeyTaoKeyCommand>]) {
         for output in outputs {
             applySingleHandwritingOutput(output)
@@ -6165,6 +6463,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             )
         case .clearPadStrokes:
             keyboardView?.clearHandwritingStrokes()
+            if pendingHandwritingTallSync && !hasAnyFingerDownForHandwritingTallGuard {
+                syncHandwritingTallPresentationIfNeeded()
+            }
         case .popLastPadStroke:
             keyboardView?.popLastHandwritingStroke()
         case .finishActivePadStroke:
@@ -6316,6 +6617,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 modelInfo: info,
                 animateReadyFade: animateReadyFade
             )
+            syncHandwritingTallPresentationIfNeeded()
         }
     }
 

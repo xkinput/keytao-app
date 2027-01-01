@@ -486,11 +486,53 @@ func stub_hw_model_info() -> UnsafeMutablePointer<CChar>? {
     return strdup(str)
 }
 
+private let stubReadyLock = NSLock()
+private var stubReadyCheckCalls = 0
+private var stubResolvedKeyboardJsonValue: String? = nil
+
+func stubResetReadyChecks() {
+    stubReadyLock.lock()
+    stubReadyCheckCalls = 0
+    stubReadyLock.unlock()
+}
+
+func stubReadyCheckCount() -> Int {
+    stubReadyLock.lock()
+    let c = stubReadyCheckCalls
+    stubReadyLock.unlock()
+    return c
+}
+
+func stubSetResolvedKeyboardJson(_ json: String?) {
+    stubReadyLock.lock()
+    stubResolvedKeyboardJsonValue = json
+    stubReadyLock.unlock()
+}
+
+@_cdecl("keytao_engine_enabled_at")
+func stub_engine_enabled_at(_: UnsafePointer<CChar>?) -> Bool { true }
+
+@_cdecl("keytao_apply_keyboard")
+func stub_apply_keyboard(_: UnsafePointer<CChar>?, _: UnsafePointer<CChar>?) -> Bool { true }
+
+@_cdecl("keytao_resolve_keyboard_json")
+func stub_resolve_keyboard_json(_: UnsafePointer<CChar>?, _: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    stubReadyLock.lock()
+    let val = stubResolvedKeyboardJsonValue
+    stubReadyLock.unlock()
+    guard let val else { return nil }
+    return strdup(val)
+}
+
 @_cdecl("keytao_handwriting_model_is_ready")
 func stub_hw_is_ready(_ path: UnsafePointer<CChar>?) -> Bool {
+    stubReadyLock.lock()
+    stubReadyCheckCalls += 1
+    stubReadyLock.unlock()
     guard let path else { return false }
     let p = String(cString: path)
-    return FileManager.default.fileExists(atPath: p)
+    let file = (p as NSString).appendingPathComponent(KeyTaoHandwritingModelInfo.fallbackIPhone.fileName)
+    return FileManager.default.fileExists(atPath: file) || FileManager.default.fileExists(atPath: p)
 }
 
 @_cdecl("keytao_handwriting_models_dir")
@@ -893,7 +935,7 @@ func testRule2And3InkAndTouchesAndPerf() {
     let hasImageView = padView.subviews.contains { $0 is UIImageView }
     let shapeSublayers = (padView.layer.sublayers ?? []).compactMap { $0 as? CAShapeLayer }
     expect(!hasImageView, "Rule 2: pad uses zero UIImageView")
-    expect(shapeSublayers.count == 2, "Rule 2: pad uses committed + active CAShapeLayer (got \(shapeSublayers.count))")
+    expect(shapeSublayers.count == 3, "Rule 2: pad uses toggle + committed + active CAShapeLayer (got \(shapeSublayers.count))")
     expect(padView.layer.contents == nil, "Rule 2: pad layer has no bitmap contents")
     expectClose(KeyTaoIOSHandwritingPadView.strokeWidth(forPadHeight: 176), 6.0, tol: 0.01, "Rule 2: stroke width is 6 at pad height 176")
     expectClose(KeyTaoIOSHandwritingPadView.strokeWidth(forPadHeight: 88), 3.0, tol: 0.01, "Rule 2: stroke width scales with pad height")
@@ -1866,8 +1908,10 @@ func auditThemePalette(label: String, theme: KeyTaoImeTheme, isGlass: Bool) {
     let rTrack = wcagContrast(pal.downloadingText, over: pal.downloadingTrack)
     let rFill = wcagContrast(pal.downloadingText, over: pal.downloadingFill)
     let rInk = wcagContrast(pal.ink, over: pal.padBackground)
+    let rToggle = wcagContrast(pal.toggleAccent, over: pal.padBackground)
     let rCloseTrack = wcagContrast(pal.downloadingClose, over: pal.downloadingTrack)
     let rCloseFill = wcagContrast(pal.downloadingClose, over: pal.downloadingFill)
+    expect(rToggle >= 3.0, "361-CR1 [\(label)]: toggle accent contrast >= 3.0 (got \(String(format: "%.2f", rToggle)))")
     let rCellsBorder = wcagContrast(pal.fnBorder, over: pal.padBackground)
     let rPale = wcagContrast(pal.paleStroke, over: pal.padBackground)
     let rFillVsTrack = wcagContrast(pal.downloadingFill, over: pal.downloadingTrack)
@@ -3112,7 +3156,1779 @@ func renderRepair2ButtonShots(to outputDir: String) {
     print("Rendered repair-2 button shots to \(outputDir)")
 }
 
+// MARK: - 361: Taller Writing Pad Tests (All Numbered Rules, 5000+ Fuzz, 3x Memory & Perf, Screenshots)
+
+final class InMemoryUserDefaults: UserDefaults {
+    private var storage: [String: Any] = [:]
+
+    override func object(forKey defaultName: String) -> Any? {
+        storage[defaultName]
+    }
+
+    override func bool(forKey defaultName: String) -> Bool {
+        (storage[defaultName] as? Bool) ?? false
+    }
+
+    override func double(forKey defaultName: String) -> Double {
+        if let d = storage[defaultName] as? Double { return d }
+        if let n = storage[defaultName] as? NSNumber { return n.doubleValue }
+        return 0
+    }
+
+    override func string(forKey defaultName: String) -> String? {
+        storage[defaultName] as? String
+    }
+
+    override func set(_ value: Any?, forKey defaultName: String) {
+        storage[defaultName] = value
+    }
+
+    override func set(_ value: Bool, forKey defaultName: String) {
+        storage[defaultName] = value
+    }
+
+    override func set(_ value: Double, forKey defaultName: String) {
+        storage[defaultName] = value
+    }
+
+    override func removeObject(forKey defaultName: String) {
+        storage.removeValue(forKey: defaultName)
+    }
+}
+
+final class MockTallDocumentProxy: NSObject, UITextDocumentProxy {
+    var mockDocId = UUID()
+    var mockSecure = false
+    var mockKeyboardType: UIKeyboardType = .default
+    var mockBefore = ""
+    var mockAfter = ""
+    var mockSelected: String? = nil
+
+    var documentContextBeforeInput: String? { mockBefore }
+    var documentContextAfterInput: String? { mockAfter }
+    var selectedText: String? { mockSelected }
+    var documentInputMode: UITextInputMode? { nil }
+    var documentIdentifier: UUID { mockDocId }
+    var hasText: Bool { !mockBefore.isEmpty }
+    var isSecureTextEntry: Bool { get { mockSecure } set { mockSecure = newValue } }
+    var keyboardType: UIKeyboardType { get { mockKeyboardType } set { mockKeyboardType = newValue } }
+
+    func insertText(_ text: String) { mockBefore.append(text) }
+    func deleteBackward() { if !mockBefore.isEmpty { mockBefore.removeLast() } }
+    func adjustTextPosition(byCharacterOffset offset: Int) {}
+    func setMarkedText(_ markedText: String, selectedRange: NSRange) {}
+    func unmarkText() {}
+}
+
+final class TestTallKeyboardController: KeyTaoKeyboardViewController {
+    var mockHasFullAccess = true
+    let mockProxy = MockTallDocumentProxy()
+
+    override var hasFullAccess: Bool { mockHasFullAccess }
+    override var textDocumentProxy: UITextDocumentProxy { mockProxy }
+}
+
+func makeHostedTallController(
+    screenBounds: CGRect,
+    idiom: UIUserInterfaceIdiom = .phone,
+    horizontalSizeClass: UIUserInterfaceSizeClass = .compact,
+    verticalSizeClass: UIUserInterfaceSizeClass = .regular,
+    hostWidth: CGFloat? = nil,
+    config: KeyTaoIOSImeConfig = hwConfig,
+    defaults: UserDefaults = InMemoryUserDefaults(),
+    modelReady: Bool? = true
+) -> (
+    host: UIView,
+    vc: TestTallKeyboardController,
+    view: KeyTaoIOSKeyboardView,
+    model: KeyTaoIOSHandwritingModel<KeyTaoKeyCommand>,
+    session: ContractFakeSession
+) {
+    let w = hostWidth ?? screenBounds.width
+    let vc = TestTallKeyboardController()
+    vc.layoutStateStore = KeyTaoIOSKeyboardLayoutStateStore(defaults: defaults)
+    vc.overrideScreenBoundsForTesting = screenBounds
+    vc.overrideUserInterfaceIdiomForTesting = idiom
+    vc.overrideHorizontalSizeClassForTesting = horizontalSizeClass
+    vc.overrideVerticalSizeClassForTesting = verticalSizeClass
+    vc.forcePortraitForTesting = false
+
+    _ = vc.view
+    vc.view.frame = CGRect(x: 0, y: 0, width: w, height: 300)
+    vc.view.layoutIfNeeded()
+    // Drain async startup completion from viewDidLoad before setting test state (same as AiRowIntegrationTests).
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    vc.setKeyboardVisibleForTesting(true)
+    vc.setInputAvailableForTesting(true)
+    vc.setCurrentStateForTesting(.empty)
+
+    let session = ContractFakeSession()
+    let model = KeyTaoIOSHandwritingModel<KeyTaoKeyCommand>(session: session)
+    _ = model.onKeyboardAppear(hasFullAccess: true, hasAppGroup: true, padVisible: true)
+    if let modelReady {
+        if modelReady {
+            _ = model.onReadinessResult(ready: true, modelPath: "/tmp/ppocrv6-tiny.kthw", hasFullAccess: true, hasAppGroup: true)
+        } else {
+            _ = model.onReadinessResult(ready: false, modelPath: nil, hasFullAccess: true, hasAppGroup: true)
+        }
+    }
+    vc.setHandwritingModelForTesting(model, config: config)
+    // Drain any async readiness check queued by initial pad visibility so it cannot overwrite
+    // the deterministic test state later when RunLoop.main runs.
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    if let modelReady {
+        vc.applyHandwritingReadinessForTesting(ready: modelReady, modelPath: modelReady ? "/tmp/ppocrv6-tiny.kthw" : nil)
+    }
+    let targetH = max(1, vc.rootHeightConstraintConstantForTesting)
+    vc.view.frame = CGRect(x: 0, y: 0, width: w, height: targetH)
+    vc.view.layoutIfNeeded()
+
+    func findKeyboardView(in root: UIView) -> KeyTaoIOSKeyboardView? {
+        if let kv = root as? KeyTaoIOSKeyboardView { return kv }
+        for sub in root.subviews {
+            if let found = findKeyboardView(in: sub) { return found }
+        }
+        return nil
+    }
+    let kv = findKeyboardView(in: vc.view)!
+    kv.updateAvailability(message: nil)
+    kv.updateInputModeSwitchKey(visible: true)
+    vc.view.layoutIfNeeded()
+    return (vc.view, vc, kv, model, session)
+}
+
+func testTallPadCommonAndIPhoneRules() {
+    // --- Common Rule 1: Corner geometry (4 pt from bottom-right, 44x44 hit, 22x22 icon, exact paths, contrast >= 3:1) ---
+    do {
+        let (_, vc, kv, _, _) = makeHostedTallController(screenBounds: CGRect(x: 0, y: 0, width: 390, height: 844))
+        guard let pad = kv.handwritingPadViewForTesting else {
+            expect(false, "361-CR1: pad view missing (bounds=\(kv.bounds) cfgId=\(kv.currentConfig().id) hasHW=\(kv.hasHandwritingKeyInConfig) surfaceActive=\(kv.isHandwritingPadSurfaceActive) visible=\(kv.hasVisibleHandwritingPad) tallAvail=\(vc.handwritingTallAvailableForTesting))")
+            return
+        }
+        expect(pad.isToggleButtonVisibleForTesting, "361-CR1: toggle visible when ready on 390x844")
+        let hit = pad.toggleButtonHitRectForTesting
+        expectClose(hit.width, 44, tol: 0.1, "361-CR1: iPhone hit width == 44")
+        expectClose(hit.height, 44, tol: 0.1, "361-CR1: iPhone hit height == 44")
+        expectClose(pad.bounds.width - hit.maxX, 4, tol: 0.1, "361-CR1: right edge inset == 4")
+        expectClose(pad.bounds.height - hit.maxY, 4, tol: 0.1, "361-CR1: bottom edge inset == 4")
+
+        let iconFrame = pad.toggleIconFrameForTesting
+        expectClose(iconFrame.width, 22, tol: 0.1, "361-CR1: icon width == 22")
+        expectClose(iconFrame.height, 22, tol: 0.1, "361-CR1: icon height == 22")
+        expectClose(iconFrame.midX, hit.midX, tol: 1.0, "361-CR1: icon centered X in 44x44 hit")
+        expectClose(iconFrame.midY, hit.midY, tol: 1.0, "361-CR1: icon centered Y in 44x44 hit")
+
+        // Verify exact Tabler path bounds for arrows-diagonal and arrows-diagonal-minimize-2 (viewBox 0..24 -> 4..20 scaled by 22/24)
+        let bigBox = KeyTaoTablerIcons.arrowsDiagonalPath(size: 22).boundingBoxOfPath
+        let smallBox = KeyTaoTablerIcons.arrowsDiagonalMinimize2Path(size: 22).boundingBoxOfPath
+        let expectedMin = 4.0 * (22.0 / 24.0)
+        let expectedSpan = 16.0 * (22.0 / 24.0)
+        expectClose(bigBox.minX, expectedMin, tol: 0.05, "361-CR1: arrows-diagonal exact minX")
+        expectClose(bigBox.minY, expectedMin, tol: 0.05, "361-CR1: arrows-diagonal exact minY")
+        expectClose(bigBox.width, expectedSpan, tol: 0.05, "361-CR1: arrows-diagonal exact width")
+        expectClose(bigBox.height, expectedSpan, tol: 0.05, "361-CR1: arrows-diagonal exact height")
+        expectClose(smallBox.minX, expectedMin, tol: 0.05, "361-CR1: arrows-diagonal-minimize-2 exact minX")
+        expectClose(smallBox.minY, expectedMin, tol: 0.05, "361-CR1: arrows-diagonal-minimize-2 exact minY")
+        expectClose(smallBox.width, expectedSpan, tol: 0.05, "361-CR1: arrows-diagonal-minimize-2 exact width")
+        expectClose(smallBox.height, expectedSpan, tol: 0.05, "361-CR1: arrows-diagonal-minimize-2 exact height")
+
+        // Accent contrast >= 3.0:1 across light, dark, low-contrast pastel, and dark-accent themes
+        var lowContrastTheme = lightTheme
+        lowContrastTheme.ui.accentColor = KeyTaoThemeColor(red: 235, green: 240, blue: 248, alpha: 255)
+        var darkPastelTheme = darkTheme
+        darkPastelTheme.ui.accentColor = KeyTaoThemeColor(red: 36, green: 42, blue: 52, alpha: 255)
+        for (name, th) in [("light", lightTheme), ("dark", darkTheme), ("lowContrast", lowContrastTheme), ("darkPastel", darkPastelTheme)] {
+            let keyStyle = th.mobile.keyboard.key
+            let fnStyle = keyStyle.applying(th.mobile.keyboard.keyTypes["function"])
+            let pal = KeyTaoIOSHandwritingPadView.resolvePalette(
+                theme: th, keyStyle: keyStyle, fnStyle: fnStyle, isGlass: false, displayScale: 3.0
+            )
+            var r1: CGFloat = 0, g1: CGFloat = 0, b1: CGFloat = 0, a1: CGFloat = 0
+            var r2: CGFloat = 0, g2: CGFloat = 0, b2: CGFloat = 0, a2: CGFloat = 0
+            pal.toggleAccent.getRed(&r1, green: &g1, blue: &b1, alpha: &a1)
+            pal.padBackground.getRed(&r2, green: &g2, blue: &b2, alpha: &a2)
+            let c1 = KeyTaoRgba(red: Int((r1 * 255).rounded()), green: Int((g1 * 255).rounded()), blue: Int((b1 * 255).rounded()), alpha: 255)
+            let c2 = KeyTaoRgba(red: Int((r2 * 255).rounded()), green: Int((g2 * 255).rounded()), blue: Int((b2 * 255).rounded()), alpha: 255)
+            let ratio = KeyTaoColorMath.contrastRatio(c1, c2)
+            expect(ratio >= 3.0, "361-CR1 [\(name)]: toggle accent contrast on pad >= 3.0 (got \(String(format: "%.2f", ratio)))")
+        }
+        _ = vc
+    }
+
+    // --- Common Rule 2: Ink dims to 30% & disables button; no ink tap <= slop switches, drag > slop writes from first point ---
+    do {
+        let (host, vc, kv, model, _) = makeHostedTallController(screenBounds: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let pad = kv.handwritingPadViewForTesting!
+        let normalHeight = vc.keyboardHeightConstraintConstantForTesting
+
+        expectClose(CGFloat(pad.toggleIconOpacityForTesting), 1.0, tol: 0.01, "361-CR2: idle opacity == 1.0")
+        expect(pad.isToggleButtonInteractiveForTesting, "361-CR2: idle button is interactive")
+
+        // Tap inside 44x44 corner with move <= slop (5 pt) -> switches to tall mode, zero strokes
+        let toggleCenterInKV = kv.convert(CGPoint(x: pad.toggleButtonHitRectForTesting.midX, y: pad.toggleButtonHitRectForTesting.midY), from: pad)
+        let tapObj = NSObject()
+        _ = kv.handwritingTouchDownForTesting(id: ObjectIdentifier(tapObj), at: toggleCenterInKV)
+        kv.handwritingTouchMoveForTesting(id: ObjectIdentifier(tapObj), points: [CGPoint(x: toggleCenterInKV.x - 4, y: toggleCenterInKV.y - 3)])
+        expect(!pad.hasInkForTesting && model.completedStrokeCount == 0, "361-CR2: within slop does not start stroke")
+        kv.handwritingTouchUpForTesting(id: ObjectIdentifier(tapObj), at: CGPoint(x: toggleCenterInKV.x - 4, y: toggleCenterInKV.y - 3))
+        host.layoutIfNeeded()
+        expect(vc.handwritingTallPreferredForTesting && vc.handwritingTallExtraHeightForTesting > 40, "361-CR2: tap inside 44x44 toggles to tall mode")
+        expect(vc.keyboardHeightConstraintConstantForTesting > normalHeight + 40, "361-CR2: height increased after tap")
+        expect(model.completedStrokeCount == 0 && !pad.hasInkForTesting, "361-CR2: tap created zero strokes")
+
+        // Drag starting inside 44x44 corner moving > slop (24 pt) -> becomes stroke starting at EXACT first point, does NOT toggle!
+        let padAfterTall = kv.handwritingPadViewForTesting!
+        let firstLocal = CGPoint(x: padAfterTall.toggleButtonHitRectForTesting.midX, y: padAfterTall.toggleButtonHitRectForTesting.midY)
+        let firstInKV = kv.convert(firstLocal, from: padAfterTall)
+        let dragObj = NSObject()
+        let tallHeightBeforeDrag = vc.keyboardHeightConstraintConstantForTesting
+        _ = kv.handwritingTouchDownForTesting(id: ObjectIdentifier(dragObj), at: firstInKV)
+        let pMid = CGPoint(x: firstInKV.x - 5, y: firstInKV.y - 3) // within slop (5.8 pt)
+        let pFar = CGPoint(x: firstInKV.x - 24, y: firstInKV.y - 16) // beyond slop (28.8 pt)
+        kv.handwritingTouchMoveForTesting(id: ObjectIdentifier(dragObj), points: [pMid, pFar])
+        expect(padAfterTall.hasInkForTesting, "361-CR2: drag past slop promotes to ink stroke")
+        expectClose(CGFloat(padAfterTall.toggleIconOpacityForTesting), 0.30, tol: 0.01, "361-CR2: ink dims toggle icon to 30%")
+        expect(!padAfterTall.isToggleButtonInteractiveForTesting, "361-CR2: ink disables toggle button")
+        kv.handwritingTouchUpForTesting(id: ObjectIdentifier(dragObj), at: CGPoint(x: firstInKV.x - 36, y: firstInKV.y - 24))
+        expect(vc.handwritingTallPreferredForTesting && vc.keyboardHeightConstraintConstantForTesting == tallHeightBeforeDrag, "361-CR2: drag did NOT toggle mode")
+        expect(model.completedStrokeCount == 1, "361-CR2: drag committed 1 stroke")
+        // Verify first point of stroke matches exact touch-down point (nothing lost!)
+        if model.completedPointsXY.count >= 2 {
+            expectClose(CGFloat(model.completedPointsXY[0]), firstLocal.x, tol: 0.5, "361-CR2: stroke kept exact first X")
+            expectClose(CGFloat(model.completedPointsXY[1]), firstLocal.y, tol: 0.5, "361-CR2: stroke kept exact first Y")
+        } else {
+            expect(false, "361-CR2: expected completedPointsXY >= 2, got \(model.completedPointsXY.count)")
+        }
+        expect(model.completedPointsXY.count >= 8, "361-CR2: intermediate points inside slop preserved (got \(model.completedPointsXY.count / 2) pts)")
+
+        // With ink already on the pad, tapping inside 44x44 corner writes a dot stroke and does NOT toggle!
+        let dotObj = NSObject()
+        _ = kv.handwritingTouchDownForTesting(id: ObjectIdentifier(dotObj), at: firstInKV)
+        kv.handwritingTouchUpForTesting(id: ObjectIdentifier(dotObj), at: firstInKV)
+        expect(model.completedStrokeCount == 2, "361-CR2: tap in corner with ink writes a dot stroke")
+        expect(vc.handwritingTallPreferredForTesting, "361-CR2: tap in corner with ink cannot switch")
+
+        // Clear strokes -> icon returns to 100%, fast 1-frame flick (down + direct up > slop without moved) writes stroke, no toggle
+        _ = model.onReset()
+        kv.clearHandwritingStrokes()
+        expectClose(CGFloat(padAfterTall.toggleIconOpacityForTesting), 1.0, tol: 0.01, "361-CR2: clearing ink restores 100% opacity")
+        let flickObj = NSObject()
+        _ = kv.handwritingTouchDownForTesting(id: ObjectIdentifier(flickObj), at: firstInKV)
+        kv.handwritingTouchUpForTesting(id: ObjectIdentifier(flickObj), at: CGPoint(x: firstInKV.x - 30, y: firstInKV.y))
+        expect(model.completedStrokeCount == 1 && vc.handwritingTallPreferredForTesting, "361-CR2: fast 1-frame flick writes stroke without toggling")
+    }
+
+    // --- Common Rule 3: Model ready & >= 120x100; download states no button; VoiceOver labels ---
+    do {
+        let (host, vc, kv, model, _) = makeHostedTallController(
+            screenBounds: CGRect(x: 0, y: 0, width: 390, height: 844),
+            modelReady: false
+        )
+        let pad = kv.handwritingPadViewForTesting!
+        expect(!pad.isToggleButtonVisibleForTesting && vc.handwritingTallExtraHeightForTesting == 0, "361-CR3: missing state hides button")
+
+        // Downloading & failed & checking all hide button
+        for st: KeyTaoHandwritingDownloadState in [
+            .checking,
+            .missing(needsFullAccess: true),
+            .downloading(done: 500_000, total: 1_241_519),
+            .failed(message: "网断了，重试", lastProgress: 0.4, canRetryInKeyboard: true),
+        ] {
+            kv.updateHandwritingUI(downloadState: st, modelInfo: .fallbackIPhone, animateReadyFade: false)
+            expect(!pad.isToggleButtonVisibleForTesting, "361-CR3: non-ready state \(st) hides toggle button")
+        }
+
+        // Transition to ready -> button appears with VoiceOver label "全屏手写"
+        vc.applyHandwritingReadinessForTesting(ready: true, modelPath: "/tmp/ppocrv6-tiny.kthw")
+        host.layoutIfNeeded()
+        expect(pad.isToggleButtonVisibleForTesting, "361-CR3: ready state shows toggle button")
+        let elsNormal = (kv.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+        let toggleNormal = elsNormal.first { $0.accessibilityIdentifier == "keytao-handwriting-tall-toggle" }
+        expect(toggleNormal?.accessibilityLabel == "全屏手写", "361-CR3: VoiceOver label in keyboard area is 全屏手写")
+
+        // Toggle to tall -> VoiceOver label becomes "回到键盘区"
+        vc.keyboardViewDidTapHandwritingTallToggle(kv)
+        host.layoutIfNeeded()
+        let elsTall = (kv.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+        let toggleTall = elsTall.first { $0.accessibilityIdentifier == "keytao-handwriting-tall-toggle" }
+        expect(toggleTall?.accessibilityLabel == "回到键盘区", "361-CR3: VoiceOver label in tall mode is 回到键盘区")
+
+        // With ink on pad -> toggle element disappears from VoiceOver elements
+        let strokePt = CGPoint(x: kv.handwritingPadFrameForTesting.midX, y: kv.handwritingPadFrameForTesting.midY)
+        let t = NSObject()
+        _ = kv.handwritingTouchDownForTesting(id: ObjectIdentifier(t), at: strokePt)
+        kv.handwritingTouchUpForTesting(id: ObjectIdentifier(t), at: CGPoint(x: strokePt.x + 25, y: strokePt.y))
+        let elsWithInk = (kv.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+        expect(!elsWithInk.contains { $0.accessibilityIdentifier == "keytao-handwriting-tall-toggle" }, "361-CR3: VoiceOver hides toggle button while ink is on pad")
+        _ = model
+
+        // Pad < 120x100 hides button, and padView itself hides button in every non-ready state even if available == true
+        let tinyPadView = KeyTaoIOSHandwritingPadView(frame: CGRect(x: 0, y: 0, width: 300, height: 176))
+        tinyPadView.updateToggleButton(available: true, isTall: false)
+        for st: KeyTaoHandwritingDownloadState in [.checking, .missing(needsFullAccess: false), .downloading(done: 100, total: 1000), .failed(message: "网断了，重试", lastProgress: 0.1, canRetryInKeyboard: true)] {
+            tinyPadView.update(downloadState: st, modelInfo: .fallbackIPhone, animateReadyFade: false)
+            tinyPadView.layoutIfNeeded()
+            expect(!tinyPadView.isToggleButtonVisibleForTesting, "361-CR3: padView hides button in non-ready state \(st)")
+        }
+        tinyPadView.frame = CGRect(x: 0, y: 0, width: 119, height: 140)
+        tinyPadView.update(downloadState: .ready, modelInfo: .fallbackIPhone, animateReadyFade: false)
+        tinyPadView.layoutIfNeeded()
+        expect(!tinyPadView.isToggleButtonVisibleForTesting, "361-CR3: pad width < 120 hides toggle button")
+        tinyPadView.frame = CGRect(x: 0, y: 0, width: 200, height: 99)
+        tinyPadView.layoutIfNeeded()
+        expect(!tinyPadView.isToggleButtonVisibleForTesting, "361-CR3: pad height < 100 hides toggle button")
+    }
+
+    // --- Common Rule 4: Persisted in KeyTaoIOSKeyboardLayoutStateStore, default false, preserved when unavailable ---
+    do {
+        let sharedDefaults = InMemoryUserDefaults()
+        let store = KeyTaoIOSKeyboardLayoutStateStore(defaults: sharedDefaults)
+        expect(!store.loadHandwritingTallMode(), "361-CR4: default layout store tall mode is false")
+
+        let (host1, vc1, kv1, _, _) = makeHostedTallController(
+            screenBounds: CGRect(x: 0, y: 0, width: 390, height: 844),
+            defaults: sharedDefaults
+        )
+        expect(!vc1.handwritingTallPreferredForTesting && vc1.handwritingTallExtraHeightForTesting == 0, "361-CR4: starts in keyboard area")
+        vc1.keyboardViewDidTapHandwritingTallToggle(kv1)
+        host1.layoutIfNeeded()
+        expect(store.loadHandwritingTallMode(), "361-CR4: choice persisted in KeyTaoIOSKeyboardLayoutStateStore")
+        expect(vc1.handwritingTallExtraHeightForTesting > 40, "361-CR4: tall mode active")
+
+        // New controller on same phone restores tall choice automatically
+        let (host2, vc2, kv2, _, _) = makeHostedTallController(
+            screenBounds: CGRect(x: 0, y: 0, width: 390, height: 844),
+            defaults: sharedDefaults
+        )
+        expect(vc2.handwritingTallPreferredForTesting && vc2.handwritingTallExtraHeightForTesting > 40, "361-CR4: new controller restores tall mode from store")
+
+        // Rotate to landscape (small room, < 40 pt gain) -> normal height, NO button, choice KEPT!
+        vc2.overrideScreenBoundsForTesting = CGRect(x: 0, y: 0, width: 844, height: 390)
+        vc2.overrideVerticalSizeClassForTesting = .compact
+        host2.frame = CGRect(x: 0, y: 0, width: 844, height: 390)
+        vc2.simulateOrientationChangeForTesting()
+        host2.layoutIfNeeded()
+        expect(vc2.handwritingTallExtraHeightForTesting == 0 && !vc2.handwritingTallAvailableForTesting, "361-CR4: landscape shows normal height and no button")
+        expect(store.loadHandwritingTallMode(), "361-CR4: stored tall choice kept while in landscape")
+
+        // Rotate back to portrait -> tall mode restored!
+        vc2.overrideScreenBoundsForTesting = CGRect(x: 0, y: 0, width: 390, height: 844)
+        vc2.overrideVerticalSizeClassForTesting = .regular
+        host2.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        vc2.simulateOrientationChangeForTesting()
+        host2.layoutIfNeeded()
+        expect(vc2.handwritingTallExtraHeightForTesting > 40 && kv2.handwritingPadViewForTesting?.isToggleButtonVisibleForTesting == true, "361-CR4: returning to portrait restores tall mode")
+    }
+
+    // --- Common Rule 5: Replaceable candidates survive normal <-> tall switch ---
+    do {
+        let (host, vc, kv, model, _) = makeHostedTallController(screenBounds: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let padFrame = kv.handwritingPadFrameForTesting
+        let strokeObj = NSObject()
+        _ = kv.handwritingTouchDownForTesting(id: ObjectIdentifier(strokeObj), at: CGPoint(x: padFrame.midX, y: padFrame.midY))
+        kv.handwritingTouchUpForTesting(id: ObjectIdentifier(strokeObj), at: CGPoint(x: padFrame.midX + 30, y: padFrame.midY))
+        if let loadID = model.activeLoadID {
+            _ = model.onModelLoadResult(succeeded: true, path: "/tmp/ppocrv6-tiny.kthw", loadID: loadID)
+        }
+        let gen = model.sessionState.generation
+        _ = model.onRecognitionResult(
+            .init(ok: true, generation: gen, candidates: [.init(text: "谢", score: 0.96), .init(text: "謝", score: 0.90)]),
+            rawJson: nil,
+            nowMs: 120
+        )
+        let timerOut = model.onAutoCommitTimerFired(generation: gen)
+        expect(timerOut.contains(.commitText("谢")) && model.sessionState.phase == .replaceable, "361-CR5: auto-commit enters replaceable phase")
+        kv.clearHandwritingStrokes()
+
+        // Switch normal -> tall while replaceable candidates exist
+        vc.keyboardViewDidTapHandwritingTallToggle(kv)
+        host.layoutIfNeeded()
+        expect(vc.handwritingTallExtraHeightForTesting > 40, "361-CR5: switched to tall while replaceable")
+        expect(model.sessionState.phase == .replaceable && model.sessionState.candidates.count == 2, "361-CR5: replaceable candidates survive switch")
+
+        // Tap candidate 2 -> replaces committed text cleanly
+        let replaceOut = model.onSelectCandidate(index: 1)
+        expect(replaceOut.contains(where: { if case .replaceText(_, _, _, let txt) = $0 { return txt == "謝" }; return false }), "361-CR5: tapping candidate 2 still replaces after switch")
+    }
+
+    // --- Task 361 Rule 1: 1.9x pad height, right column shares height, bottom row unchanged, caps & 40 pt floor ---
+    do {
+        let (host, vc, kv, _, _) = makeHostedTallController(screenBounds: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let normalPadRect = kv.handwritingPadHitRectForTesting
+        let normalEls = (kv.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+        let normalSpaceEl = normalEls.first { $0.accessibilityIdentifier == "keytao-key-space" || ($0.accessibilityLabel?.contains("空格") == true) }
+        let normalTotalH = vc.keyboardHeightConstraintConstantForTesting
+
+        vc.keyboardViewDidTapHandwritingTallToggle(kv)
+        host.layoutIfNeeded()
+        let tallPadRect = kv.handwritingPadHitRectForTesting
+        let tallEls = (kv.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+        let tallSpaceEl = tallEls.first { $0.accessibilityIdentifier == "keytao-key-space" || ($0.accessibilityLabel?.contains("空格") == true) }
+        let tallBSEl = tallEls.first { $0.accessibilityLabel == "删除" }
+        let tallQMEl = tallEls.first { $0.accessibilityLabel == "问号" }
+        let tallEMEl = tallEls.first { $0.accessibilityLabel == "感叹号" }
+        let tallTotalH = vc.keyboardHeightConstraintConstantForTesting
+
+        let ratio = tallPadRect.height / max(1, normalPadRect.height)
+        expect(ratio >= 1.85 && ratio <= 2.0, "361-T1: tall pad is ~1.9x normal height (got \(String(format: "%.2f", ratio))x)")
+        expect(tallTotalH <= 844 * 0.62 + 0.5, "361-T1: whole keyboard <= 62% of screen")
+        expect(844 - tallTotalH >= 200 - 0.5, "361-T1: at least 200 pt left for App")
+        if let normalSpaceRect = normalSpaceEl?.accessibilityFrameInContainerSpace,
+           let tallSpaceRect = tallSpaceEl?.accessibilityFrameInContainerSpace {
+            expectClose(tallSpaceRect.height, normalSpaceRect.height, tol: 1.0, "361-T1: bottom row height unchanged in tall mode")
+        } else {
+            expect(false, "361-T1: space key accessibility element missing")
+        }
+        if let tallBS = tallBSEl?.accessibilityFrameInContainerSpace,
+           let tallQM = tallQMEl?.accessibilityFrameInContainerSpace,
+           let tallEM = tallEMEl?.accessibilityFrameInContainerSpace {
+            expectClose(tallBS.height, tallQM.height, tol: 1.0, "361-T1: right-column keys share height equally (⌫ == ？)")
+            expectClose(tallQM.height, tallEM.height, tol: 1.0, "361-T1: right-column keys share height equally (？ == ！)")
+            expectClose(tallEM.maxY - tallBS.minY, tallPadRect.height, tol: 1.5, "361-T1: right column spans exact tall pad height")
+        } else {
+            expect(false, "361-T1: right-column key accessibility elements missing")
+        }
+        expectClose(tallTotalH - normalTotalH, tallPadRect.height - normalPadRect.height, tol: 1.5, "361-T1: all added keyboard height went into the pad rows")
+    }
+
+    // --- Task 361 Rule 2: Single-step constraint update, no height change while finger down, layers/panels/fields -> normal & back ---
+    do {
+        let defaults = InMemoryUserDefaults()
+        let (host, vc, kv, _, _) = makeHostedTallController(
+            screenBounds: CGRect(x: 0, y: 0, width: 390, height: 844),
+            defaults: defaults
+        )
+        let normalH = vc.keyboardHeightConstraintConstantForTesting
+
+        // Single-step switch normal -> tall
+        let beforeApplyCount = vc.applyPresentationCountForTesting
+        vc.keyboardViewDidTapHandwritingTallToggle(kv)
+        host.layoutIfNeeded()
+        let tallH = vc.keyboardHeightConstraintConstantForTesting
+        expect(vc.applyPresentationCountForTesting == beforeApplyCount + 1, "361-T2: normal -> tall applies constraints in 1 step")
+        expectClose(kv.bounds.height, tallH, tol: 0.5, "361-T2: keyboardView matches tall constraint immediately")
+
+        // Switch to 123 layer -> normal height in 1 step; back -> tall again in 1 step
+        let before123 = vc.applyPresentationCountForTesting
+        kv.setLayer("numbers")
+        host.layoutIfNeeded()
+        expect(vc.applyPresentationCountForTesting == before123 + 1, "361-T2: switching to 123 updates height in 1 step")
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, normalH, tol: 0.5, "361-T2: 123 layer uses normal height")
+        expectClose(kv.bounds.height, normalH, tol: 0.5, "361-T2: 123 keyboardView at exact normal height")
+        kv.setLayer("letters")
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, tallH, tol: 0.5, "361-T2: back from 123 restores tall height")
+
+        // 中/英 (asciiMode) -> normal height; back -> tall again
+        var enState = KeyTaoImeState.empty
+        enState.asciiMode = true
+        kv.update(state: enState)
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, normalH, tol: 0.5, "361-T2: English layer uses normal height")
+        kv.update(state: .empty)
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, tallH, tol: 0.5, "361-T2: back from English restores tall height")
+
+        // Symbols / Emoji -> normal height; back -> tall again
+        kv.setLayer("symbols")
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, normalH, tol: 0.5, "361-T2: symbols layer uses normal height")
+        kv.setLayer("letters")
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, tallH, tol: 0.5, "361-T2: back from symbols restores tall height")
+
+        // Function panel (settings / clipboard) -> normal height; close -> tall again
+        kv.openSettingsPanelForTesting()
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, normalH, tol: 0.5, "361-T2: settings panel uses normal height")
+        kv.closePanelForTesting()
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, tallH, tol: 0.5, "361-T2: closing settings panel restores tall height")
+
+        // AI panel -> normal height; close -> tall again
+        vc.openAiPanelForTesting()
+        host.layoutIfNeeded()
+        expect(vc.handwritingTallExtraHeightForTesting == 0, "361-T2: AI panel uses normal height")
+        vc.closeAiPanelForTesting()
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, tallH, tol: 0.5, "361-T2: closing AI panel restores tall height")
+
+        // Word card -> normal height; close -> tall again
+        vc.openWordCardForTesting(word: "测试", code: "")
+        host.layoutIfNeeded()
+        expect(vc.handwritingTallExtraHeightForTesting == 0, "361-T2: word card uses normal height")
+        vc.closeWordCardForTesting()
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, tallH, tol: 0.5, "361-T2: closing word card restores tall height")
+
+        // Voice -> normal height; end voice -> tall again
+        vc.triggerVoiceActiveForTesting(true)
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, normalH, tol: 0.5, "361-T2: voice uses normal height")
+        vc.triggerVoiceActiveForTesting(false)
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, tallH, tol: 0.5, "361-T2: ending voice restores tall height")
+
+        // Private / secure field -> normal height; back to normal field -> tall again
+        let secureTraits = KeyTaoHostTraits(returnKeyType: .default, keyboardType: .default, autocapitalizationType: .none, isSecureTextEntry: true)
+        vc.applyHostTraitsForTesting(secureTraits)
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, normalH, tol: 0.5, "361-T2: secure field uses normal height")
+        vc.applyHostTraitsForTesting(.default)
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, tallH, tol: 0.5, "361-T2: returning from secure field restores tall height")
+
+        // Finger down guard: no height change while a finger is down (e.g. readiness finishes .ready while writing)
+        let deferredDefaults = InMemoryUserDefaults()
+        KeyTaoIOSKeyboardLayoutStateStore(defaults: deferredDefaults).saveHandwritingTallMode(true)
+        let (hostD, vcD, kvD, modelD, _) = makeHostedTallController(
+            screenBounds: CGRect(x: 0, y: 0, width: 390, height: 844),
+            defaults: deferredDefaults,
+            modelReady: nil
+        )
+        let heightBeforeFinger = vcD.keyboardHeightConstraintConstantForTesting
+        let fingerObj = NSObject()
+        let midPt = CGPoint(x: kvD.handwritingPadFrameForTesting.midX, y: kvD.handwritingPadFrameForTesting.midY)
+        let acceptedFinger = kvD.handwritingTouchDownForTesting(id: ObjectIdentifier(fingerObj), at: midPt)
+        expect(acceptedFinger && modelD.isTrackingPointer, "361-T2: pad accepts finger down during checking")
+        // Now readiness returns ready WHILE finger is still down!
+        vcD.applyHandwritingReadinessForTesting(ready: true, modelPath: "/tmp/ppocrv6-tiny.kthw")
+        hostD.layoutIfNeeded()
+        expectClose(vcD.keyboardHeightConstraintConstantForTesting, heightBeforeFinger, tol: 0.1, "361-T2: height does NOT change while finger is down")
+        // Cancel/lift finger (no strokes left) -> deferred tall height applies cleanly!
+        kvD.handwritingTouchCancelForTesting(id: ObjectIdentifier(fingerObj))
+        hostD.layoutIfNeeded()
+        expect(vcD.keyboardHeightConstraintConstantForTesting > heightBeforeFinger + 40, "361-T2: deferred tall height applies cleanly after finger lifts")
+    }
+
+    // --- Task 361 Rule 4: iPad docked allows tall mode; iPad floating keyboard forbids tall mode ---
+    do {
+        let sharedDefaults = InMemoryUserDefaults()
+        KeyTaoIOSKeyboardLayoutStateStore(defaults: sharedDefaults).saveHandwritingTallMode(true)
+
+        // iPad Portrait Docked (768 x 1024, regular)
+        let (hostPad, vcPad, kvPad, _, _) = makeHostedTallController(
+            screenBounds: CGRect(x: 0, y: 0, width: 768, height: 1024),
+            idiom: .pad,
+            horizontalSizeClass: .regular,
+            verticalSizeClass: .regular,
+            hostWidth: 768,
+            defaults: sharedDefaults
+        )
+        let padTallH = vcPad.keyboardHeightConstraintConstantForTesting
+        expect(vcPad.handwritingTallAvailableForTesting && vcPad.handwritingTallExtraHeightForTesting >= 120, "361-T4: iPad docked portrait supports tall mode")
+        expect(padTallH <= 1024 * 0.62 + 0.5 && 1024 - padTallH >= 200 - 0.5, "361-T4: iPad docked portrait respects 62% & 200 pt limits")
+        expect(kvPad.handwritingPadViewForTesting?.isToggleButtonVisibleForTesting == true, "361-T4: iPad docked shows toggle button")
+
+        // Transition same iPad to system Floating Keyboard (320 pt wide, compact horizontal size class)
+        vcPad.overrideHorizontalSizeClassForTesting = .compact
+        hostPad.frame = CGRect(x: 0, y: 0, width: 320, height: 1024)
+        vcPad.simulateOrientationChangeForTesting()
+        hostPad.layoutIfNeeded()
+        expect(!vcPad.handwritingTallAvailableForTesting && vcPad.handwritingTallExtraHeightForTesting == 0, "361-T4: iPad floating keyboard disables tall mode")
+        expect(kvPad.handwritingPadViewForTesting?.isToggleButtonVisibleForTesting == false, "361-T4: iPad floating keyboard hides toggle button")
+        expect(KeyTaoIOSKeyboardLayoutStateStore(defaults: sharedDefaults).loadHandwritingTallMode(), "361-T4: iPad floating preserves stored tall preference")
+
+        // Return to iPad Docked Landscape (1024 x 768, regular) -> tall mode works again!
+        vcPad.overrideScreenBoundsForTesting = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        vcPad.overrideHorizontalSizeClassForTesting = .regular
+        hostPad.frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        vcPad.simulateOrientationChangeForTesting()
+        hostPad.layoutIfNeeded()
+        let padLandH = vcPad.keyboardHeightConstraintConstantForTesting
+        expect(vcPad.handwritingTallAvailableForTesting && vcPad.handwritingTallExtraHeightForTesting >= 40, "361-T4: iPad docked landscape restores tall mode (extra=\(vcPad.handwritingTallExtraHeightForTesting))")
+        expect(padLandH <= 768 * 0.62 + 0.5 && 768 - padLandH >= 200 - 0.5, "361-T4: iPad docked landscape respects 62% & 200 pt limits")
+    }
+
+    // --- Non-handwriting keyboard: zero extra view, zero height change ---
+    do {
+        let (_, vcPlain, kvPlain, _, _) = makeHostedTallController(
+            screenBounds: CGRect(x: 0, y: 0, width: 390, height: 844),
+            config: defaultConfig
+        )
+        expect(!kvPlain.hasHandwritingKeyInConfig, "361-NoPad: default keyboard reports no handwriting key")
+        expect(kvPlain.handwritingPadViewForTesting == nil, "361-NoPad: zero pad view created")
+        expect(vcPlain.handwritingTallExtraHeightForTesting == 0 && !vcPlain.handwritingTallAvailableForTesting, "361-NoPad: zero tall height change")
+    }
+}
+
+func testTallPad3xMemoryAndMovePerf() {
+    // Task 361 Rule 3: Real view drawn at 3x on biggest iPhone (430 x 932), kept delta <= 6 MB,
+    // everything given back after switching back, and move latency <= 4 ms in big mode.
+    var gradTheme = lightTheme
+    gradTheme.mobile.keyboard.backgroundGradient = [
+        KeyTaoThemeColor(red: 230, green: 240, blue: 254, alpha: 255),
+        KeyTaoThemeColor(red: 214, green: 229, blue: 250, alpha: 255),
+    ]
+
+    func probeTheme(label: String, theme: KeyTaoImeTheme, runMovePerf: Bool) {
+        let defaults = InMemoryUserDefaults()
+        let (host, vc, kv, _, _) = makeHostedTallController(
+            screenBounds: CGRect(x: 0, y: 0, width: 430, height: 932),
+            defaults: defaults
+        )
+        kv.update(theme: theme)
+        kv.contentScaleFactor = 3.0
+        kv.layer.contentsScale = 3.0
+        kv.handwritingPadViewForTesting?.contentScaleFactor = 3.0
+        kv.handwritingPadViewForTesting?.layer.contentsScale = 3.0
+        host.layoutIfNeeded()
+
+        func flushCA() {
+            CATransaction.flush()
+            malloc_zone_pressure_relief(nil, 0)
+        }
+
+        func displayAt3x(_ view: UIView) -> UInt64 {
+            var peak: UInt64 = 0
+            autoreleasepool {
+                view.setNeedsDisplay()
+                view.layer.displayIfNeeded()
+                peak = kt_phys_footprint()
+            }
+            flushCA()
+            return max(peak, kt_phys_footprint())
+        }
+
+        // Warm up initial fonts, CoreGraphics & CoreAnimation backing slabs (1 cycle)
+        if let pad = kv.handwritingPadViewForTesting {
+            pad.setStrokesForRendering(sampleCharStrokesNi(in: pad.bounds.size))
+        }
+        _ = displayAt3x(kv)
+        kv.clearHandwritingStrokes()
+        vc.keyboardViewDidTapHandwritingTallToggle(kv)
+        host.layoutIfNeeded()
+        _ = displayAt3x(kv)
+        vc.keyboardViewDidTapHandwritingTallToggle(kv)
+        host.layoutIfNeeded()
+        _ = displayAt3x(kv)
+
+        // 1. Measure normal keyboard area mode at 3x (kept + peak)
+        if let pad = kv.handwritingPadViewForTesting {
+            pad.setStrokesForRendering(sampleCharStrokesNi(in: pad.bounds.size))
+        }
+        let normalPeakBytes = displayAt3x(kv)
+        let normalKeptBytes = kt_phys_footprint()
+        let normalHeight = kv.bounds.height
+
+        // Clear ink before tapping toggle (Common Rule 2)
+        kv.clearHandwritingStrokes()
+
+        // 2. Switch to BIG mode (430 pt wide, tall pad) and draw real view at 3x with strokes
+        vc.keyboardViewDidTapHandwritingTallToggle(kv)
+        host.layoutIfNeeded()
+        let tallHeight = kv.bounds.height
+        expect(tallHeight > normalHeight + 100, "361-MEM [\(label)]: switched to tall mode on 430x932 (\(normalHeight) -> \(tallHeight))")
+
+        guard let pad = kv.handwritingPadViewForTesting else {
+            expect(false, "361-MEM [\(label)]: pad view missing in big mode")
+            return
+        }
+        pad.contentScaleFactor = 3.0
+        pad.layer.contentsScale = 3.0
+        pad.setStrokesForRendering(sampleCharStrokesNi(in: pad.bounds.size))
+        let tallPeakBytes = displayAt3x(kv)
+        let tallKeptBytes = kt_phys_footprint()
+        let tallCachedCount = kv.cachedDrawObjectCountForTesting
+
+        if runMovePerf {
+            // 3. Measure main-thread move latency in BIG mode (8 finished strokes, 4 coalesced pts/move)
+            pad.clearAllStrokes()
+            for s in 0..<8 {
+                let baseY = CGFloat(24 + s * 32)
+                pad.beginStroke(at: CGPoint(x: 20, y: baseY))
+                pad.appendStrokePoints([CGPoint(x: 120, y: baseY + 10), CGPoint(x: 260, y: baseY + 6)])
+                pad.endStroke(at: CGPoint(x: 300, y: baseY + 14))
+            }
+            pad.beginStroke(at: CGPoint(x: 30, y: 180))
+            var moveSamplesMs: [Double] = []
+            moveSamplesMs.reserveCapacity(400)
+            for step in 0..<400 {
+                let baseX = CGFloat(30 + (step % 260))
+                let baseY = CGFloat(140 + (step % 150))
+                let pts = [
+                    CGPoint(x: baseX + 1, y: baseY + 1),
+                    CGPoint(x: baseX + 2, y: baseY + 2),
+                    CGPoint(x: baseX + 3, y: baseY + 1),
+                    CGPoint(x: baseX + 4, y: baseY + 3),
+                ]
+                let t0 = CACurrentMediaTime()
+                pad.appendStrokePoints(pts)
+                let dtMs = (CACurrentMediaTime() - t0) * 1000.0
+                moveSamplesMs.append(dtMs)
+            }
+            pad.endStroke(at: CGPoint(x: 290, y: 260))
+            pad.clearAllStrokes()
+            let sortedMoves = moveSamplesMs.sorted()
+            let avgMoveMs = sortedMoves.reduce(0, +) / Double(sortedMoves.count)
+            let p99MoveMs = sortedMoves[Int(Double(sortedMoves.count - 1) * 0.99)]
+            let maxMoveMs = sortedMoves.last ?? 0
+            print(String(format: "PERF-TALL [430x%.0f big mode, 8 strokes, 4 coalesced pts]: avg=%.4f ms p99=%.4f ms max=%.4f ms", tallHeight, avgMoveMs, p99MoveMs, maxMoveMs))
+            expect(p99MoveMs <= 4.0 && maxMoveMs <= 4.0, "361-PERF: big mode main-thread move <= 4 ms (p99=\(p99MoveMs), max=\(maxMoveMs))")
+        }
+
+        // 4. Switch BACK to normal mode (1st return) and after 10 full cycles
+        pad.clearAllStrokes()
+        vc.keyboardViewDidTapHandwritingTallToggle(kv) // tall -> normal
+        host.layoutIfNeeded()
+        let backCachedBeforeDraw = kv.cachedDrawObjectCountForTesting
+        expectClose(kv.bounds.height, normalHeight, tol: 0.5, "361-MEM [\(label)]: returned cleanly to normal height")
+        _ = displayAt3x(kv)
+        let back1KeptBytes = kt_phys_footprint()
+
+        for _ in 0..<10 {
+            autoreleasepool {
+                vc.keyboardViewDidTapHandwritingTallToggle(kv) // normal -> tall
+                host.layoutIfNeeded()
+                pad.setStrokesForRendering(sampleCharStrokesNi(in: pad.bounds.size))
+                _ = displayAt3x(kv)
+                pad.clearAllStrokes()
+                vc.keyboardViewDidTapHandwritingTallToggle(kv) // tall -> normal
+                host.layoutIfNeeded()
+                _ = displayAt3x(kv)
+            }
+        }
+        let back10KeptBytes = kt_phys_footprint()
+
+        let mb = 1048576.0
+        let normalKeptMB = Double(normalKeptBytes) / mb
+        let normalPeakMB = Double(normalPeakBytes) / mb
+        let tallKeptMB = Double(tallKeptBytes) / mb
+        let tallPeakMB = Double(tallPeakBytes) / mb
+        let back1KeptMB = Double(back1KeptBytes) / mb
+        let back10KeptMB = Double(back10KeptBytes) / mb
+        let keptDeltaMB = tallKeptMB - normalKeptMB
+        let back1ResidualMB = back1KeptMB - normalKeptMB
+        let cycleGrowthMB = back10KeptMB - back1KeptMB
+
+        print(String(
+            format: "MEM-3X [%@ 430x932 @3x]: normal(%.0fpt) kept=%.2f MB peak=%.2f MB | tall(%.0fpt) kept=%.2f MB peak=%.2f MB (kept_delta=%+.2f MB, caches=%d) | back1=%.2f MB (%+.2f MB) | back10=%.2f MB (10-cycle_growth=%+.2f MB, caches_cleared=%d)",
+            label, normalHeight, normalKeptMB, normalPeakMB,
+            tallHeight, tallKeptMB, tallPeakMB, keptDeltaMB, tallCachedCount,
+            back1KeptMB, back1ResidualMB, back10KeptMB, cycleGrowthMB, backCachedBeforeDraw
+        ))
+        expect(keptDeltaMB <= 6.0, "361-MEM [\(label)]: big mode kept memory delta <= 6 MB (got \(String(format: "%+.2f", keptDeltaMB)) MB)")
+        // One step of the allocator (about 1 MB) may fall into either measurement; a store that is not given back is 2.3 MB.
+        expect(back1ResidualMB <= 1.5, "361-MEM [\(label)]: switching back gives memory back cleanly (residual \(String(format: "%+.2f", back1ResidualMB)) MB)")
+        expect(cycleGrowthMB <= 1.5, "361-MEM [\(label)]: 10 tall<->normal cycles have zero leak (growth \(String(format: "%+.2f", cycleGrowthMB)) MB)")
+        expect(backCachedBeforeDraw == 0, "361-MEM [\(label)]: tall shadow/gradient caches cleared on switch back (got \(backCachedBeforeDraw))")
+    }
+
+    autoreleasepool { probeTheme(label: "solid-light", theme: lightTheme, runMovePerf: true) }
+    CATransaction.flush()
+    malloc_zone_pressure_relief(nil, 0)
+    autoreleasepool { probeTheme(label: "gradient-light", theme: gradTheme, runMovePerf: false) }
+    CATransaction.flush()
+    malloc_zone_pressure_relief(nil, 0)
+
+    // Must-fix #3 memory check: normal -> tall -> key tap (allocates 3x feedbackOverlayView) -> normal
+    autoreleasepool {
+        let defaults = InMemoryUserDefaults()
+        let (host, vc, kv, _, _) = makeHostedTallController(
+            screenBounds: CGRect(x: 0, y: 0, width: 430, height: 932),
+            defaults: defaults
+        )
+        kv.update(theme: lightTheme)
+        kv.contentScaleFactor = 3.0
+        kv.layer.contentsScale = 3.0
+        kv.feedbackOverlayViewForTesting.contentScaleFactor = 3.0
+        kv.feedbackOverlayViewForTesting.layer.contentsScale = 3.0
+        kv.handwritingPadViewForTesting?.contentScaleFactor = 3.0
+        kv.handwritingPadViewForTesting?.layer.contentsScale = 3.0
+        host.layoutIfNeeded()
+
+        func flushAndDisplay(_ v: UIView) -> UInt64 {
+            var peak: UInt64 = 0
+            autoreleasepool {
+                v.setNeedsDisplay()
+                v.layer.displayIfNeeded()
+                peak = kt_phys_footprint()
+            }
+            CATransaction.flush()
+            malloc_zone_pressure_relief(nil, 0)
+            return max(peak, kt_phys_footprint())
+        }
+
+        // Warm up once
+        _ = flushAndDisplay(kv)
+        vc.keyboardViewDidTapHandwritingTallToggle(kv)
+        host.layoutIfNeeded()
+        _ = flushAndDisplay(kv)
+        vc.keyboardViewDidTapHandwritingTallToggle(kv)
+        host.layoutIfNeeded()
+        _ = flushAndDisplay(kv)
+
+        let normalPeak = flushAndDisplay(kv)
+        let normalKept = kt_phys_footprint()
+
+        // Enter tall mode
+        vc.keyboardViewDidTapHandwritingTallToggle(kv)
+        host.layoutIfNeeded()
+        let tallPeak = flushAndDisplay(kv)
+
+        // Tap a preview-bubble key (`？` in right column) while in tall mode so feedbackOverlayView
+        // allocates a tall-height 3x backing store, then release it so the overlay hides.
+        let keyPt = CGPoint(x: kv.bounds.width - 28, y: kv.bounds.height * 0.55)
+        let tapObj = NSObject()
+        kv.touchDownForTesting(id: ObjectIdentifier(tapObj), at: keyPt, timestamp: 0.01)
+        let overlay = kv.feedbackOverlayViewForTesting
+        overlay.layer.contentsScale = 3.0
+        let tapPeak = flushAndDisplay(overlay)
+        let tallWithTapKept = kt_phys_footprint()
+        let hadContentsWhilePressed = overlay.layer.contents != nil
+        kv.touchUpForTesting(id: ObjectIdentifier(tapObj), at: keyPt, timestamp: 0.05)
+        CATransaction.flush()
+        let overlayHiddenAfterRelease = overlay.isHidden
+        let overlayAliveBeforeBack = overlay.layer.contents != nil
+
+        // Switch back to normal mode -> Must-fix #3 releases overlay backing store immediately!
+        vc.keyboardViewDidTapHandwritingTallToggle(kv)
+        host.layoutIfNeeded()
+        let overlayContentsAfterBack = overlay.layer.contents != nil
+        _ = flushAndDisplay(kv)
+        let backKept = kt_phys_footprint()
+
+        let mb = 1048576.0
+        let normMB = Double(normalKept) / mb
+        let tallTapMB = Double(tallWithTapKept) / mb
+        let peakMB = Double(max(tallPeak, tapPeak, normalPeak)) / mb
+        let backMB = Double(backKept) / mb
+        let backDeltaMB = backMB - normMB
+        print(String(
+            format: "MEM-3X-TAP [430x932 @3x normal->tall->keytap->normal]: normal=%.2f MB | tall+tap=%.2f MB (peak=%.2f MB, pressedContents=%@, hidden=%@, aliveBeforeBack=%@) | back=%.2f MB (%+.2f MB, overlayAfterBack=%@)",
+            normMB, tallTapMB, peakMB,
+            hadContentsWhilePressed ? "true" : "false",
+            overlayHiddenAfterRelease ? "true" : "false",
+            overlayAliveBeforeBack ? "true" : "false",
+            backMB, backDeltaMB,
+            overlayContentsAfterBack ? "true" : "false"
+        ))
+        expect(hadContentsWhilePressed && overlayHiddenAfterRelease && overlayAliveBeforeBack, "373-MF3: tall key tap allocates 3x overlay backing store that stays alive while hidden")
+        expect(!overlayContentsAfterBack, "373-MF3: tall -> normal releases hidden feedbackOverlayView.layer.contents")
+        expect(backDeltaMB <= 1.0, "373-MF3: normal -> tall -> key tap -> normal returns memory cleanly (residual \(String(format: "%+.2f", backDeltaMB)) MB)")
+    }
+    CATransaction.flush()
+    malloc_zone_pressure_relief(nil, 0)
+}
+
+func testReview373MustFixRegressions() {
+    func findKeyboardView(in root: UIView) -> KeyTaoIOSKeyboardView? {
+        if let kv = root as? KeyTaoIOSKeyboardView { return kv }
+        for sub in root.subviews {
+            if let found = findKeyboardView(in: sub) { return found }
+        }
+        return nil
+    }
+
+    func findWordCardView(in root: UIView) -> UIView? {
+        for sub in root.subviews {
+            if String(describing: type(of: sub)).contains("WordCard") { return sub }
+            if let found = findWordCardView(in: sub) { return found }
+        }
+        return nil
+    }
+
+    func drainMain(_ seconds: TimeInterval = 0.08) {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds))
+    }
+
+    // --- Must-Fix 1: Dead pad after cold start or keyboard switch; all 6 lifecycle orders, single check ---
+    do {
+        let tmpRoot = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("keytao-373-mf1-\(UUID().uuidString)", isDirectory: true)
+        let userRoot = tmpRoot.appendingPathComponent("keytao", isDirectory: true)
+        let modelsDir = tmpRoot.appendingPathComponent("handwriting-models", isDirectory: true)
+        let modelFile = modelsDir.appendingPathComponent(KeyTaoHandwritingModelInfo.fallbackIPhone.fileName)
+        try! FileManager.default.createDirectory(at: userRoot, withIntermediateDirectories: true)
+        defer {
+            KeyTaoIOSAppGroup.testOverride = nil
+            stubSetResolvedKeyboardJson(nil)
+            try? FileManager.default.removeItem(at: tmpRoot)
+        }
+        KeyTaoIOSAppGroup.testOverride = KeyTaoIOSAppGroup(
+            identifier: "group.test.373",
+            container: tmpRoot
+        )
+        let hwJsonStr = String(data: hwLayoutData, encoding: .utf8)!
+
+        func setModelPresent(_ present: Bool) {
+            if present {
+                try! FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+                try! Data("model".utf8).write(to: modelFile)
+            } else {
+                try? FileManager.default.removeItem(at: modelsDir)
+            }
+        }
+
+        // Model-level check: isKeyboardVisible: true from creation -> onPadVisibilityChanged fires once, not twice
+        do {
+            let m = KeyTaoIOSHandwritingModel<String>(session: ContractFakeSession(), isKeyboardVisible: true)
+            let out1 = m.onPadVisibilityChanged(visible: true, hasFullAccess: true, hasAppGroup: true)
+            let out2 = m.onPadVisibilityChanged(visible: true, hasFullAccess: true, hasAppGroup: true)
+            expect(out1.contains(.requestReadinessCheck), "373-MF1-model: visible at creation checks readiness when pad becomes visible")
+            expect(!out2.contains(.requestReadinessCheck), "373-MF1-model: repeated pad-visible does not double-check")
+        }
+
+        // Order 1a: Cold start — appear BEFORE layout (viewDidLoad -> viewWillAppear at .zero -> frame + layout -> viewDidAppear), model ready + tall saved
+        autoreleasepool {
+            setModelPresent(true)
+            stubSetResolvedKeyboardJson(hwJsonStr)
+            stubResetReadyChecks()
+            stubResetHandleStats()
+            let defs = InMemoryUserDefaults()
+            KeyTaoIOSKeyboardLayoutStateStore(defaults: defs).saveHandwritingTallMode(true)
+            let vc = TestTallKeyboardController()
+            vc.layoutStateStore = KeyTaoIOSKeyboardLayoutStateStore(defaults: defs)
+            vc.overrideScreenBoundsForTesting = CGRect(x: 0, y: 0, width: 390, height: 844)
+            vc.overrideUserInterfaceIdiomForTesting = .phone
+            vc.overrideHorizontalSizeClassForTesting = .compact
+            vc.overrideVerticalSizeClassForTesting = .regular
+            vc.forcePortraitForTesting = false
+            vc.mockHasFullAccess = true
+
+            _ = vc.view // viewDidLoad at .zero
+            vc.viewWillAppear(false) // appear BEFORE layout (bounds == .zero)
+            drainMain(0.05)
+            expect(stubReadyCheckCount() == 0, "373-MF1-1a: no readiness check before pad is laid out")
+
+            vc.view.frame = CGRect(x: 0, y: 0, width: 390, height: 279)
+            vc.view.layoutIfNeeded()
+            vc.viewDidAppear(false)
+            drainMain(0.10)
+            let targetH = max(1, vc.rootHeightConstraintConstantForTesting)
+            vc.view.frame = CGRect(x: 0, y: 0, width: 390, height: targetH)
+            vc.view.layoutIfNeeded()
+
+            let kv = findKeyboardView(in: vc.view)!
+            let pad = kv.handwritingPadViewForTesting
+            expect(stubReadyCheckCount() == 1, "373-MF1-1a: cold start appear-before-layout checks readiness exactly once (got \(stubReadyCheckCount()))")
+            expect(vc.handwritingTallExtraHeightForTesting > 100, "373-MF1-1a: cold start activates saved tall mode (extra=\(vc.handwritingTallExtraHeightForTesting))")
+            expect(pad?.isToggleButtonVisibleForTesting == true, "373-MF1-1a: cold start shows corner toggle button")
+            // Writing a stroke loads the model immediately
+            let pt = CGPoint(x: kv.handwritingPadFrameForTesting.midX, y: kv.handwritingPadFrameForTesting.midY)
+            let sObj = NSObject()
+            _ = kv.handwritingTouchDownForTesting(id: ObjectIdentifier(sObj), at: pt)
+            drainMain(0.06)
+            kv.handwritingTouchCancelForTesting(id: ObjectIdentifier(sObj))
+            expect(stubHandleStats().loads >= 1, "373-MF1-1a: stroke after cold start loads model")
+            vc.viewWillDisappear(false)
+        }
+
+        // Order 1b: Cold start — appear BEFORE layout with model MISSING -> single download prompt
+        autoreleasepool {
+            setModelPresent(false)
+            stubSetResolvedKeyboardJson(hwJsonStr)
+            stubResetReadyChecks()
+            let vc = TestTallKeyboardController()
+            vc.layoutStateStore = KeyTaoIOSKeyboardLayoutStateStore(defaults: InMemoryUserDefaults())
+            vc.overrideScreenBoundsForTesting = CGRect(x: 0, y: 0, width: 390, height: 844)
+            vc.overrideUserInterfaceIdiomForTesting = .phone
+            vc.overrideHorizontalSizeClassForTesting = .compact
+            vc.overrideVerticalSizeClassForTesting = .regular
+            vc.forcePortraitForTesting = false
+            vc.mockHasFullAccess = true
+
+            _ = vc.view
+            vc.viewWillAppear(false)
+            vc.view.frame = CGRect(x: 0, y: 0, width: 390, height: 279)
+            vc.view.layoutIfNeeded()
+            vc.viewDidAppear(false)
+            drainMain(0.10)
+            vc.view.layoutIfNeeded()
+
+            let kv = findKeyboardView(in: vc.view)!
+            let pad = kv.handwritingPadViewForTesting
+            expect(stubReadyCheckCount() == 1, "373-MF1-1b: cold start missing model checks readiness once (got \(stubReadyCheckCount()))")
+            expect(pad?.visibleDownloadButtonFrame() != nil, "373-MF1-1b: cold start missing model shows download button")
+            expect(pad?.isToggleButtonVisibleForTesting == false, "373-MF1-1b: missing model hides tall toggle button")
+            vc.viewWillDisappear(false)
+        }
+
+        // Order 2: Layout BEFORE appear (frame + layout before viewWillAppear)
+        autoreleasepool {
+            setModelPresent(true)
+            stubSetResolvedKeyboardJson(hwJsonStr)
+            stubResetReadyChecks()
+            let defs = InMemoryUserDefaults()
+            KeyTaoIOSKeyboardLayoutStateStore(defaults: defs).saveHandwritingTallMode(true)
+            let vc = TestTallKeyboardController()
+            vc.layoutStateStore = KeyTaoIOSKeyboardLayoutStateStore(defaults: defs)
+            vc.overrideScreenBoundsForTesting = CGRect(x: 0, y: 0, width: 390, height: 844)
+            vc.overrideUserInterfaceIdiomForTesting = .phone
+            vc.overrideHorizontalSizeClassForTesting = .compact
+            vc.overrideVerticalSizeClassForTesting = .regular
+            vc.forcePortraitForTesting = false
+
+            _ = vc.view
+            vc.view.frame = CGRect(x: 0, y: 0, width: 390, height: 279)
+            vc.view.layoutIfNeeded()
+            drainMain(0.06)
+            expect(stubReadyCheckCount() == 0, "373-MF1-2: layout before appear does not run readiness check while invisible (got \(stubReadyCheckCount()))")
+
+            vc.viewWillAppear(false)
+            vc.viewDidAppear(false)
+            drainMain(0.10)
+            let kv = findKeyboardView(in: vc.view)!
+            expect(stubReadyCheckCount() == 1, "373-MF1-2: layout-before-appear runs readiness check exactly once on appear (got \(stubReadyCheckCount()))")
+            expect(vc.handwritingTallExtraHeightForTesting > 100 && kv.handwritingPadViewForTesting?.isToggleButtonVisibleForTesting == true, "373-MF1-2: layout-before-appear activates tall mode & toggle")
+            vc.viewWillDisappear(false)
+        }
+
+        // Order 3: Frame assigned before appear without prior layout (layout runs inside viewWillAppear)
+        autoreleasepool {
+            setModelPresent(true)
+            stubSetResolvedKeyboardJson(hwJsonStr)
+            stubResetReadyChecks()
+            let vc = TestTallKeyboardController()
+            vc.layoutStateStore = KeyTaoIOSKeyboardLayoutStateStore(defaults: InMemoryUserDefaults())
+            vc.overrideScreenBoundsForTesting = CGRect(x: 0, y: 0, width: 390, height: 844)
+            vc.overrideUserInterfaceIdiomForTesting = .phone
+            vc.overrideHorizontalSizeClassForTesting = .compact
+            vc.overrideVerticalSizeClassForTesting = .regular
+            vc.forcePortraitForTesting = false
+
+            _ = vc.view
+            vc.view.frame = CGRect(x: 0, y: 0, width: 390, height: 279)
+            // Force needsPresentation inside viewWillAppear by saving tall preference after viewDidLoad
+            vc.layoutStateStore.saveHandwritingTallMode(true)
+            vc.viewWillAppear(false)
+            vc.viewDidAppear(false)
+            drainMain(0.10)
+            expect(stubReadyCheckCount() == 1, "373-MF1-3: layout inside viewWillAppear checks readiness exactly once (got \(stubReadyCheckCount()))")
+            expect(vc.handwritingTallExtraHeightForTesting > 100, "373-MF1-3: layout inside viewWillAppear activates tall mode")
+            vc.viewWillDisappear(false)
+        }
+
+        // Order 4: Keyboard switch while open (qwerty26 -> handwriting -> qwerty26 -> handwriting)
+        autoreleasepool {
+            setModelPresent(true)
+            stubSetResolvedKeyboardJson(nil) // default qwerty26
+            stubResetReadyChecks()
+            let defs = InMemoryUserDefaults()
+            KeyTaoIOSKeyboardLayoutStateStore(defaults: defs).saveHandwritingTallMode(true)
+            let vc = TestTallKeyboardController()
+            vc.layoutStateStore = KeyTaoIOSKeyboardLayoutStateStore(defaults: defs)
+            vc.overrideScreenBoundsForTesting = CGRect(x: 0, y: 0, width: 390, height: 844)
+            vc.overrideUserInterfaceIdiomForTesting = .phone
+            vc.overrideHorizontalSizeClassForTesting = .compact
+            vc.overrideVerticalSizeClassForTesting = .regular
+            vc.forcePortraitForTesting = false
+
+            _ = vc.view
+            vc.viewWillAppear(false)
+            vc.view.frame = CGRect(x: 0, y: 0, width: 390, height: 279)
+            vc.view.layoutIfNeeded()
+            vc.viewDidAppear(false)
+            drainMain(0.06)
+            let kv = findKeyboardView(in: vc.view)!
+            expect(stubReadyCheckCount() == 0 && kv.handwritingPadViewForTesting == nil, "373-MF1-4: non-handwriting keyboard triggers 0 checks and creates no pad")
+
+            // Switch to handwriting while keyboard is already open via real keyboardProfile setting path
+            stubSetResolvedKeyboardJson(hwJsonStr)
+            vc.keyboardView(kv, persistSetting: "keyboardProfile", value: "keytao.handwriting")
+            drainMain(0.10)
+            vc.view.frame = CGRect(x: 0, y: 0, width: 390, height: max(1, vc.rootHeightConstraintConstantForTesting))
+            vc.view.layoutIfNeeded()
+            expect(stubReadyCheckCount() == 1, "373-MF1-4: switching to handwriting while open checks readiness once (got \(stubReadyCheckCount()))")
+            expect(vc.handwritingTallExtraHeightForTesting > 100 && kv.handwritingPadViewForTesting?.isToggleButtonVisibleForTesting == true, "373-MF1-4: switching to handwriting activates tall mode & toggle")
+
+            // Switch back to qwerty26, then back to handwriting
+            stubSetResolvedKeyboardJson(nil)
+            vc.keyboardView(kv, persistSetting: "keyboardProfile", value: "keytao.qwerty26")
+            drainMain(0.06)
+            expect(vc.handwritingTallExtraHeightForTesting == 0, "373-MF1-4: switching away returns to normal height")
+
+            stubSetResolvedKeyboardJson(hwJsonStr)
+            vc.keyboardView(kv, persistSetting: "keyboardProfile", value: "keytao.handwriting")
+            drainMain(0.10)
+            expect(stubReadyCheckCount() == 2, "373-MF1-4: switching back to handwriting checks readiness once more (got \(stubReadyCheckCount()))")
+            expect(vc.handwritingTallExtraHeightForTesting > 100, "373-MF1-4: switching back restores tall mode")
+            vc.viewWillDisappear(false)
+        }
+
+        // Order 5 & 6: Hide & show, host app to foreground, and Full Access switched on meanwhile
+        autoreleasepool {
+            setModelPresent(false)
+            stubSetResolvedKeyboardJson(hwJsonStr)
+            stubResetReadyChecks()
+            let defs = InMemoryUserDefaults()
+            KeyTaoIOSKeyboardLayoutStateStore(defaults: defs).saveHandwritingTallMode(true)
+            let vc = TestTallKeyboardController()
+            vc.layoutStateStore = KeyTaoIOSKeyboardLayoutStateStore(defaults: defs)
+            vc.overrideScreenBoundsForTesting = CGRect(x: 0, y: 0, width: 390, height: 844)
+            vc.overrideUserInterfaceIdiomForTesting = .phone
+            vc.overrideHorizontalSizeClassForTesting = .compact
+            vc.overrideVerticalSizeClassForTesting = .regular
+            vc.forcePortraitForTesting = false
+            vc.mockHasFullAccess = false
+
+            _ = vc.view
+            vc.viewWillAppear(false)
+            vc.view.frame = CGRect(x: 0, y: 0, width: 390, height: 279)
+            vc.view.layoutIfNeeded()
+            vc.viewDidAppear(false)
+            drainMain(0.10)
+            let kv = findKeyboardView(in: vc.view)!
+            let a11yOff = (kv.accessibilityElements ?? []).compactMap { ($0 as? UIAccessibilityElement)?.accessibilityLabel }
+            expect(stubReadyCheckCount() == 1, "373-MF1-56: initial open with Full Access off checks once (got \(stubReadyCheckCount()))")
+            expect(kv.handwritingPadViewForTesting?.visibleDownloadButtonFrame() != nil, "373-MF1-56: shows 去 App 下载 button")
+            expect(a11yOff.contains("去 App 下载"), "373-MF1-56: Full Access off label is 去 App 下载 (got \(a11yOff))")
+
+            // Hide (from 123 layer) -> turn on Full Access -> Show
+            kv.setLayer("numbers")
+            vc.viewWillDisappear(false)
+            vc.viewDidDisappear(false)
+            vc.mockHasFullAccess = true
+            vc.viewWillAppear(false)
+            vc.viewDidAppear(false)
+            drainMain(0.10)
+            let a11yOn = (kv.accessibilityElements ?? []).compactMap { ($0 as? UIAccessibilityElement)?.accessibilityLabel }
+            expect(stubReadyCheckCount() == 2, "373-MF1-56: hide & show with Full Access switched on checks once (got \(stubReadyCheckCount()))")
+            expect(a11yOn.contains(where: { $0.contains("下载") && $0 != "去 App 下载" }),
+                "373-MF1-56: Full Access switched on updates prompt to in-keyboard 下载 (got \(a11yOn))")
+
+            // Host app goes to background, user downloads model in App, host app returns to foreground
+            NotificationCenter.default.post(name: .NSExtensionHostDidEnterBackground, object: nil)
+            setModelPresent(true)
+            NotificationCenter.default.post(name: .NSExtensionHostDidBecomeActive, object: nil)
+            drainMain(0.10)
+            expect(stubReadyCheckCount() == 3, "373-MF1-56: host app to foreground checks readiness once (got \(stubReadyCheckCount()))")
+            expect(vc.handwritingTallExtraHeightForTesting > 100 && kv.handwritingPadViewForTesting?.isToggleButtonVisibleForTesting == true, "373-MF1-56: host foreground activates tall mode after model installed")
+            vc.viewWillDisappear(false)
+        }
+    }
+
+    // --- Must-Fix 2: Opening & closing candidate sheet (⌄ -> ⌃) preserves strokes & candidates in 1 step ---
+    do {
+        let defs = InMemoryUserDefaults()
+        KeyTaoIOSKeyboardLayoutStateStore(defaults: defs).saveHandwritingTallMode(true)
+        let (host, vc, kv, model, _) = makeHostedTallController(
+            screenBounds: CGRect(x: 0, y: 0, width: 390, height: 844),
+            defaults: defs
+        )
+        let tallH = vc.keyboardHeightConstraintConstantForTesting
+        expect(tallH > 400, "373-MF2: starts in tall mode (tallH=\(tallH))")
+        guard let pad = kv.handwritingPadViewForTesting else {
+            expect(false, "373-MF2: pad missing")
+            return
+        }
+        // Write 1 stroke on the tall pad and deliver 3 candidates
+        let s1 = NSObject()
+        let p0 = CGPoint(x: pad.frame.minX + 40, y: pad.frame.minY + 40)
+        let p1 = CGPoint(x: pad.frame.minX + 120, y: pad.frame.minY + 120)
+        expect(kv.handwritingTouchDownForTesting(id: ObjectIdentifier(s1), at: p0), "373-MF2: stroke accepted in tall mode")
+        kv.handwritingTouchMoveForTesting(id: ObjectIdentifier(s1), points: [p1])
+        kv.handwritingTouchUpForTesting(id: ObjectIdentifier(s1), at: p1)
+        if let lid = model.activeLoadID {
+            _ = model.onModelLoadResult(succeeded: true, path: "/tmp/ppocrv6-tiny.kthw", loadID: lid)
+        }
+        let recOut = model.onRecognitionResult(
+            .init(ok: true, generation: model.sessionState.generation, candidates: [
+                .init(text: "好", score: 0.90),
+                .init(text: "女", score: 0.80),
+                .init(text: "子", score: 0.70),
+            ]),
+            rawJson: nil,
+            nowMs: 100
+        )
+        expect(!recOut.isEmpty, "373-MF2: recognition produced candidate update")
+        // Push overlaid candidates onto keyboardView just as controller does
+        var st = KeyTaoImeState.empty
+        st.candidates = model.sessionState.candidates.enumerated().map { KeyTaoCandidate(text: $1.text, comment: nil, index: $0) }
+        st.candidatePanel = KeyTaoPanelModel(
+            preedit: nil,
+            candidates: model.sessionState.candidates.enumerated().map {
+                KeyTaoPanelCandidate(index: $0, label: "\($0 + 1)", text: $1.text, comment: nil, selected: $0 == 0)
+            },
+            navigation: KeyTaoPanelNavigation(canGoPrevious: false, canGoNext: false)
+        )
+        kv.updateHandwritingHasCandidates(true)
+        kv.update(state: st)
+        host.layoutIfNeeded()
+        expect(model.completedStrokeCount == 1 && pad.committedStrokeCountForTesting == 1 && model.sessionState.candidates.count == 3,
+               "373-MF2: before ⌄ has 1 stroke and 3 candidates")
+
+        // Tap ⌄ (expand candidate sheet) -> shrinks to normal height, preserves strokes & candidates
+        kv.toggleCandidatePanelForTesting()
+        host.layoutIfNeeded()
+        let sheetH = vc.keyboardHeightConstraintConstantForTesting
+        expect(sheetH < tallH - 100, "373-MF2: ⌄ shrinks to normal height (\(sheetH) < \(tallH))")
+        expect(model.completedStrokeCount == 1 && pad.committedStrokeCountForTesting == 1 && model.sessionState.candidates.count == 3,
+               "373-MF2: after ⌄ keeps 1 stroke and 3 candidates")
+
+        // Tap ⌃ (close candidate sheet) -> returns to tall height in 1 step, keeps strokes & candidates!
+        let appliesBeforeClose = vc.applyPresentationCountForTesting
+        kv.toggleCandidatePanelForTesting()
+        host.layoutIfNeeded()
+        expect(vc.applyPresentationCountForTesting == appliesBeforeClose + 1, "373-MF2: ⌃ returns to tall mode in 1 step (got \(vc.applyPresentationCountForTesting - appliesBeforeClose))")
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, tallH, tol: 0.5, "373-MF2: ⌃ restores exact tall height")
+        expect(model.completedStrokeCount == 1 && pad.committedStrokeCountForTesting == 1 && model.sessionState.candidates.count == 3,
+               "373-MF2: after ⌃ keeps strokes and candidates (model=\(model.completedStrokeCount), pad=\(pad.committedStrokeCountForTesting), cands=\(model.sessionState.candidates.count))")
+
+        // Contrast case: strokes drawn on a NORMAL-sized pad during initial .checking MUST still defer expansion!
+        let defsNorm = InMemoryUserDefaults()
+        KeyTaoIOSKeyboardLayoutStateStore(defaults: defsNorm).saveHandwritingTallMode(true)
+        let (hostN, vcN, kvN, modelN, _) = makeHostedTallController(
+            screenBounds: CGRect(x: 0, y: 0, width: 390, height: 844),
+            defaults: defsNorm,
+            modelReady: nil
+        )
+        let normalH = vcN.keyboardHeightConstraintConstantForTesting
+        let sNorm = NSObject()
+        let pNorm = CGPoint(x: kvN.handwritingPadFrameForTesting.midX, y: kvN.handwritingPadFrameForTesting.midY)
+        _ = kvN.handwritingTouchDownForTesting(id: ObjectIdentifier(sNorm), at: pNorm)
+        kvN.handwritingTouchUpForTesting(id: ObjectIdentifier(sNorm), at: CGPoint(x: pNorm.x + 20, y: pNorm.y + 20))
+        expect(modelN.completedStrokeCount == 1, "373-MF2-defer: normal-size stroke recorded during checking")
+        vcN.applyHandwritingReadinessForTesting(ready: true, modelPath: "/tmp/ppocrv6-tiny.kthw")
+        hostN.layoutIfNeeded()
+        expectClose(vcN.keyboardHeightConstraintConstantForTesting, normalH, tol: 0.5, "373-MF2-defer: defers expansion when strokes were drawn on normal pad")
+        expect(modelN.completedStrokeCount == 1 && kvN.handwritingPadViewForTesting?.committedStrokeCountForTesting == 1, "373-MF2-defer: normal-size stroke stays intact while deferred")
+    }
+
+    // --- Must-Fix 4: Word Card opened while a finger is down in tall mode (320x568 tight cap) ---
+    do {
+        // 4a: Finger held on handwriting pad in tall mode on 320x568
+        let defs = InMemoryUserDefaults()
+        KeyTaoIOSKeyboardLayoutStateStore(defaults: defs).saveHandwritingTallMode(true)
+        let (host, vc, kv, _, _) = makeHostedTallController(
+            screenBounds: CGRect(x: 0, y: 0, width: 320, height: 568),
+            defaults: defs
+        )
+        let tallH = vc.keyboardHeightConstraintConstantForTesting
+        expect(vc.handwritingTallExtraHeightForTesting > 40 && tallH <= 568 * 0.62 + 0.5 && 568 - tallH >= 200 - 0.5,
+               "373-MF4a: 320x568 starts at tall cap (tallH=\(tallH))")
+
+        let padFinger = NSObject()
+        let midPt = CGPoint(x: kv.handwritingPadFrameForTesting.midX, y: kv.handwritingPadFrameForTesting.midY)
+        expect(kv.handwritingTouchDownForTesting(id: ObjectIdentifier(padFinger), at: midPt), "373-MF4a: finger down on pad")
+
+        vc.openWordCardForTesting(word: "测试", code: "")
+        host.layoutIfNeeded()
+        let hWhileDown = vc.keyboardHeightConstraintConstantForTesting
+        expectClose(hWhileDown, tallH, tol: 0.1, "373-MF4a: height unchanged while pad finger is down")
+        expect(hWhileDown <= 568 * 0.62 + 0.5 && 568 - hWhileDown >= 200 - 0.5, "373-MF4a: 62%/200pt holds while finger is down")
+        if let cardView = findWordCardView(in: vc.view) {
+            expect(cardView.isHidden, "373-MF4a: word card stays hidden while finger is down")
+        }
+
+        let appliesBeforeLift = vc.applyPresentationCountForTesting
+        kv.handwritingTouchCancelForTesting(id: ObjectIdentifier(padFinger))
+        host.layoutIfNeeded()
+        let hAfterLift = vc.keyboardHeightConstraintConstantForTesting
+        expect(vc.applyPresentationCountForTesting == appliesBeforeLift + 1, "373-MF4a: card + normal height arrive in 1 step on finger lift")
+        expect(vc.isWordCardOpenForTesting && vc.handwritingTallExtraHeightForTesting == 0, "373-MF4a: tall exited and word card open after lift")
+        expect(findWordCardView(in: vc.view)?.isHidden == false, "373-MF4a: word card visible after lift")
+        expect(hAfterLift <= 568 * 0.62 + 0.5 && 568 - hAfterLift >= 200 - 0.5, "373-MF4a: 62%/200pt holds after lift (h=\(hAfterLift))")
+
+        // 4b: Finger held on a regular KEY in tall mode on 320x568
+        vc.closeWordCardForTesting()
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, tallH, tol: 0.5, "373-MF4b: closing word card restores tall height")
+        let keyFinger = NSObject()
+        let keyPt = CGPoint(x: kv.bounds.width - 24, y: kv.bounds.height * 0.55)
+        kv.touchDownForTesting(id: ObjectIdentifier(keyFinger), at: keyPt, timestamp: 0.01)
+        vc.openWordCardForTesting(word: "词条", code: "")
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, tallH, tol: 0.1, "373-MF4b: height unchanged while key finger is down")
+        let appliesBeforeKeyLift = vc.applyPresentationCountForTesting
+        kv.touchCancelForTesting(id: ObjectIdentifier(keyFinger))
+        host.layoutIfNeeded()
+        expect(vc.applyPresentationCountForTesting == appliesBeforeKeyLift + 1, "373-MF4b: card + normal height arrive in 1 step on key finger lift")
+        expect(vc.isWordCardOpenForTesting && vc.handwritingTallExtraHeightForTesting == 0, "373-MF4b: tall exited and word card open after key lift")
+
+        // 4c: Normal mode (tall OFF) -> word card behaves as before this branch (opens immediately even with finger down)
+        let defsNorm = InMemoryUserDefaults()
+        KeyTaoIOSKeyboardLayoutStateStore(defaults: defsNorm).saveHandwritingTallMode(false)
+        let (hostN, vcN, kvN, _, _) = makeHostedTallController(
+            screenBounds: CGRect(x: 0, y: 0, width: 320, height: 568),
+            defaults: defsNorm
+        )
+        let normH = vcN.keyboardHeightConstraintConstantForTesting
+        let nf = NSObject()
+        _ = kvN.handwritingTouchDownForTesting(id: ObjectIdentifier(nf), at: CGPoint(x: kvN.handwritingPadFrameForTesting.midX, y: kvN.handwritingPadFrameForTesting.midY))
+        vcN.openWordCardForTesting(word: "正常", code: "")
+        hostN.layoutIfNeeded()
+        expect(vcN.keyboardHeightConstraintConstantForTesting > normH + 20, "373-MF4c: normal mode word card opens immediately as before")
+        expect(findWordCardView(in: vcN.view)?.isHidden == false, "373-MF4c: normal mode word card visible immediately")
+        kvN.handwritingTouchCancelForTesting(id: ObjectIdentifier(nf))
+    }
+
+    // --- Small 1: Toggle opacity fade animation survives appendStrokePoints & endStroke ---
+    do {
+        let (_, _, kv, _, _) = makeHostedTallController(screenBounds: CGRect(x: 0, y: 0, width: 390, height: 844))
+        guard let pad = kv.handwritingPadViewForTesting,
+              let toggleLayer = pad.layer.sublayers?.first(where: { $0 is CAShapeLayer }) as? CAShapeLayer else {
+            expect(false, "373-S1: toggle layer missing")
+            return
+        }
+        let pathBefore = toggleLayer.path
+        pad.beginStroke(at: CGPoint(x: 40, y: 40))
+        let keysAfterBegin = toggleLayer.animationKeys() ?? []
+        expect(keysAfterBegin.contains("toggleInkOpacity"), "373-S1: beginStroke starts toggleInkOpacity fade animation")
+        let pathAfterBegin = toggleLayer.path
+        pad.appendStrokePoints([CGPoint(x: 60, y: 60), CGPoint(x: 80, y: 70)])
+        let keysAfterMove = toggleLayer.animationKeys() ?? []
+        expect(keysAfterMove.contains("toggleInkOpacity"), "373-S1: appendStrokePoints preserves toggleInkOpacity fade animation")
+        expect(toggleLayer.path === pathAfterBegin, "373-S1: appendStrokePoints does not rebuild toggle CGPath")
+        pad.endStroke(at: CGPoint(x: 100, y: 80))
+        let keysAfterEnd = toggleLayer.animationKeys() ?? []
+        expect(keysAfterEnd.contains("toggleInkOpacity"), "373-S1: endStroke preserves toggleInkOpacity fade animation")
+        expect(pathBefore != nil, "373-S1: toggle layer has valid path")
+        pad.clearAllStrokes()
+    }
+
+    // --- Small 2: Switching from 123 layer to password field does NOT flash tall height ---
+    do {
+        let defs = InMemoryUserDefaults()
+        KeyTaoIOSKeyboardLayoutStateStore(defaults: defs).saveHandwritingTallMode(true)
+        let (host, vc, kv, _, _) = makeHostedTallController(
+            screenBounds: CGRect(x: 0, y: 0, width: 390, height: 844),
+            defaults: defs
+        )
+        let tallH = vc.keyboardHeightConstraintConstantForTesting
+        kv.setLayer("numbers")
+        host.layoutIfNeeded()
+        let normalH = vc.keyboardHeightConstraintConstantForTesting
+        expect(normalH < tallH - 100, "373-S2: 123 layer is at normal height")
+
+        // Switch to password field: textWillChange -> textDidChange
+        vc.mockProxy.mockDocId = UUID()
+        vc.mockProxy.mockSecure = true
+        vc.textWillChange(nil)
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, normalH, tol: 0.5, "373-S2: textWillChange to password field stays normal (no flash to tall)")
+        vc.textDidChange(nil)
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, normalH, tol: 0.5, "373-S2: textDidChange to password field stays normal")
+
+        // Switch back to normal text field -> returns to tall mode
+        vc.mockProxy.mockDocId = UUID()
+        vc.mockProxy.mockSecure = false
+        vc.textWillChange(nil)
+        vc.textDidChange(nil)
+        host.layoutIfNeeded()
+        expectClose(vc.keyboardHeightConstraintConstantForTesting, tallH, tol: 0.5, "373-S2: switching to normal text field restores tall mode")
+    }
+}
+
+func testTallPadRandomizedFuzz5000Sequences() {
+    struct RNG {
+        var state: UInt64 = 0x361A_9E37_79B9_7F4A
+        mutating func next() -> UInt64 {
+            state ^= state >> 12
+            state ^= state << 25
+            state ^= state >> 27
+            return state &* 2685821657736338717
+        }
+        mutating func int(_ upper: Int) -> Int { Int(next() % UInt64(max(1, upper))) }
+    }
+    var rng = RNG()
+    let defaults = InMemoryUserDefaults()
+    let (host, vc, kv, model, _) = makeHostedTallController(
+        screenBounds: CGRect(x: 0, y: 0, width: 390, height: 844),
+        defaults: defaults
+    )
+
+    var totalSteps = 0
+    var fingerDownHeightViolations = 0
+    var capViolations = 0
+    var strokeDesyncs = 0
+    var stuckNoWayBack = 0
+    var inkToggleViolations = 0
+
+    let deviceProfiles: [(CGRect, UIUserInterfaceIdiom, UIUserInterfaceSizeClass, UIUserInterfaceSizeClass, CGFloat)] = [
+        (CGRect(x: 0, y: 0, width: 320, height: 568), .phone, .compact, .regular, 320),   // SE portrait
+        (CGRect(x: 0, y: 0, width: 568, height: 320), .phone, .compact, .compact, 568),   // SE landscape
+        (CGRect(x: 0, y: 0, width: 390, height: 844), .phone, .compact, .regular, 390),   // iPhone portrait
+        (CGRect(x: 0, y: 0, width: 844, height: 390), .phone, .compact, .compact, 844),   // iPhone landscape
+        (CGRect(x: 0, y: 0, width: 430, height: 932), .phone, .compact, .regular, 430),   // Pro Max portrait
+        (CGRect(x: 0, y: 0, width: 768, height: 1024), .pad, .regular, .regular, 768),    // iPad docked portrait
+        (CGRect(x: 0, y: 0, width: 1024, height: 768), .pad, .regular, .regular, 1024),   // iPad docked landscape
+        (CGRect(x: 0, y: 0, width: 768, height: 1024), .pad, .compact, .regular, 320),    // iPad floating
+    ]
+
+    for seq in 0..<5000 {
+        // Pick a fresh device profile every sequence
+        let prof = deviceProfiles[seq % deviceProfiles.count]
+        vc.overrideScreenBoundsForTesting = prof.0
+        vc.overrideUserInterfaceIdiomForTesting = prof.1
+        vc.overrideHorizontalSizeClassForTesting = prof.2
+        vc.overrideVerticalSizeClassForTesting = prof.3
+        host.frame = CGRect(x: 0, y: 0, width: prof.4, height: prof.0.height)
+        vc.overrideVoiceActiveForTesting = false
+        vc.closeAiPanelForTesting()
+        vc.closeWordCardForTesting()
+        vc.applyHostTraitsForTesting(.default)
+        kv.update(state: .empty)
+        kv.setLayer("letters")
+        kv.closePanelForTesting()
+        vc.applyHandwritingReadinessForTesting(ready: true, modelPath: "/tmp/ppocrv6-tiny.kthw")
+        vc.simulateOrientationChangeForTesting()
+        host.layoutIfNeeded()
+
+        var activeFinger: NSObject? = nil
+        var activeIsKey = false
+        var currentProfile = prof
+        let stepsInSeq = 6 + rng.int(8)
+
+        for _ in 0..<stepsInSeq {
+            totalSteps += 1
+            let heightBefore = vc.keyboardHeightConstraintConstantForTesting
+            let fingerWasDown = kv.hasAnyActiveTouch || model.isTrackingPointer
+            let op = rng.int(16)
+
+            switch op {
+            case 0: // Touch down inside corner toggle
+                if activeFinger == nil, let pad = kv.handwritingPadViewForTesting, !pad.isHidden {
+                    let obj = NSObject()
+                    let pt = kv.convert(CGPoint(x: pad.toggleButtonHitRectForTesting.midX, y: pad.toggleButtonHitRectForTesting.midY), from: pad)
+                    if kv.handwritingTouchDownForTesting(id: ObjectIdentifier(obj), at: pt) {
+                        activeFinger = obj
+                        activeIsKey = false
+                    }
+                }
+            case 1: // Touch down center of pad
+                if activeFinger == nil, let pad = kv.handwritingPadViewForTesting, !pad.isHidden {
+                    let obj = NSObject()
+                    let pt = kv.convert(CGPoint(x: pad.bounds.midX, y: pad.bounds.midY), from: pad)
+                    if kv.handwritingTouchDownForTesting(id: ObjectIdentifier(obj), at: pt) {
+                        activeFinger = obj
+                        activeIsKey = false
+                    }
+                }
+            case 2: // Move active finger (small <= slop or big > slop)
+                if let obj = activeFinger, !activeIsKey, let pad = kv.handwritingPadViewForTesting, !pad.isHidden {
+                    let dx = CGFloat(rng.int(60) - 30)
+                    let dy = CGFloat(rng.int(60) - 30)
+                    let base = kv.convert(CGPoint(x: pad.toggleButtonHitRectForTesting.midX, y: pad.toggleButtonHitRectForTesting.midY), from: pad)
+                    kv.handwritingTouchMoveForTesting(id: ObjectIdentifier(obj), points: [CGPoint(x: base.x + dx, y: base.y + dy)])
+                }
+            case 3: // Lift active finger (inside or outside slop)
+                if let obj = activeFinger {
+                    let wasInk = kv.handwritingPadViewForTesting?.hasInkForTesting ?? false
+                    let wasTall = vc.handwritingTallPreferredForTesting
+                    if activeIsKey {
+                        kv.touchUpForTesting(id: ObjectIdentifier(obj), at: CGPoint(x: 20, y: kv.bounds.height - 20))
+                    } else if let pad = kv.handwritingPadViewForTesting {
+                        let smallMove = rng.int(2) == 0
+                        let delta: CGFloat = smallMove ? 3 : 28
+                        let pt = kv.convert(CGPoint(x: pad.toggleButtonHitRectForTesting.midX - delta, y: pad.toggleButtonHitRectForTesting.midY), from: pad)
+                        kv.handwritingTouchUpForTesting(id: ObjectIdentifier(obj), at: pt)
+                    }
+                    activeFinger = nil
+                    activeIsKey = false
+                    if wasInk && vc.handwritingTallPreferredForTesting != wasTall {
+                        inkToggleViolations += 1
+                    }
+                }
+            case 4: // Cancel active finger
+                if let obj = activeFinger {
+                    if activeIsKey {
+                        kv.touchCancelForTesting(id: ObjectIdentifier(obj))
+                    } else {
+                        kv.handwritingTouchCancelForTesting(id: ObjectIdentifier(obj))
+                    }
+                    activeFinger = nil
+                    activeIsKey = false
+                }
+            case 5: // Direct toggle tap attempt
+                let wasInk = (kv.handwritingPadViewForTesting?.hasInkForTesting ?? false) || model.hasActiveStrokes
+                let wasTall = vc.handwritingTallPreferredForTesting
+                vc.keyboardViewDidTapHandwritingTallToggle(kv)
+                if wasInk && vc.handwritingTallPreferredForTesting != wasTall {
+                    inkToggleViolations += 1
+                }
+            case 6: // Layer switch (123 / symbols / letters)
+                if activeFinger == nil {
+                    let layers = ["numbers", "symbols", "letters"]
+                    kv.setLayer(layers[rng.int(layers.count)])
+                }
+            case 7: // English toggle
+                if activeFinger == nil {
+                    var st = KeyTaoImeState.empty
+                    st.asciiMode = rng.int(2) == 0
+                    kv.update(state: st)
+                }
+            case 8: // Settings panel open/close
+                if activeFinger == nil {
+                    if rng.int(2) == 0 { kv.openSettingsPanelForTesting() } else { kv.closePanelForTesting() }
+                }
+            case 9: // AI panel or word card or voice toggle
+                if activeFinger == nil {
+                    switch rng.int(4) {
+                    case 0: vc.openAiPanelForTesting()
+                    case 1: vc.closeAiPanelForTesting()
+                    case 2: vc.triggerVoiceActiveForTesting(true)
+                    default: vc.triggerVoiceActiveForTesting(false)
+                    }
+                }
+            case 10: // Secure field vs normal field
+                if activeFinger == nil {
+                    let sec = rng.int(2) == 0
+                    vc.applyHostTraitsForTesting(KeyTaoHostTraits(
+                        returnKeyType: .default, keyboardType: .default, autocapitalizationType: .none, isSecureTextEntry: sec
+                    ))
+                }
+            case 11: // Recognition answer + auto-commit timer
+                if let lid = model.activeLoadID {
+                    _ = model.onModelLoadResult(succeeded: true, path: "/tmp/ppocrv6-tiny.kthw", loadID: lid)
+                }
+                let g = model.sessionState.generation
+                let recOut = model.onRecognitionResult(
+                    .init(ok: true, generation: g, candidates: [.init(text: "好", score: 0.95), .init(text: "女", score: 0.70)]),
+                    rawJson: nil,
+                    nowMs: Int64(totalSteps * 10)
+                )
+                for o in recOut {
+                    switch o {
+                    case .clearPadStrokes: kv.clearHandwritingStrokes()
+                    case .popLastPadStroke: kv.popLastHandwritingStroke()
+                    case .finishActivePadStroke: kv.finishActiveHandwritingStroke()
+                    case .discardActivePadStroke: kv.discardActiveHandwritingStroke()
+                    default: break
+                    }
+                }
+                if rng.int(2) == 0 {
+                    let out = model.onAutoCommitTimerFired(generation: g)
+                    for o in out {
+                        switch o {
+                        case .clearPadStrokes: kv.clearHandwritingStrokes()
+                        case .popLastPadStroke: kv.popLastHandwritingStroke()
+                        case .finishActivePadStroke: kv.finishActiveHandwritingStroke()
+                        case .discardActivePadStroke: kv.discardActiveHandwritingStroke()
+                        default: break
+                        }
+                    }
+                }
+            case 12: // Candidate tap or backspace
+                let out = rng.int(2) == 0 ? model.onSelectCandidate(index: rng.int(2)) : model.onBackspace()
+                for o in out {
+                    switch o {
+                    case .clearPadStrokes: kv.clearHandwritingStrokes()
+                    case .popLastPadStroke: kv.popLastHandwritingStroke()
+                    case .finishActivePadStroke: kv.finishActiveHandwritingStroke()
+                    case .discardActivePadStroke: kv.discardActiveHandwritingStroke()
+                    default: break
+                    }
+                }
+            case 13: // Hide & show (reset)
+                if let obj = activeFinger {
+                    if activeIsKey { kv.touchCancelForTesting(id: ObjectIdentifier(obj)) }
+                    else { kv.handwritingTouchCancelForTesting(id: ObjectIdentifier(obj)) }
+                    activeFinger = nil
+                }
+                _ = model.onKeyboardDisappear()
+                kv.clearHandwritingStrokes()
+                _ = model.onKeyboardAppear(hasFullAccess: true, hasAppGroup: true, padVisible: kv.hasVisibleHandwritingPad)
+                vc.applyHandwritingReadinessForTesting(ready: true, modelPath: "/tmp/ppocrv6-tiny.kthw")
+            case 14: // Rotation / iPad docked <-> floating (only when no finger down)
+                if activeFinger == nil {
+                    let next = deviceProfiles[rng.int(deviceProfiles.count)]
+                    currentProfile = next
+                    vc.overrideScreenBoundsForTesting = next.0
+                    vc.overrideUserInterfaceIdiomForTesting = next.1
+                    vc.overrideHorizontalSizeClassForTesting = next.2
+                    vc.overrideVerticalSizeClassForTesting = next.3
+                    host.frame = CGRect(x: 0, y: 0, width: next.4, height: next.0.height)
+                    vc.simulateOrientationChangeForTesting()
+                }
+            default: // Readiness toggle while finger may be down!
+                vc.applyHandwritingReadinessForTesting(ready: rng.int(3) != 0, modelPath: "/tmp/ppocrv6-tiny.kthw")
+            }
+
+            host.layoutIfNeeded()
+            let heightAfter = vc.keyboardHeightConstraintConstantForTesting
+
+            // Invariant 1: No height change while a finger is down (op 3 lifts the finger so exclude op 3/4)
+            if fingerWasDown && op != 3 && op != 4 && op != 13 && abs(heightAfter - heightBefore) > 0.5 {
+                fingerDownHeightViolations += 1
+            }
+            // Invariant 2: When tall mode is active, whole keyboard <= 62% of screen AND leaves >= 200 pt for App
+            if vc.handwritingTallExtraHeightForTesting > 0 {
+                let sh = currentProfile.0.height
+                if heightAfter > sh * 0.62 + 0.5 || (sh - heightAfter) < 200 - 0.5 {
+                    capViolations += 1
+                }
+            }
+            // Invariant 3: Committed stroke count matches pad view when pad is visible & no pending toggle touch
+            if let pad = kv.handwritingPadViewForTesting, !pad.isHidden, !kv.hasPendingHandwritingToggleTouchForTesting {
+                if pad.committedStrokeCountForTesting != model.completedStrokeCount {
+                    strokeDesyncs += 1
+                }
+            }
+        }
+
+        // End of sequence: release any active finger, return to portrait ready letters -> must always have a way back!
+        if let obj = activeFinger {
+            if activeIsKey { kv.touchCancelForTesting(id: ObjectIdentifier(obj)) }
+            else { kv.handwritingTouchCancelForTesting(id: ObjectIdentifier(obj)) }
+        }
+        _ = model.onReset()
+        kv.clearHandwritingStrokes()
+        vc.overrideScreenBoundsForTesting = CGRect(x: 0, y: 0, width: 390, height: 844)
+        vc.overrideUserInterfaceIdiomForTesting = .phone
+        vc.overrideHorizontalSizeClassForTesting = .compact
+        vc.overrideVerticalSizeClassForTesting = .regular
+        host.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        vc.overrideVoiceActiveForTesting = false
+        vc.closeAiPanelForTesting()
+        vc.closeWordCardForTesting()
+        vc.applyHostTraitsForTesting(.default)
+        kv.update(state: .empty)
+        kv.setLayer("letters")
+        kv.closePanelForTesting()
+        vc.applyHandwritingReadinessForTesting(ready: true, modelPath: "/tmp/ppocrv6-tiny.kthw")
+        vc.simulateOrientationChangeForTesting()
+        host.layoutIfNeeded()
+
+        if let pad = kv.handwritingPadViewForTesting {
+            if !pad.isToggleButtonVisibleForTesting || !pad.isToggleButtonInteractiveForTesting {
+                stuckNoWayBack += 1
+            } else {
+                let before = vc.handwritingTallPreferredForTesting
+                vc.keyboardViewDidTapHandwritingTallToggle(kv)
+                host.layoutIfNeeded()
+                if vc.handwritingTallPreferredForTesting == before {
+                    stuckNoWayBack += 1
+                }
+            }
+        } else {
+            stuckNoWayBack += 1
+        }
+    }
+
+    print("FUZZ-TALL [5000 sequences, \(totalSteps) steps]: fingerDownHeight=\(fingerDownHeightViolations) cap=\(capViolations) strokeDesync=\(strokeDesyncs) inkToggle=\(inkToggleViolations) noWayBack=\(stuckNoWayBack)")
+    expect(fingerDownHeightViolations == 0, "361-FUZZ: zero height changes while finger down")
+    expect(capViolations == 0, "361-FUZZ: zero 62%/200pt cap violations")
+    expect(strokeDesyncs == 0, "361-FUZZ: zero stroke desyncs")
+    expect(inkToggleViolations == 0, "361-FUZZ: zero switches while ink on pad")
+    expect(stuckNoWayBack == 0, "361-FUZZ: zero states without a way back")
+}
+
+func renderTallModeScreenshots(to outputDir: String) {
+    let fm = FileManager.default
+    try! fm.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+
+    let engineForRoot = KeyTaoIOSEngine()
+    createScenicBackgroundImage(in: engineForRoot.userRoot, id: "ridge-day")
+    let photoTheme = makePhotoBackgroundTheme(base: lightTheme, backgroundID: "ridge-day")
+    let glassTheme = makeGlassStyleTheme(base: lightTheme)
+
+    func renderTallBoard(
+        screen: CGRect,
+        idiom: UIUserInterfaceIdiom = .phone,
+        hClass: UIUserInterfaceSizeClass = .compact,
+        vClass: UIUserInterfaceSizeClass = .regular,
+        hostWidth: CGFloat? = nil,
+        theme: KeyTaoImeTheme,
+        tall: Bool,
+        withInk: Bool
+    ) -> UIImage {
+        let defs = InMemoryUserDefaults()
+        KeyTaoIOSKeyboardLayoutStateStore(defaults: defs).saveHandwritingTallMode(tall)
+        let (host, _, kv, _, _) = makeHostedTallController(
+            screenBounds: screen,
+            idiom: idiom,
+            horizontalSizeClass: hClass,
+            verticalSizeClass: vClass,
+            hostWidth: hostWidth,
+            defaults: defs
+        )
+        kv.update(theme: theme)
+        if withInk {
+            kv.updateHandwritingHasCandidates(true)
+            var st = KeyTaoImeState.empty
+            let cands = ["谢", "謝", "子", "才", "习", "于"]
+            st.candidates = cands.enumerated().map { KeyTaoCandidate(text: $1, comment: nil, index: $0) }
+            st.candidatePanel = KeyTaoPanelModel(
+                preedit: nil,
+                candidates: cands.enumerated().map {
+                    KeyTaoPanelCandidate(index: $0, label: "\($0 + 1)", text: $1, comment: nil, selected: $0 == 0)
+                },
+                navigation: KeyTaoPanelNavigation(canGoPrevious: false, canGoNext: false)
+            )
+            kv.update(state: st)
+        }
+        host.layoutIfNeeded()
+        if withInk, let pad = kv.handwritingPadViewForTesting {
+            pad.layoutIfNeeded()
+            // Keep natural character proportions centered inside the pad
+            let s = min(pad.bounds.width / 260.0, pad.bounds.height / 180.0)
+            let dx = (pad.bounds.width - 260.0 * s) * 0.5
+            let dy = (pad.bounds.height - 180.0 * s) * 0.5
+            let raw = sampleCharStrokesNi(in: CGSize(width: 260 * s, height: 180 * s))
+            let centered = raw.map { $0.map { CGPoint(x: $0.x + dx, y: $0.y + dy) } }
+            pad.setStrokesForRendering(centered)
+        }
+        if theme.mobile.keyboard.backgroundImage != nil {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+            host.layoutIfNeeded()
+        }
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 2.0
+        fmt.opaque = false
+        return UIGraphicsImageRenderer(size: kv.bounds.size, format: fmt).image { ctx in
+            kv.layer.render(in: ctx.cgContext)
+        }
+    }
+
+    // Sheet 1: Standard iPhone 390x844 — ① keyboard area vs ③ taller pad (Light & Dark, empty & with ink)
+    let sheet1: [(String, UIImage)] = [
+        ("① Keyboard area — Light (empty, 100% btn)", renderTallBoard(screen: CGRect(x: 0, y: 0, width: 390, height: 844), theme: lightTheme, tall: false, withInk: false)),
+        ("③ Taller pad — Light (with ink, 30% btn)", renderTallBoard(screen: CGRect(x: 0, y: 0, width: 390, height: 844), theme: lightTheme, tall: true, withInk: true)),
+        ("① Keyboard area — Dark (empty, 100% btn)", renderTallBoard(screen: CGRect(x: 0, y: 0, width: 390, height: 844), theme: darkTheme, tall: false, withInk: false)),
+        ("③ Taller pad — Dark (with ink, 30% btn)", renderTallBoard(screen: CGRect(x: 0, y: 0, width: 390, height: 844), theme: darkTheme, tall: true, withInk: true)),
+    ]
+    saveCompositeSheet(
+        title: "361 iPhone 390×844 — ① Keyboard Area vs ③ Taller Pad (Light & Dark)",
+        panels: sheet1,
+        columns: 2,
+        darkCanvas: false,
+        to: "\(outputDir)/tall-iphone-390-light-dark.png"
+    )
+
+    // Sheet 2: Small phone (320×568 portrait & 568×320 landscape) + Big phone (430×932 portrait & 932×430 landscape)
+    let sheet2: [(String, UIImage)] = [
+        ("Small iPhone 320×568 — ① Normal", renderTallBoard(screen: CGRect(x: 0, y: 0, width: 320, height: 568), theme: lightTheme, tall: false, withInk: false)),
+        ("Small iPhone 320×568 — ③ Tall (<=62%)", renderTallBoard(screen: CGRect(x: 0, y: 0, width: 320, height: 568), theme: lightTheme, tall: true, withInk: true)),
+        ("Big iPhone 430×932 — ① Normal", renderTallBoard(screen: CGRect(x: 0, y: 0, width: 430, height: 932), theme: lightTheme, tall: false, withInk: false)),
+        ("Big iPhone 430×932 — ③ Tall (~1.9x)", renderTallBoard(screen: CGRect(x: 0, y: 0, width: 430, height: 932), theme: lightTheme, tall: true, withInk: true)),
+        ("Small Landscape 568×320 — No button (<40pt gain)", renderTallBoard(screen: CGRect(x: 0, y: 0, width: 568, height: 320), vClass: .compact, theme: lightTheme, tall: true, withInk: false)),
+        ("Big Landscape 932×430 — ③ Tall (+50pt, >=200pt App)", renderTallBoard(screen: CGRect(x: 0, y: 0, width: 932, height: 430), vClass: .compact, theme: darkTheme, tall: true, withInk: true)),
+    ]
+    saveCompositeSheet(
+        title: "361 Small (320×568) & Big (430×932) iPhone — Portrait ①/③ & Landscape",
+        panels: sheet2,
+        columns: 2,
+        darkCanvas: false,
+        to: "\(outputDir)/tall-small-big-portrait-landscape.png"
+    )
+
+    // Sheet 3: Picture background & Liquid Glass (① & ③) + iPad Docked vs Floating
+    let sheet3: [(String, UIImage)] = [
+        ("Photo BG — ① Keyboard area", renderTallBoard(screen: CGRect(x: 0, y: 0, width: 390, height: 844), theme: photoTheme, tall: false, withInk: false)),
+        ("Photo BG — ③ Taller pad", renderTallBoard(screen: CGRect(x: 0, y: 0, width: 390, height: 844), theme: photoTheme, tall: true, withInk: true)),
+        ("Liquid Glass — ① Keyboard area", renderTallBoard(screen: CGRect(x: 0, y: 0, width: 390, height: 844), theme: glassTheme, tall: false, withInk: false)),
+        ("Liquid Glass — ③ Taller pad", renderTallBoard(screen: CGRect(x: 0, y: 0, width: 390, height: 844), theme: glassTheme, tall: true, withInk: true)),
+        ("iPad Docked 768×1024 — ③ Tall", renderTallBoard(screen: CGRect(x: 0, y: 0, width: 768, height: 1024), idiom: .pad, hClass: .regular, vClass: .regular, hostWidth: 768, theme: lightTheme, tall: true, withInk: true)),
+        ("iPad Floating 320 pt — No button / No big mode", renderTallBoard(screen: CGRect(x: 0, y: 0, width: 768, height: 1024), idiom: .pad, hClass: .compact, vClass: .regular, hostWidth: 320, theme: lightTheme, tall: true, withInk: false)),
+    ]
+    saveCompositeSheet(
+        title: "361 Photo Background, Liquid Glass & iPad Docked vs Floating",
+        panels: sheet3,
+        columns: 2,
+        darkCanvas: false,
+        to: "\(outputDir)/tall-photo-glass-ipad.png"
+    )
+    print("Rendered 3 tall-pad screenshot sheets to \(outputDir)")
+}
+
 // MARK: - Main
+
+if let tallShotIdx = args.firstIndex(of: "--render-tall-shots"), tallShotIdx + 1 < args.count {
+    renderTallModeScreenshots(to: args[tallShotIdx + 1])
+    exit(0)
+}
 
 if let r2Idx = args.firstIndex(of: "--render-repair-2-shots"), r2Idx + 1 < args.count {
     renderRepair2ButtonShots(to: args[r2Idx + 1])
@@ -3145,6 +4961,10 @@ testRule4CandidateRowPriority()
 testRule9And10DownloaderAndAccessibility()
 testRepairRegressions()
 testRepair2Regressions()
+autoreleasepool { testTallPadCommonAndIPhoneRules() }
+autoreleasepool { testTallPad3xMemoryAndMovePerf() }
+autoreleasepool { testReview373MustFixRegressions() }
+testTallPadRandomizedFuzz5000Sequences()
 testRandomizedFuzz25000Sequences()
 
 if failures.isEmpty {

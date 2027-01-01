@@ -46,6 +46,9 @@ protocol KeyTaoIOSKeyboardViewDelegate: AnyObject {
     func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingStrokeUp pointerID: Int, x: Float, y: Float, areaWidth: Float, areaHeight: Float)
     func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingStrokeCancel pointerID: Int)
     func keyboardViewDidTapHandwritingDownloadButton(_ view: KeyTaoIOSKeyboardView)
+    func keyboardViewDidTapHandwritingTallToggle(_ view: KeyTaoIOSKeyboardView)
+    func keyboardViewSyncHandwritingTallPresentationIfNeeded(_ view: KeyTaoIOSKeyboardView) -> Bool
+    func keyboardViewDidFinishAllTouches(_ view: KeyTaoIOSKeyboardView)
     func keyboardView(_ view: KeyTaoIOSKeyboardView, shouldInterceptHandwritingKeyCommand command: KeyTaoKeyCommand) -> Bool
     func keyboardViewDidTapMemoryReminderLogin(_ view: KeyTaoIOSKeyboardView)
 }
@@ -65,6 +68,9 @@ extension KeyTaoIOSKeyboardViewDelegate {
     func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingStrokeUp pointerID: Int, x: Float, y: Float, areaWidth: Float, areaHeight: Float) {}
     func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingStrokeCancel pointerID: Int) {}
     func keyboardViewDidTapHandwritingDownloadButton(_ view: KeyTaoIOSKeyboardView) {}
+    func keyboardViewDidTapHandwritingTallToggle(_ view: KeyTaoIOSKeyboardView) {}
+    func keyboardViewSyncHandwritingTallPresentationIfNeeded(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
+    func keyboardViewDidFinishAllTouches(_ view: KeyTaoIOSKeyboardView) {}
     func keyboardView(_ view: KeyTaoIOSKeyboardView, shouldInterceptHandwritingKeyCommand command: KeyTaoKeyCommand) -> Bool { false }
 }
 
@@ -361,6 +367,50 @@ enum KeyTaoTablerIcons {
     static let microphone = "\u{eaf0}"
     static let download = "\u{ea96}"
     static let externalLink = "\u{ea99}"
+
+    /// Exact Tabler `arrows-diagonal` vector path (viewBox 0 0 24 24) from `handwriting-full-1.html`.
+    static func arrowsDiagonalPath(size: CGFloat) -> CGPath {
+        let scale = size / 24.0
+        let t = CGAffineTransform(scaleX: scale, y: scale)
+        let p = CGMutablePath()
+        // M16 4h4v4
+        p.move(to: CGPoint(x: 16, y: 4), transform: t)
+        p.addLine(to: CGPoint(x: 20, y: 4), transform: t)
+        p.addLine(to: CGPoint(x: 20, y: 8), transform: t)
+        // M14 10l6 -6
+        p.move(to: CGPoint(x: 14, y: 10), transform: t)
+        p.addLine(to: CGPoint(x: 20, y: 4), transform: t)
+        // M8 20h-4v-4
+        p.move(to: CGPoint(x: 8, y: 20), transform: t)
+        p.addLine(to: CGPoint(x: 4, y: 20), transform: t)
+        p.addLine(to: CGPoint(x: 4, y: 16), transform: t)
+        // M4 20l6 -6
+        p.move(to: CGPoint(x: 4, y: 20), transform: t)
+        p.addLine(to: CGPoint(x: 10, y: 14), transform: t)
+        return p
+    }
+
+    /// Exact Tabler `arrows-diagonal-minimize-2` vector path (viewBox 0 0 24 24) from `handwriting-full-1.html`.
+    static func arrowsDiagonalMinimize2Path(size: CGFloat) -> CGPath {
+        let scale = size / 24.0
+        let t = CGAffineTransform(scaleX: scale, y: scale)
+        let p = CGMutablePath()
+        // M18 10h-4v-4
+        p.move(to: CGPoint(x: 18, y: 10), transform: t)
+        p.addLine(to: CGPoint(x: 14, y: 10), transform: t)
+        p.addLine(to: CGPoint(x: 14, y: 6), transform: t)
+        // M20 4l-6 6
+        p.move(to: CGPoint(x: 20, y: 4), transform: t)
+        p.addLine(to: CGPoint(x: 14, y: 10), transform: t)
+        // M6 14h4v4
+        p.move(to: CGPoint(x: 6, y: 14), transform: t)
+        p.addLine(to: CGPoint(x: 10, y: 14), transform: t)
+        p.addLine(to: CGPoint(x: 10, y: 18), transform: t)
+        // M10 14l-6 6
+        p.move(to: CGPoint(x: 10, y: 14), transform: t)
+        p.addLine(to: CGPoint(x: 4, y: 20), transform: t)
+        return p
+    }
 
     static func templateImage(_ glyph: String, pointSize: CGFloat) -> UIImage? {
         guard let font = KeyTaoIOSKeyboardView.iconFont?.withSize(pointSize) else { return nil }
@@ -878,6 +928,11 @@ final class KeyTaoIOSKeyboardView: UIView {
             && !usesFullHeightSymbolKeyboard() && visibleClipboardSuggestions.isEmpty
             && !handwritingHasCandidates && candidateMenu == nil
     }
+    private struct PendingHandwritingToggleTouch {
+        let identifier: ObjectIdentifier
+        let downLocalPoint: CGPoint
+        var bufferedLocalPoints: [CGPoint]
+    }
     private var handwritingPadView: KeyTaoIOSHandwritingPadView?
     private var handwritingPadKeyIndex: Int?
     private var handwritingPadRect: CGRect = .zero
@@ -887,9 +942,13 @@ final class KeyTaoIOSKeyboardView: UIView {
     private var handwritingTouchIgnored: Bool = false
     private var dispatchingHandwritingStrokeDownIdentifier: ObjectIdentifier?
     private var handwritingDownloadButtonTouchIdentifier: ObjectIdentifier?
+    private var pendingHandwritingToggleTouch: PendingHandwritingToggleTouch?
     private var handwritingDownloadState: KeyTaoHandwritingDownloadState = .checking
     private var handwritingModelInfo: KeyTaoHandwritingModelInfo = .fallbackIPhone
     private var handwritingHasCandidates: Bool = false
+    private var handwritingTallAvailable: Bool = false
+    private var handwritingTallActive: Bool = false
+    private var handwritingTallExtraHeight: CGFloat = 0
     private var handwritingPointerIDs: [ObjectIdentifier: Int] = [:]
     private var nextHandwritingPointerID: Int = 1
     private var voiceFeatureAvailable = false
@@ -1394,6 +1453,8 @@ final class KeyTaoIOSKeyboardView: UIView {
     var candidateScrollXForTesting: CGFloat { candidateScrollX }
     func tickAiSparkleAnimationForTesting() { tickAiSparkleAnimation() }
     func toggleCandidatePanelForTesting() { toggleCandidatePanel() }
+    func openSettingsPanelForTesting() { openFunctionPanel(.settings) }
+    func closePanelForTesting() { closeCandidatePanel() }
     func closeCandidateMenuForTesting() { activateCandidateMenuAction("close") }
     func scrollToolbarForTesting(to offset: CGFloat) { _ = scrollToolbar(to: offset) }
     var visibleCloudSuggestionTextsForTesting: [String] { aiRowModel.visibleSuggestions.map(\.text) }
@@ -2479,12 +2540,16 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
+    private func releaseFeedbackOverlayBackingStore() {
+        feedbackOverlayView.layer.contents = nil
+        feedbackOverlayState.reset()
+    }
+
     func releaseTransientCachesOnDisappear() {
         clearSurfaceAndGlyphCaches()
         config.releaseDecodedLazyLayers()
         settingsConfig.releaseDecodedLazyLayers()
-        feedbackOverlayView.layer.contents = nil
-        feedbackOverlayState.reset()
+        releaseFeedbackOverlayBackingStore()
     }
 
     func releaseCaches(redraw: Bool = false) {
@@ -2508,8 +2573,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         settingsConfig.releaseDecodedLazyLayers(keeping: keptLayer)
         customKeySoundPlayer.release()
         layer.contents = nil
-        feedbackOverlayView.layer.contents = nil
-        feedbackOverlayState.reset()
+        releaseFeedbackOverlayBackingStore()
         if redraw {
             // Never empty what is currently shown on screen: keep active expanded candidates
             // and open clipboard items, and restore gradients, background image, sounds,
@@ -3579,11 +3643,17 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     func touchUpForTesting(id: ObjectIdentifier, at point: CGPoint, timestamp: TimeInterval = 0.05) {
         handleTouchEnded(identifier: id, point: point, timestamp: timestamp)
+        if !hasAnyActiveTouch {
+            delegate?.keyboardViewDidFinishAllTouches(self)
+        }
     }
 
     func touchCancelForTesting(id: ObjectIdentifier) {
         handleTouchCancelled(identifier: id)
         setNeedsDisplay()
+        if !hasAnyActiveTouch {
+            delegate?.keyboardViewDidFinishAllTouches(self)
+        }
     }
 
     func previewTextForTesting(id: ObjectIdentifier) -> String? {
@@ -3660,7 +3730,9 @@ final class KeyTaoIOSKeyboardView: UIView {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
             let id = ObjectIdentifier(touch)
-            if id == handwritingTouchIdentifier || id == handwritingDownloadButtonTouchIdentifier {
+            if id == handwritingTouchIdentifier
+                || id == handwritingDownloadButtonTouchIdentifier
+                || id == pendingHandwritingToggleTouch?.identifier {
                 let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
                 let points = coalesced.map { $0.location(in: self) }
                 handleHandwritingTouchMoved(identifier: id, points: points)
@@ -3711,11 +3783,16 @@ final class KeyTaoIOSKeyboardView: UIView {
         for touch in touches {
             let id = ObjectIdentifier(touch)
             let point = touch.location(in: self)
-            if id == handwritingTouchIdentifier || id == handwritingDownloadButtonTouchIdentifier {
+            if id == handwritingTouchIdentifier
+                || id == handwritingDownloadButtonTouchIdentifier
+                || id == pendingHandwritingToggleTouch?.identifier {
                 handleHandwritingTouchEnded(identifier: id, point: point)
                 continue
             }
             handleTouchEnded(identifier: id, point: point, timestamp: touch.timestamp)
+        }
+        if !hasAnyActiveTouch {
+            delegate?.keyboardViewDidFinishAllTouches(self)
         }
     }
 
@@ -3790,13 +3867,18 @@ final class KeyTaoIOSKeyboardView: UIView {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
             let id = ObjectIdentifier(touch)
-            if id == handwritingTouchIdentifier || id == handwritingDownloadButtonTouchIdentifier {
+            if id == handwritingTouchIdentifier
+                || id == handwritingDownloadButtonTouchIdentifier
+                || id == pendingHandwritingToggleTouch?.identifier {
                 handleHandwritingTouchCancelled(identifier: id)
                 continue
             }
             handleTouchCancelled(identifier: id)
         }
         setNeedsDisplay()
+        if !hasAnyActiveTouch {
+            delegate?.keyboardViewDidFinishAllTouches(self)
+        }
     }
 
     private func handleTouchCancelled(identifier: ObjectIdentifier) {
@@ -3974,6 +4056,12 @@ final class KeyTaoIOSKeyboardView: UIView {
                 resetKeyboardScroll()
             }
             clearActiveTouches()
+        }
+        if dirtyRect == nil,
+           delegate?.keyboardViewSyncHandwritingTallPresentationIfNeeded(self) == true,
+           !bounds.isEmpty,
+           lastInteractiveRectsBounds == bounds {
+            return
         }
         backgroundColor = .clear
         guard !bounds.isEmpty else {
@@ -5598,6 +5686,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         handwritingTouchIgnored = false
         handwritingDownloadButtonTouchIdentifier = nil
+        pendingHandwritingToggleTouch = nil
         handwritingPointerIDs.removeAll()
         candidateGestureTouchIdentifier = nil
         candidateAiBar.cancelActiveInteractions()
@@ -6097,6 +6186,23 @@ final class KeyTaoIOSKeyboardView: UIView {
                             }
                             elements.append(btnElement)
                         }
+                        if let padView = handwritingPadView,
+                           let toggleLocal = padView.visibleToggleButtonFrame() {
+                            let toggleElement = KeyTaoActivatingAccessibilityElement(accessibilityContainer: self)
+                            toggleElement.accessibilityFrameInContainerSpace = convert(toggleLocal, from: padView)
+                            toggleElement.accessibilityTraits = .button
+                            toggleElement.accessibilityIdentifier = "keytao-handwriting-tall-toggle"
+                            toggleElement.accessibilityLabel = padView.toggleButtonAccessibilityLabel
+                            toggleElement.activation = { [weak self] in
+                                guard let self,
+                                      let pv = self.handwritingPadView,
+                                      pv.isToggleButtonInteractive,
+                                      !self.hasAnyActiveTouch else { return false }
+                                self.delegate?.keyboardViewDidTapHandwritingTallToggle(self)
+                                return true
+                            }
+                            elements.append(toggleElement)
+                        }
                         let padElement = UIAccessibilityElement(accessibilityContainer: self)
                         padElement.accessibilityFrameInContainerSpace = insetKey(visibleRect)
                         padElement.accessibilityTraits = .none
@@ -6416,6 +6522,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
             let angle = theme.mobile.keyboard.backgroundGradientAngle ?? 180
             if !Self.bypassDrawCachesForTesting,
+               handwritingPadKeyIndex == nil,
+               handwritingTallExtraHeight <= 0,
                let stops = theme.mobile.keyboard.backgroundGradient,
                bounds.width > 0, bounds.height > 0 {
                 let scale = currentDrawingScale(in: context)
@@ -10679,18 +10787,20 @@ final class KeyTaoIOSKeyboardView: UIView {
             startY: CGFloat,
             rowHeight: CGFloat,
             verticalGap: CGFloat,
-            sticky: Bool
+            sticky: Bool,
+            rowHeights: [CGFloat]? = nil
         ) {
             var y = startY
             var activeLeadingSpans: [ActiveRowSpan] = []
             var activeTrailingSpans: [ActiveRowSpan] = []
             for (localRowIndex, row) in layoutRows.enumerated() {
                 let rowIndex = rowIndexOffset + localRowIndex
+                let currentRowHeight = rowHeights?[localRowIndex] ?? rowHeight
                 let remainingRowSlots = max(1, layoutRows.count - localRowIndex)
                 guard !row.isEmpty else {
                     activeLeadingSpans = advanceRowSpans(activeLeadingSpans)
                     activeTrailingSpans = advanceRowSpans(activeTrailingSpans)
-                    y += rowHeight + verticalGap
+                    y += currentRowHeight + verticalGap
                     continue
                 }
                 let hasActiveSpans = !activeLeadingSpans.isEmpty || !activeTrailingSpans.isEmpty
@@ -10698,13 +10808,13 @@ final class KeyTaoIOSKeyboardView: UIView {
                     row,
                     rowIndex: rowIndex,
                     y: y,
-                    rowHeight: rowHeight,
+                    rowHeight: currentRowHeight,
                     sticky: sticky,
                     hasLeadingSpans: hasActiveSpans
                 ) {
                     activeLeadingSpans = advanceRowSpans(activeLeadingSpans)
                     activeTrailingSpans = advanceRowSpans(activeTrailingSpans)
-                    y += rowHeight + verticalGap
+                    y += currentRowHeight + verticalGap
                     continue
                 }
                 let leadingWeight = activeLeadingSpans.reduce(CGFloat(0)) { $0 + $1.weight }
@@ -10774,12 +10884,12 @@ final class KeyTaoIOSKeyboardView: UIView {
                     let pairedWidth = max(1, slotWidth - globeWidth - innerGap)
                     next.append(KeyRect(
                         spec: globeKey,
-                        rect: CGRect(x: slotX, y: y, width: globeWidth, height: rowHeight),
+                        rect: CGRect(x: slotX, y: y, width: globeWidth, height: currentRowHeight),
                         sticky: sticky
                     ))
                     next.append(KeyRect(
                         spec: pairedKey,
-                        rect: CGRect(x: slotX + globeWidth + innerGap, y: y, width: pairedWidth, height: rowHeight),
+                        rect: CGRect(x: slotX + globeWidth + innerGap, y: y, width: pairedWidth, height: currentRowHeight),
                         sticky: sticky
                     ))
                     x = slotX + slotWidth + unitWidth * gapRight + rowGap
@@ -10793,7 +10903,14 @@ final class KeyTaoIOSKeyboardView: UIView {
                     let gapRight = keyGapRight(key, ignoreGaps: ignoreGaps)
                     let width = unitWidth * keyWeight(key)
                     let spanRows = min(keyRowSpan(key), remainingRowSlots)
-                    let height = rowHeight * CGFloat(spanRows) + verticalGap * CGFloat(spanRows - 1)
+                    let height: CGFloat
+                    if let rowHeights {
+                        let spanEnd = min(rowHeights.count, localRowIndex + spanRows)
+                        height = rowHeights[localRowIndex..<spanEnd].reduce(CGFloat(0), +)
+                            + verticalGap * CGFloat(max(0, spanEnd - localRowIndex - 1))
+                    } else {
+                        height = rowHeight * CGFloat(spanRows) + verticalGap * CGFloat(spanRows - 1)
+                    }
                     let rect = CGRect(x: x + unitWidth * gapLeft, y: y, width: width, height: height)
                     next.append(KeyRect(spec: key, rect: rect, sticky: sticky))
                     if spanRows > 1 {
@@ -10812,7 +10929,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                 }
                 activeLeadingSpans = advanceRowSpans(activeLeadingSpans) + nextLeadingSpans
                 activeTrailingSpans = nextTrailingSpans + advanceRowSpans(activeTrailingSpans)
-                y += rowHeight + verticalGap
+                y += currentRowHeight + verticalGap
             }
         }
 
@@ -11086,8 +11203,14 @@ final class KeyTaoIOSKeyboardView: UIView {
             let minimumRowHeight = compactLandscape
                 ? KeyTaoIOSKeyboardSizing.minimumLandscapeKeyHeight
                 : KeyTaoIOSKeyboardSizing.minimumPortraitKeyHeight
+            let padRowRange = (!candidatePanelExpanded && !functionPanelActive && !isEmojiSearching)
+                ? handwritingPadRowRange(in: rows)
+                : nil
+            let tallExtra: CGFloat = (handwritingTallExtraHeight > 0 && padRowRange != nil)
+                ? min(handwritingTallExtraHeight, max(0, availableHeight - 1))
+                : 0
             let layout = KeyTaoIOSKeyboardSizing.rowLayout(
-                availableHeight: availableHeight,
+                availableHeight: max(0, availableHeight - tallExtra),
                 rowCount: rows.count,
                 verticalGap: verticalGapFloor,
                 barHeight: config.candidateBarHeightDp,
@@ -11099,6 +11222,15 @@ final class KeyTaoIOSKeyboardView: UIView {
             let rowHeight = layout.rowHeight
             let verticalGap = layout.verticalGap
             let startY = top + layout.startOffset
+            let customRowHeights: [CGFloat]?
+            if tallExtra > 0, let padRowRange, !padRowRange.isEmpty {
+                let bonusPerPadRow = tallExtra / CGFloat(padRowRange.count)
+                customRowHeights = (0..<rows.count).map { index in
+                    padRowRange.contains(index) ? (rowHeight + bonusPerPadRow) : rowHeight
+                }
+            } else {
+                customRowHeights = nil
+            }
             keyboardScrollY = 0
             keyboardScrollContentHeight = availableHeight
             keyboardScrollViewportHeight = availableHeight
@@ -11110,7 +11242,8 @@ final class KeyTaoIOSKeyboardView: UIView {
                 startY: startY,
                 rowHeight: rowHeight,
                 verticalGap: verticalGap,
-                sticky: false
+                sticky: false,
+                rowHeights: customRowHeights
             )
         }
         appendUnifiedSearchResultKeys(to: &next)
@@ -15958,6 +16091,137 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
 
     var hasVisibleHandwritingPad: Bool { handwritingPadVisible }
 
+    /// Fast O(rows) check on the base layout: returns false immediately for keyboards without a pad.
+    var hasHandwritingKeyInConfig: Bool {
+        config.rows.contains { row in
+            row.contains { $0.action?.type == KeyTaoCommandType.handwriting }
+        }
+    }
+
+    var isHandwritingPadSurfaceActive: Bool {
+        isHandwritingPadSurfaceActive(for: config)
+    }
+
+    func isHandwritingPadSurfaceActive(for candidateConfig: KeyTaoIOSImeConfig) -> Bool {
+        guard !candidatePanelExpanded, !functionPanelActive, !isEmojiSearching else {
+            return false
+        }
+        let rows = activeRows(for: candidateConfig)
+        return handwritingPadRowRange(in: rows) != nil
+    }
+
+    var hasAnyActiveTouch: Bool {
+        !activeTouches.isEmpty
+            || handwritingTouchIdentifier != nil
+            || pendingHandwritingToggleTouch != nil
+            || handwritingDownloadButtonTouchIdentifier != nil
+            || candidateGestureTouchIdentifier != nil
+            || browseTabTouchIdentifier != nil
+            || searchResultTouchIdentifier != nil
+            || keyboardScrollTouchIdentifier != nil
+            || voiceBarTouchIdentifier != nil
+            || alternatePanelTapTouch != nil
+    }
+
+    private func activeRows(for candidateConfig: KeyTaoIOSImeConfig) -> [[KeyTaoKeySpec]] {
+        var rows = candidateConfig.rows(for: layerMode, english: isEnglishMode)
+        if layerMode == .letters {
+            if candidateConfig.numberRowEnabled, candidateConfig.numberRow != "hidden",
+               isEnglishMode || candidateConfig.numberRow == "auto", !rows.isEmpty {
+                rows.insert(persistentNumberRow(), at: 0)
+            }
+        }
+        return rows
+    }
+
+    private func handwritingPadRowRange(in rows: [[KeyTaoKeySpec]]) -> Range<Int>? {
+        for (rowIndex, row) in rows.enumerated() {
+            for key in row where actionForMode(key).type == KeyTaoCommandType.handwriting {
+                let span = min(keyRowSpan(key), max(1, rows.count - rowIndex))
+                return rowIndex ..< (rowIndex + span)
+            }
+        }
+        return nil
+    }
+
+    /// Computes the normal-mode drawn size of the handwriting pad before AutoLayout runs so
+    /// `applyKeyboardPresentation` can pick the exact target height in a single pass.
+    func estimatedNormalHandwritingPadSize(
+        for candidateConfig: KeyTaoIOSImeConfig,
+        keyboardWidth: CGFloat,
+        compactLandscape: Bool
+    ) -> CGSize? {
+        guard keyboardWidth > 0, !candidatePanelExpanded, !functionPanelActive, !isEmojiSearching else {
+            return nil
+        }
+        let rows = activeRows(for: candidateConfig)
+        guard !rows.isEmpty else { return nil }
+        for (rowIndex, row) in rows.enumerated() {
+            for key in row where actionForMode(key).type == KeyTaoCommandType.handwriting {
+                let span = min(keyRowSpan(key), max(1, rows.count - rowIndex))
+                let minimumRowHeight = compactLandscape
+                    ? KeyTaoIOSKeyboardSizing.minimumLandscapeKeyHeight
+                    : KeyTaoIOSKeyboardSizing.minimumPortraitKeyHeight
+                let verticalGapFloor = candidateConfig.verticalGapDp
+                let layout = KeyTaoIOSKeyboardSizing.rowLayout(
+                    availableHeight: candidateConfig.effectiveKeyboardHeightDp,
+                    rowCount: rows.count,
+                    verticalGap: verticalGapFloor,
+                    barHeight: candidateConfig.candidateBarHeightDp,
+                    minimumRowHeight: minimumRowHeight,
+                    includeStartOffset: true,
+                    keyInsetY: keyInset.height
+                )
+                let padSpanHeight = layout.rowHeight * CGFloat(span)
+                    + layout.verticalGap * CGFloat(max(0, span - 1))
+                let drawnHeight = max(0, padSpanHeight - keyInset.height * 2)
+
+                let horizontalGap = candidateConfig.horizontalGapDp
+                let outerInset = candidateConfig.outerInsetDp
+                let maxRowW = max(1, keyboardWidth - outerInset * 2)
+                let gapW = horizontalGap * CGFloat(max(0, row.count - 1))
+                let totalWeight = max(1, rowPlaceWeight(row, ignoreGaps: false))
+                let unitWidth = max(1, (maxRowW - gapW) / totalWeight)
+                let drawnWidth = max(0, unitWidth * keyWeight(key) - keyInset.width * 2)
+                return CGSize(width: drawnWidth, height: drawnHeight)
+            }
+        }
+        return nil
+    }
+
+    func updateHandwritingTallPresentation(
+        available: Bool,
+        isTall: Bool,
+        extraHeight: CGFloat
+    ) {
+        let clampedExtra = max(0, extraHeight)
+        let extraChanged = abs(handwritingTallExtraHeight - clampedExtra) > 0.5
+        let toggleChanged = (handwritingTallAvailable != available) || (handwritingTallActive != isTall)
+        handwritingTallAvailable = available
+        handwritingTallActive = isTall
+        handwritingTallExtraHeight = clampedExtra
+
+        if extraChanged {
+            // Release tall-mode shadow/gradient caches, old backing store, and idle overlay
+            // backing store so switching back to normal mode gives back 100% of tall-mode RAM
+            // without holding both old and new backing bitmaps simultaneously.
+            clearSurfaceAndGlyphCaches()
+            layer.contents = nil
+            if feedbackOverlayView.isHidden || currentFeedbackOverlayRect() == nil {
+                releaseFeedbackOverlayBackingStore()
+            }
+            lastInteractiveRectsBounds = .zero
+            lastKeysAreaSnapshot = nil
+            lastCandidateBarSnapshot = nil
+        }
+        if toggleChanged || extraChanged {
+            handwritingPadView?.updateToggleButton(available: available, isTall: isTall)
+            accessibilityElementsDirty = true
+        }
+    }
+
+    var hasPendingHandwritingToggleTouchForTesting: Bool { pendingHandwritingToggleTouch != nil }
+
     func updateHandwritingHasCandidates(_ hasCandidates: Bool) {
         guard handwritingHasCandidates != hasCandidates else { return }
         handwritingHasCandidates = hasCandidates
@@ -15976,10 +16240,15 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
             modelInfo: modelInfo,
             animateReadyFade: animateReadyFade
         )
+        handwritingPadView?.updateToggleButton(
+            available: handwritingTallAvailable,
+            isTall: handwritingTallActive
+        )
         accessibilityElementsDirty = true
     }
 
     func clearHandwritingStrokes() {
+        pendingHandwritingToggleTouch = nil
         handwritingPadView?.clearAllStrokes()
         if let activeID = handwritingTouchIdentifier,
            activeID != dispatchingHandwritingStrokeDownIdentifier {
@@ -16021,10 +16290,16 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
 
     func handwritingTouchUpForTesting(id: ObjectIdentifier, at point: CGPoint) {
         handleHandwritingTouchEnded(identifier: id, point: point)
+        if !hasAnyActiveTouch {
+            delegate?.keyboardViewDidFinishAllTouches(self)
+        }
     }
 
     func handwritingTouchCancelForTesting(id: ObjectIdentifier) {
         handleHandwritingTouchCancelled(identifier: id)
+        if !hasAnyActiveTouch {
+            delegate?.keyboardViewDidFinishAllTouches(self)
+        }
     }
 
     private func syncHandwritingPadLayout() {
@@ -16042,6 +16317,7 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
                     handleHandwritingTouchCancelled(identifier: hwID)
                 }
                 handwritingDownloadButtonTouchIdentifier = nil
+                pendingHandwritingToggleTouch = nil
                 handwritingPadView?.isHidden = true
                 return
             }
@@ -16066,6 +16342,7 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
                 handleHandwritingTouchCancelled(identifier: hwID)
             }
             handwritingDownloadButtonTouchIdentifier = nil
+            pendingHandwritingToggleTouch = nil
             if let padView = handwritingPadView, !padView.isHidden {
                 padView.clearAllStrokes()
                 padView.isHidden = true
@@ -16085,6 +16362,9 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
             padView = existing
         } else {
             let created = KeyTaoIOSHandwritingPadView(frame: drawnRect)
+            created.onInkPresenceChanged = { [weak self] _ in
+                self?.accessibilityElementsDirty = true
+            }
             insertSubview(created, belowSubview: candidateAiBar)
             handwritingPadView = created
             padView = created
@@ -16104,6 +16384,7 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
             if let hwID = handwritingTouchIdentifier {
                 handleHandwritingTouchCancelled(identifier: hwID)
             }
+            pendingHandwritingToggleTouch = nil
             padView.clearAllStrokes()
             delegate?.keyboardView(self, handwritingPadSizeDidChange: drawnRect.size)
         }
@@ -16120,11 +16401,61 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
             modelInfo: handwritingModelInfo,
             animateReadyFade: false
         )
+        padView.updateToggleButton(
+            available: handwritingTallAvailable,
+            isTall: handwritingTallActive
+        )
         padView.isHidden = false
         if !handwritingPadVisible {
             handwritingPadVisible = true
             delegate?.keyboardView(self, handwritingPadVisibilityChanged: true)
         }
+    }
+
+    private func startHandwritingStroke(
+        identifier: ObjectIdentifier,
+        localPoints: [CGPoint],
+        in padView: KeyTaoIOSHandwritingPadView
+    ) -> Bool {
+        guard let first = localPoints.first else { return false }
+        handwritingTouchIdentifier = identifier
+        handwritingTouchIgnored = false
+        dispatchingHandwritingStrokeDownIdentifier = identifier
+        defer { dispatchingHandwritingStrokeDownIdentifier = nil }
+        let pointerID = handwritingPointerID(for: identifier)
+        let areaW = Float(padView.bounds.width)
+        let areaH = Float(padView.bounds.height)
+        // Mandatory Contract order: session.strokeDown() may commit + clear pad + replay keys
+        // before starting the new stroke on the freshly cleared pad. Only draw if accepted.
+        let accepted = delegate?.keyboardView(
+            self,
+            handwritingStrokeDown: pointerID,
+            x: Float(first.x),
+            y: Float(first.y),
+            areaWidth: areaW,
+            areaHeight: areaH
+        ) ?? false
+        if accepted, handwritingTouchIdentifier == identifier, !handwritingTouchIgnored, !padView.isHidden {
+            padView.beginStroke(at: first)
+            if localPoints.count > 1 {
+                let tail = Array(localPoints.dropFirst())
+                padView.appendStrokePoints(tail)
+                let floatTail = tail.map { (Float($0.x), Float($0.y)) }
+                delegate?.keyboardView(
+                    self,
+                    handwritingStrokeMove: pointerID,
+                    points: floatTail,
+                    areaWidth: areaW,
+                    areaHeight: areaH
+                )
+            }
+            return true
+        } else if !accepted, handwritingTouchIdentifier == identifier {
+            handwritingTouchIdentifier = nil
+            handwritingTouchIgnored = false
+            handwritingPointerIDs.removeValue(forKey: identifier)
+        }
+        return false
     }
 
     private func handwritingPointerID(for identifier: ObjectIdentifier) -> Int {
@@ -16156,38 +16487,49 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
             return true
         }
         // One finger on pad: additional touches landing on the pad are ignored.
-        guard handwritingTouchIdentifier == nil else {
+        guard handwritingTouchIdentifier == nil, pendingHandwritingToggleTouch == nil else {
             return true
         }
-        handwritingTouchIdentifier = identifier
-        handwritingTouchIgnored = false
-        dispatchingHandwritingStrokeDownIdentifier = identifier
-        defer { dispatchingHandwritingStrokeDownIdentifier = nil }
-        let pointerID = handwritingPointerID(for: identifier)
-        let areaW = Float(padView.bounds.width)
-        let areaH = Float(padView.bounds.height)
-        // Mandatory Contract order: session.strokeDown() may commit + clear pad + replay keys
-        // before starting the new stroke on the freshly cleared pad. Only draw if accepted.
-        let accepted = delegate?.keyboardView(
-            self,
-            handwritingStrokeDown: pointerID,
-            x: Float(localPoint.x),
-            y: Float(localPoint.y),
-            areaWidth: areaW,
-            areaHeight: areaH
-        ) ?? false
-        if accepted, handwritingTouchIdentifier == identifier, !handwritingTouchIgnored, !padView.isHidden {
-            padView.beginStroke(at: localPoint)
-        } else if !accepted, handwritingTouchIdentifier == identifier {
-            handwritingTouchIdentifier = nil
-            handwritingTouchIgnored = false
-            handwritingPointerIDs.removeValue(forKey: identifier)
+        // Common Rule 2: when there is NO ink on the pad and the touch begins inside the
+        // 44x44 corner toggle area, wait up to touch slop to decide tap (switch) vs stroke.
+        if padView.containsToggleButton(at: localPoint) {
+            pendingHandwritingToggleTouch = PendingHandwritingToggleTouch(
+                identifier: identifier,
+                downLocalPoint: localPoint,
+                bufferedLocalPoints: [localPoint]
+            )
+            return true
         }
+        _ = startHandwritingStroke(identifier: identifier, localPoints: [localPoint], in: padView)
         return true
     }
 
     private func handleHandwritingTouchMoved(identifier: ObjectIdentifier, points: [CGPoint]) {
         if identifier == handwritingDownloadButtonTouchIdentifier {
+            return
+        }
+        if var pending = pendingHandwritingToggleTouch, pending.identifier == identifier {
+            guard let padView = handwritingPadView, !padView.isHidden else {
+                pendingHandwritingToggleTouch = nil
+                return
+            }
+            var movedBeyondSlop = false
+            for pt in points {
+                let local = convert(pt, to: padView)
+                pending.bufferedLocalPoints.append(local)
+                if !movedBeyondSlop {
+                    let dist = hypot(local.x - pending.downLocalPoint.x, local.y - pending.downLocalPoint.y)
+                    if dist > KeyTaoHandwritingTallPadSizing.toggleTouchSlop {
+                        movedBeyondSlop = true
+                    }
+                }
+            }
+            if movedBeyondSlop {
+                pendingHandwritingToggleTouch = nil
+                _ = startHandwritingStroke(identifier: identifier, localPoints: pending.bufferedLocalPoints, in: padView)
+            } else {
+                pendingHandwritingToggleTouch = pending
+            }
             return
         }
         guard identifier == handwritingTouchIdentifier,
@@ -16223,6 +16565,23 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
             if let padView = handwritingPadView,
                padView.containsDownloadButton(at: convert(point, to: padView)) {
                 delegate?.keyboardViewDidTapHandwritingDownloadButton(self)
+            }
+            return
+        }
+        if let pending = pendingHandwritingToggleTouch, pending.identifier == identifier {
+            pendingHandwritingToggleTouch = nil
+            guard let padView = handwritingPadView, !padView.isHidden else { return }
+            let localPoint = convert(point, to: padView)
+            let dist = hypot(localPoint.x - pending.downLocalPoint.x, localPoint.y - pending.downLocalPoint.y)
+            if dist > KeyTaoHandwritingTallPadSizing.toggleTouchSlop {
+                var allPoints = pending.bufferedLocalPoints
+                allPoints.append(localPoint)
+                if startHandwritingStroke(identifier: identifier, localPoints: allPoints, in: padView) {
+                    handleHandwritingTouchEnded(identifier: identifier, point: point)
+                }
+            } else if padView.isToggleButtonInteractive && !hasAnyActiveTouch {
+                performSelectionFeedback()
+                delegate?.keyboardViewDidTapHandwritingTallToggle(self)
             }
             return
         }
@@ -16266,6 +16625,10 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
     private func handleHandwritingTouchCancelled(identifier: ObjectIdentifier) {
         if identifier == handwritingDownloadButtonTouchIdentifier {
             handwritingDownloadButtonTouchIdentifier = nil
+            return
+        }
+        if pendingHandwritingToggleTouch?.identifier == identifier {
+            pendingHandwritingToggleTouch = nil
             return
         }
         guard identifier == handwritingTouchIdentifier else {

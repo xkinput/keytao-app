@@ -27,6 +27,7 @@ final class KeyTaoIOSHandwritingPadView: UIView {
         let fnBackground: UIColor
         let fnBorder: UIColor
         let accent: UIColor
+        let toggleAccent: UIColor
         let onAccent: UIColor
         let downloadingTrack: UIColor
         let downloadingFill: UIColor
@@ -40,9 +41,15 @@ final class KeyTaoIOSHandwritingPadView: UIView {
     // MARK: - Callbacks
 
     var onDownloadButtonTapped: (() -> Void)?
+    var onInkPresenceChanged: ((Bool) -> Void)?
 
     // MARK: - Ink Vector Layers (Zero Bitmaps)
 
+    static let toggleHitSize: CGFloat = 44.0
+    static let toggleEdgeInset: CGFloat = 4.0
+    static let toggleIconSize: CGFloat = 22.0
+
+    private let toggleIconLayer = CAShapeLayer()
     private let committedInkLayer = CAShapeLayer()
     private let activeInkLayer = CAShapeLayer()
     private var committedStrokePaths: [CGPath] = []
@@ -50,6 +57,9 @@ final class KeyTaoIOSHandwritingPadView: UIView {
     private var activeStrokePath = CGMutablePath()
     private var activeStrokePoints: [CGPoint] = []
     private var currentStrokeWidth: CGFloat = 6.0
+    private var toggleButtonAvailable: Bool = false
+    private var isTallMode: Bool = false
+    private var lastReportedHasInk: Bool = false
 
     // MARK: - Download Block Views & Layers
 
@@ -90,8 +100,10 @@ final class KeyTaoIOSHandwritingPadView: UIView {
         // routed cleanly through `hitTestDownloadButton(at:)`.
         isUserInteractionEnabled = false
 
+        configureToggleIconLayer(toggleIconLayer)
         configureInkLayer(committedInkLayer)
         configureInkLayer(activeInkLayer)
+        layer.addSublayer(toggleIconLayer)
         layer.addSublayer(committedInkLayer)
         layer.addSublayer(activeInkLayer)
 
@@ -163,6 +175,24 @@ final class KeyTaoIOSHandwritingPadView: UIView {
         }
     }
 
+    private func configureToggleIconLayer(_ shape: CAShapeLayer) {
+        shape.fillColor = nil
+        shape.lineCap = .round
+        shape.lineJoin = .round
+        shape.lineWidth = 1.9 * (Self.toggleIconSize / 24.0)
+        shape.isHidden = true
+        shape.opacity = 1.0
+        shape.actions = [
+            "path": NSNull(),
+            "position": NSNull(),
+            "bounds": NSNull(),
+            "lineWidth": NSNull(),
+            "strokeColor": NSNull(),
+            "hidden": NSNull(),
+            "opacity": NSNull(),
+        ]
+    }
+
     private func configureInkLayer(_ shape: CAShapeLayer) {
         shape.fillColor = nil
         shape.lineCap = .round
@@ -185,12 +215,13 @@ final class KeyTaoIOSHandwritingPadView: UIView {
         CATransaction.setDisableActions(true)
         committedInkLayer.frame = bounds
         activeInkLayer.frame = bounds
-        let nextWidth = Self.strokeWidth(forPadHeight: bounds.height)
+        let nextWidth = Self.strokeWidth(forPadSize: bounds.size)
         if abs(nextWidth - currentStrokeWidth) > 0.01 {
             currentStrokeWidth = nextWidth
             committedInkLayer.lineWidth = nextWidth
             activeInkLayer.lineWidth = nextWidth
         }
+        layoutToggleIconLayer(animatedOpacity: false)
         CATransaction.commit()
         layoutDownloadBlock(animateProgress: false)
     }
@@ -198,6 +229,12 @@ final class KeyTaoIOSHandwritingPadView: UIView {
     static func strokeWidth(forPadHeight height: CGFloat) -> CGFloat {
         guard height > 0 else { return 6.0 }
         return max(2.0, 6.0 * (height / 176.0))
+    }
+
+    static func strokeWidth(forPadSize size: CGSize) -> CGFloat {
+        guard size.height > 0 else { return 6.0 }
+        let effectiveHeight = size.width > 0 ? min(size.height, size.width * 0.7) : size.height
+        return max(2.0, min(7.5, 6.0 * (effectiveHeight / 176.0)))
     }
 
     // MARK: - Theme & Palette
@@ -308,7 +345,8 @@ final class KeyTaoIOSHandwritingPadView: UIView {
             fallbackForeground: inkRgba,
             minRatio: 3.0
         )
-        var accentRgba = KeyTaoColorMath.compositeOver(accentRaw, background: padBase)
+        let toggleAccentRgba = KeyTaoColorMath.compositeOver(accentRaw, background: padBase)
+        var accentRgba = toggleAccentRgba
 
         let white = KeyTaoRgba(red: 255, green: 255, blue: 255, alpha: 255)
         let darkInk = KeyTaoRgba(red: 16, green: 33, blue: 60, alpha: 255)
@@ -428,6 +466,7 @@ final class KeyTaoIOSHandwritingPadView: UIView {
             fnBackground: fnBgRgba.uiColor,
             fnBorder: fnBorderRgba.uiColor,
             accent: accentRgba.uiColor,
+            toggleAccent: toggleAccentRgba.uiColor,
             onAccent: onAccentRgba.uiColor,
             downloadingTrack: trackRgba.uiColor,
             downloadingFill: fillRgba.uiColor,
@@ -464,6 +503,7 @@ final class KeyTaoIOSHandwritingPadView: UIView {
         CATransaction.setDisableActions(true)
         committedInkLayer.strokeColor = next.ink.cgColor
         activeInkLayer.strokeColor = next.ink.cgColor
+        toggleIconLayer.strokeColor = next.toggleAccent.cgColor
         CATransaction.commit()
 
         cellsView.applyColors(
@@ -491,6 +531,7 @@ final class KeyTaoIOSHandwritingPadView: UIView {
         CATransaction.setDisableActions(true)
         activeInkLayer.path = activeStrokePath
         CATransaction.commit()
+        notifyInkPresenceIfChanged(animatedOpacity: true)
     }
 
     func appendStrokePoints(_ points: [CGPoint]) {
@@ -547,6 +588,7 @@ final class KeyTaoIOSHandwritingPadView: UIView {
         committedInkLayer.path = committedCombinedPath
         activeInkLayer.path = nil
         CATransaction.commit()
+        notifyInkPresenceIfChanged(animatedOpacity: true)
     }
 
     func finishActiveStroke() {
@@ -561,6 +603,7 @@ final class KeyTaoIOSHandwritingPadView: UIView {
         CATransaction.setDisableActions(true)
         activeInkLayer.path = nil
         CATransaction.commit()
+        notifyInkPresenceIfChanged(animatedOpacity: true)
     }
 
     func popLastCommittedStroke() {
@@ -575,6 +618,7 @@ final class KeyTaoIOSHandwritingPadView: UIView {
         CATransaction.setDisableActions(true)
         committedInkLayer.path = committedStrokePaths.isEmpty ? nil : committedCombinedPath
         CATransaction.commit()
+        notifyInkPresenceIfChanged(animatedOpacity: true)
     }
 
     func clearAllStrokes() {
@@ -587,6 +631,7 @@ final class KeyTaoIOSHandwritingPadView: UIView {
         activeInkLayer.path = nil
         committedInkLayer.path = nil
         CATransaction.commit()
+        notifyInkPresenceIfChanged(animatedOpacity: true)
     }
 
     /// Directly loads strokes for screenshot/rendering harnesses without going through touches.
@@ -601,10 +646,111 @@ final class KeyTaoIOSHandwritingPadView: UIView {
         }
     }
 
+    var hasInk: Bool { !committedStrokePaths.isEmpty || !activeStrokePoints.isEmpty }
     var committedStrokeCountForTesting: Int { committedStrokePaths.count }
     var hasActiveStrokeForTesting: Bool { !activeStrokePoints.isEmpty }
     var isDownloadButtonIconHiddenForTesting: Bool { buttonIconLabel.isHidden }
     var buttonTitleFontPointSizeForTesting: CGFloat { buttonTitleLabel.font?.pointSize ?? 0 }
+    var isToggleButtonVisibleForTesting: Bool { !toggleIconLayer.isHidden }
+    var isToggleButtonInteractiveForTesting: Bool { isToggleButtonInteractive }
+    var toggleIconOpacityForTesting: Float { toggleIconLayer.opacity }
+    var toggleButtonHitRectForTesting: CGRect { toggleButtonHitRect }
+    var toggleIconFrameForTesting: CGRect { toggleIconLayer.frame }
+    var hasInkForTesting: Bool { hasInk }
+
+    // MARK: - Tall Mode Toggle Button (Corner Vector Icon)
+
+    var toggleButtonHitRect: CGRect {
+        CGRect(
+            x: bounds.width - Self.toggleEdgeInset - Self.toggleHitSize,
+            y: bounds.height - Self.toggleEdgeInset - Self.toggleHitSize,
+            width: Self.toggleHitSize,
+            height: Self.toggleHitSize
+        )
+    }
+
+    var isToggleButtonVisible: Bool {
+        guard toggleButtonAvailable,
+              case .ready = currentState,
+              bounds.width >= KeyTaoHandwritingTallPadSizing.minPadWidth,
+              bounds.height >= KeyTaoHandwritingTallPadSizing.minPadHeight else {
+            return false
+        }
+        return true
+    }
+
+    var isToggleButtonInteractive: Bool {
+        isToggleButtonVisible && !hasInk
+    }
+
+    var toggleButtonAccessibilityLabel: String {
+        isTallMode ? "回到键盘区" : "全屏手写"
+    }
+
+    func updateToggleButton(available: Bool, isTall: Bool) {
+        let changed = (toggleButtonAvailable != available) || (isTallMode != isTall)
+        toggleButtonAvailable = available
+        isTallMode = isTall
+        if changed || toggleIconLayer.path == nil {
+            layoutToggleIconLayer(animatedOpacity: false)
+        }
+    }
+
+    func containsToggleButton(at localPoint: CGPoint) -> Bool {
+        isToggleButtonInteractive && toggleButtonHitRect.contains(localPoint)
+    }
+
+    func visibleToggleButtonFrame() -> CGRect? {
+        isToggleButtonInteractive ? toggleButtonHitRect : nil
+    }
+
+    private func notifyInkPresenceIfChanged(animatedOpacity: Bool) {
+        let nowHasInk = hasInk
+        guard nowHasInk != lastReportedHasInk else { return }
+        lastReportedHasInk = nowHasInk
+        layoutToggleIconLayer(animatedOpacity: animatedOpacity)
+        onInkPresenceChanged?(nowHasInk)
+    }
+
+    private func layoutToggleIconLayer(animatedOpacity: Bool) {
+        let visible = isToggleButtonVisible
+        let targetOpacity: Float = hasInk ? 0.30 : 1.0
+        let hit = toggleButtonHitRect
+        let iconSide = Self.toggleIconSize
+        let iconFrame = CGRect(
+            x: (hit.midX - iconSide * 0.5).rounded(),
+            y: (hit.midY - iconSide * 0.5).rounded(),
+            width: iconSide,
+            height: iconSide
+        )
+        let path = isTallMode
+            ? KeyTaoTablerIcons.arrowsDiagonalMinimize2Path(size: iconSide)
+            : KeyTaoTablerIcons.arrowsDiagonalPath(size: iconSide)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        toggleIconLayer.isHidden = !visible
+        toggleIconLayer.frame = iconFrame
+        toggleIconLayer.path = path
+        if let palette {
+            toggleIconLayer.strokeColor = palette.toggleAccent.cgColor
+        } else {
+            toggleIconLayer.strokeColor = UIColor.systemBlue.cgColor
+        }
+        CATransaction.commit()
+
+        if visible && animatedOpacity && !UIAccessibility.isReduceMotionEnabled && abs(toggleIconLayer.opacity - targetOpacity) > 0.001 {
+            let anim = CABasicAnimation(keyPath: "opacity")
+            anim.fromValue = toggleIconLayer.presentation()?.opacity ?? toggleIconLayer.opacity
+            anim.toValue = targetOpacity
+            anim.duration = 0.15
+            anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            toggleIconLayer.add(anim, forKey: "toggleInkOpacity")
+        } else {
+            toggleIconLayer.removeAnimation(forKey: "toggleInkOpacity")
+        }
+        toggleIconLayer.opacity = targetOpacity
+    }
 
     private func clampToBounds(_ p: CGPoint) -> CGPoint {
         guard bounds.width > 0, bounds.height > 0 else { return .zero }
@@ -673,6 +819,7 @@ final class KeyTaoIOSHandwritingPadView: UIView {
             downloadContainerView.alpha = 1
             downloadContainerView.transform = .identity
         }
+        layoutToggleIconLayer(animatedOpacity: false)
     }
 
     /// Returns true if `point` (in this pad view's local coordinates) hits the visible download button.
