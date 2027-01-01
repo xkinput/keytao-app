@@ -56,6 +56,8 @@ pub struct SessionState {
     pub stroke_count: u32,
     pub replaceable: bool,
     pub waiting_key_commit: bool,
+    #[serde(default)]
+    pub recognition_pending: bool,
     pub selected_index: usize,
     pub candidates: Vec<Candidate>,
 }
@@ -103,6 +105,7 @@ impl SessionResponse {
                 stroke_count: 0,
                 replaceable: false,
                 waiting_key_commit: false,
+                recognition_pending: false,
                 selected_index: 0,
                 candidates: Vec::new(),
             },
@@ -188,6 +191,7 @@ impl Session {
             stroke_count: self.stroke_count,
             replaceable: self.phase == SessionPhase::Replaceable,
             waiting_key_commit: self.waiting_key_commit,
+            recognition_pending: self.recognition_pending,
             selected_index: self.selected_index,
             candidates: self.candidates.clone(),
         }
@@ -1377,5 +1381,48 @@ mod tests {
         let bare = r#"[{"text":"谢","score":0.95}]"#;
         assert_eq!(parse_candidates_json(wrapped).unwrap().len(), 1);
         assert_eq!(parse_candidates_json(bare).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn session_state_exposes_recognition_pending_and_defaults_false_on_legacy_json() {
+        let _guard = crate::test_generation_shared();
+        let mut s = Session::new();
+        assert!(!s.snapshot().recognition_pending);
+
+        let down = s.stroke_down();
+        assert!(!down.state.recognition_pending);
+
+        let up1 = s.stroke_up();
+        assert!(up1.state.recognition_pending);
+        let up1_json = serde_json::to_string(&up1).unwrap();
+        assert!(up1_json.contains(r#""recognitionPending":true"#));
+
+        let res1 = s.recognition_result(up1.state.generation, vec![c("一", 0.95)], 0);
+        assert!(!res1.state.recognition_pending);
+        let res1_json = serde_json::to_string(&res1).unwrap();
+        assert!(res1_json.contains(r#""recognitionPending":false"#));
+
+        // Stroke 2 starts -> finger lifts -> recognition_pending is true again while stroke 1 candidates stay.
+        assert!(!s.stroke_down().state.recognition_pending);
+        let up2 = s.stroke_up();
+        assert!(up2.state.recognition_pending);
+        assert_eq!(up2.state.candidates.len(), 1);
+
+        // Stroke 3 starts then cancels while stroke 2 recognition was pending -> restored as pending.
+        assert!(!s.stroke_down().state.recognition_pending);
+        let cancelled = s.stroke_cancel();
+        assert!(cancelled.state.recognition_pending);
+        assert!(cancelled.need_recognize);
+
+        // Backspace to 1 remaining stroke triggers re-recognition -> recognition_pending is true.
+        let bs1 = s.backspace();
+        assert!(bs1.state.recognition_pending);
+        let bs2 = s.backspace();
+        assert!(!bs2.state.recognition_pending);
+
+        // Legacy JSON without recognitionPending deserializes cleanly as false.
+        let legacy = r#"{"phase":"composing","generation":5,"strokeCount":1,"replaceable":false,"waitingKeyCommit":false,"selectedIndex":0,"candidates":[]}"#;
+        let parsed: SessionState = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.recognition_pending);
     }
 }

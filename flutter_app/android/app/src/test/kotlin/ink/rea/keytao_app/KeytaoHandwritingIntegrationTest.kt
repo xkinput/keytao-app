@@ -57,6 +57,7 @@ class KeytaoHandwritingIntegrationTest {
                 .put("strokeCount", strokeCount)
                 .put("replaceable", phase == "replaceable")
                 .put("waitingKeyCommit", waitingKeyCommit)
+                .put("recognitionPending", recognitionPending)
                 .put("selectedIndex", selectedIndex)
                 .put("candidates", arr)
             return JSONObject()

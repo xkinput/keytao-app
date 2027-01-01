@@ -270,6 +270,9 @@ data class KeytaoAndroidImeConfig(
     val effectiveKeyboardHeightDp: Float
         get() = keyboardHeightDp * numberRowHeightFactor * keyboardHeightScaleFactor
 
+    val hasHandwritingLayout: Boolean =
+        rows.any { row -> row.any { it.action.type == KeyCommandTypes.HANDWRITING } }
+
     private val numberRowHeightFactor: Float
         get() = if (numberRowEnabled && numberRowMode == "auto" && rows.isNotEmpty()) {
             (rows.size + 1f) / rows.size

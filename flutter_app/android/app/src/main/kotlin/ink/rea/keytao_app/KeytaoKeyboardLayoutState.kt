@@ -33,6 +33,7 @@ internal data class ImeWindowInsetsPlan(
     val visibleTopInsets: Int,
     val requestInsetsAfterLayout: Boolean,
     val useEmptyTouchableRegion: Boolean,
+    val useFullWindowTouchableRegion: Boolean = false,
 )
 
 /**
@@ -41,6 +42,11 @@ internal data class ImeWindowInsetsPlan(
  * Before the host and keyboard finish their first layout pass, fall back to the
  * window height and an empty touchable region so the initial frame neither shrinks
  * the underlying app to zero height nor intercepts touches above the keyboard.
+ *
+ * When [handwritingOverlayVisible] is true, content/visible top stays at the top
+ * edge of the bottom bar (leaving the app above it visible and positioned cleanly,
+ * including Huawei Multi-Window), while the touchable region expands to the whole
+ * window strictly for as long as the writing layer is visible.
  */
 internal fun resolveImeWindowInsets(
     mode: KeyboardLayoutMode,
@@ -50,6 +56,7 @@ internal fun resolveImeWindowInsets(
     keyboardTop: Int,
     hostWindowY: Int,
     decorHeight: Int,
+    handwritingOverlayVisible: Boolean = false,
 ): ImeWindowInsetsPlan {
     if (hostWidth <= 0 || hostHeight <= 0 || !hasLaidOutKeyboard) {
         val fallbackTop = (if (decorHeight > 0) decorHeight else hostHeight).coerceAtLeast(0)
@@ -58,16 +65,19 @@ internal fun resolveImeWindowInsets(
             visibleTopInsets = fallbackTop,
             requestInsetsAfterLayout = true,
             useEmptyTouchableRegion = true,
+            useFullWindowTouchableRegion = false,
         )
     }
+    val effectiveMode = if (handwritingOverlayVisible) KeyboardLayoutMode.FULL else mode
     // Floating mode has always left the editor at full height.
-    val keyboardInset = if (mode == KeyboardLayoutMode.FLOATING) hostHeight else keyboardTop
+    val keyboardInset = if (effectiveMode == KeyboardLayoutMode.FLOATING) hostHeight else keyboardTop
     val topInset = (hostWindowY + keyboardInset).coerceAtLeast(0)
     return ImeWindowInsetsPlan(
         contentTopInsets = topInset,
         visibleTopInsets = topInset,
         requestInsetsAfterLayout = false,
         useEmptyTouchableRegion = false,
+        useFullWindowTouchableRegion = handwritingOverlayVisible,
     )
 }
 
@@ -280,6 +290,13 @@ class KeytaoKeyboardLayoutStateStore(context: Context) {
         flushBottom = false
     }
 
+    /** Device-local preference for full-screen handwriting (default: keyboard area). */
+    var handwritingFullScreen: Boolean
+        get() = preferences.getBoolean(KEY_HANDWRITING_FULL_SCREEN, false)
+        set(enabled) {
+            preferences.edit().putBoolean(KEY_HANDWRITING_FULL_SCREEN, enabled).apply()
+        }
+
     fun load(isLandscape: Boolean, fallback: FloatingKeyboardProfile): KeyboardLayoutState {
         val prefix = orientationPrefix(isLandscape)
         val fallbackMode = if (fallback.enabled) KeyboardLayoutMode.FLOATING else KeyboardLayoutMode.FULL
@@ -345,5 +362,6 @@ class KeytaoKeyboardLayoutStateStore(context: Context) {
 
     companion object {
         private const val PREFERENCES_NAME = "keytao_floating_keyboard"
+        private const val KEY_HANDWRITING_FULL_SCREEN = "handwriting_full_screen"
     }
 }

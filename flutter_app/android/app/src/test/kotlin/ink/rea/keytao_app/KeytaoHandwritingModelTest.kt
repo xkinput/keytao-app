@@ -20,7 +20,7 @@ class KeytaoHandwritingModelTest {
      * Faithful JVM mirror of `crates/keytao-handwriting/src/session.rs` for testing
      * `KeytaoHandwritingController` end-to-end without loading the Android `.so`.
      */
-    private class FakeHandwritingNative : KeytaoHandwritingNative {
+    internal class FakeHandwritingNative : KeytaoHandwritingNative {
         private data class PreStroke(
             val phase: String,
             val candidates: List<HandwritingCandidate>,
@@ -91,6 +91,7 @@ class KeytaoHandwritingModelTest {
                 .put("strokeCount", s.strokeCount)
                 .put("replaceable", s.phase == "replaceable")
                 .put("waitingKeyCommit", s.waitingKeyCommit)
+                .put("recognitionPending", s.recognitionPending)
                 .put("selectedIndex", s.selectedIndex)
                 .put("candidates", candsArr)
             val root = JSONObject()
@@ -1337,5 +1338,23 @@ class KeytaoHandwritingModelTest {
         }
         assertTrue("random stress exercised keys", observedKeyOrder.size > 100)
         assertTrue("random stress exercised commits", host.log.any { it.startsWith("commit:") })
+    }
+
+    @Test
+    fun sessionResponseParsesRecognitionPendingAndDefaultsFalseForOlderNativeLibrary() {
+        val withPending = HandwritingSessionResponse.fromJson(
+            """{"effect":"none","state":{"phase":"composing","generation":7,"strokeCount":2,"replaceable":false,"waitingKeyCommit":false,"recognitionPending":true,"selectedIndex":0,"candidates":[{"text":"一","score":0.95}]}}""",
+        )
+        assertTrue(withPending.state.recognitionPending)
+        assertEquals(HandwritingSessionPhase.COMPOSING, withPending.state.phase)
+        assertEquals(2, withPending.state.strokeCount)
+
+        val legacyWithoutField = HandwritingSessionResponse.fromJson(
+            """{"effect":"none","state":{"phase":"composing","generation":7,"strokeCount":2,"replaceable":false,"waitingKeyCommit":false,"selectedIndex":0,"candidates":[{"text":"一","score":0.95}]}}""",
+        )
+        assertFalse(
+            "older native library omitting recognitionPending must read as false",
+            legacyWithoutField.state.recognitionPending,
+        )
     }
 }

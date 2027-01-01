@@ -27,6 +27,7 @@ internal data class HandwritingPadColors(
     val buttonRunFill: KeytaoRgba,
     val buttonRunText: KeytaoRgba,
     val buttonRunCancel: KeytaoRgba,
+    val toggleAccent: KeytaoRgba = ink,
 )
 
 private fun KeytaoRgba.toArgbInt(): Int = Color.argb(alpha, red, green, blue)
@@ -270,6 +271,13 @@ internal fun resolveHandwritingPadColors(
         }
     }
 
+    val toggleAccent = KeytaoColorMath.readableAccent(
+        candidates = listOf(accentColor, accentOpaque),
+        over = padEffective,
+        fallbackForeground = ink,
+        minRatio = 3.0,
+    )
+
     return HandwritingPadColors(
         padBackground = keyBackground,
         padBorder = padBorder,
@@ -283,6 +291,7 @@ internal fun resolveHandwritingPadColors(
         buttonRunFill = buttonRunFill,
         buttonRunText = buttonRunText,
         buttonRunCancel = buttonRunCancel,
+        toggleAccent = toggleAccent,
     )
 }
 
@@ -410,8 +419,20 @@ internal class HandwritingStrokeBuffer(
     private var dotXs = completedDotXs
     private var dotYs = FloatArray(32)
     private var isDotStroke = BooleanArray(32)
+    private var strokeMinX = FloatArray(32)
+    private var strokeMinY = FloatArray(32)
+    private var strokeMaxX = FloatArray(32)
+    private var strokeMaxY = FloatArray(32)
+    private var activeMinX = 0f
+    private var activeMinY = 0f
+    private var activeMaxX = 0f
+    private var activeMaxY = 0f
+    private val clipRect = android.graphics.Rect()
     private val recycledPaths = ArrayList<Path>(16)
     private var activePath: Path? = if (buildPaths) Path() else null
+
+    var completedVersion: Int = 0
+        private set
 
     var dirtyLeft = 0f
         private set
@@ -471,9 +492,19 @@ internal class HandwritingStrokeBuffer(
         dotXs = dotXs.copyOf(next)
         dotYs = dotYs.copyOf(next)
         isDotStroke = isDotStroke.copyOf(next)
+        strokeMinX = strokeMinX.copyOf(next)
+        strokeMinY = strokeMinY.copyOf(next)
+        strokeMaxX = strokeMaxX.copyOf(next)
+        strokeMaxY = strokeMaxY.copyOf(next)
     }
 
-    fun beginStroke(rawX: Float, rawY: Float, padWidth: Float, padHeight: Float) {
+    fun beginStroke(
+        rawX: Float,
+        rawY: Float,
+        padWidth: Float,
+        padHeight: Float,
+        visualStrokeWidthPx: Float = -1f,
+    ) {
         val x = rawX.coerceIn(0f, padWidth.coerceAtLeast(0f))
         val y = rawY.coerceIn(0f, padHeight.coerceAtLeast(0f))
         if (activeStartPoint >= 0) {
@@ -489,16 +520,27 @@ internal class HandwritingStrokeBuffer(
         activePrevY = y
         activeMidX = x
         activeMidY = y
+        activeMinX = x
+        activeMinY = y
+        activeMaxX = x
+        activeMaxY = y
         if (buildPaths) {
             val path = activePath ?: Path().also { activePath = it }
             path.rewind()
             path.moveTo(x, y)
         }
-        val expand = strokeWidthForHeight(padHeight) * 0.75f + 2f
+        val strokeW = if (visualStrokeWidthPx > 0f) visualStrokeWidthPx else strokeWidthForHeight(padHeight)
+        val expand = strokeW * 0.75f + 2f
         includeDirty(x, y, expand)
     }
 
-    fun appendPoint(rawX: Float, rawY: Float, padWidth: Float, padHeight: Float): Boolean {
+    fun appendPoint(
+        rawX: Float,
+        rawY: Float,
+        padWidth: Float,
+        padHeight: Float,
+        visualStrokeWidthPx: Float = -1f,
+    ): Boolean {
         if (activeStartPoint < 0) return false
         val x = rawX.coerceIn(0f, padWidth.coerceAtLeast(0f))
         val y = rawY.coerceIn(0f, padHeight.coerceAtLeast(0f))
@@ -514,7 +556,8 @@ internal class HandwritingStrokeBuffer(
 
         val nextMidX = (activePrevX + x) * 0.5f
         val nextMidY = (activePrevY + y) * 0.5f
-        val expand = strokeWidthForHeight(padHeight) * 0.75f + 2f
+        val strokeW = if (visualStrokeWidthPx > 0f) visualStrokeWidthPx else strokeWidthForHeight(padHeight)
+        val expand = strokeW * 0.75f + 2f
         includeDirty(activeMidX, activeMidY, expand)
         includeDirty(activePrevX, activePrevY, expand)
         includeDirty(nextMidX, nextMidY, expand)
@@ -534,10 +577,14 @@ internal class HandwritingStrokeBuffer(
         activePrevY = y
         activeMidX = nextMidX
         activeMidY = nextMidY
+        if (x < activeMinX) activeMinX = x
+        if (y < activeMinY) activeMinY = y
+        if (x > activeMaxX) activeMaxX = x
+        if (y > activeMaxY) activeMaxY = y
         return true
     }
 
-    fun finishActiveStroke(padHeight: Float): Boolean {
+    fun finishActiveStroke(padHeight: Float, visualStrokeWidthPx: Float = -1f): Boolean {
         if (activeStartPoint < 0 || activePoints <= 0) {
             activeStartPoint = -1
             activePoints = 0
@@ -549,6 +596,10 @@ internal class HandwritingStrokeBuffer(
         isDotStroke[completedCount] = isDot
         dotXs[completedCount] = activePrevX
         dotYs[completedCount] = activePrevY
+        strokeMinX[completedCount] = activeMinX
+        strokeMinY[completedCount] = activeMinY
+        strokeMaxX[completedCount] = activeMaxX
+        strokeMaxY[completedCount] = activeMaxY
         if (buildPaths) {
             val finishedPath = activePath ?: Path()
             if (!isDot) {
@@ -561,10 +612,12 @@ internal class HandwritingStrokeBuffer(
                 Path()
             }
         }
-        val expand = strokeWidthForHeight(padHeight) * 0.75f + 2f
+        val strokeW = if (visualStrokeWidthPx > 0f) visualStrokeWidthPx else strokeWidthForHeight(padHeight)
+        val expand = strokeW * 0.75f + 2f
         includeDirty(activeMidX, activeMidY, expand)
         includeDirty(activePrevX, activePrevY, expand)
         completedCount += 1
+        completedVersion += 1
         activeStartPoint = -1
         activePoints = 0
         return true
@@ -583,6 +636,7 @@ internal class HandwritingStrokeBuffer(
         discardActiveStroke()
         if (completedCount <= 0) return false
         completedCount -= 1
+        completedVersion += 1
         val removedPoints = strokeLengths[completedCount]
         totalPoints = (totalPoints - removedPoints).coerceAtLeast(0)
         if (buildPaths && completedPaths.isNotEmpty()) {
@@ -596,6 +650,7 @@ internal class HandwritingStrokeBuffer(
     fun clear() {
         totalPoints = 0
         completedCount = 0
+        completedVersion += 1
         activeStartPoint = -1
         activePoints = 0
         hasDirty = false
@@ -619,29 +674,65 @@ internal class HandwritingStrokeBuffer(
         return HandwritingStrokeSnapshot(pts, lens, areaWidth, areaHeight)
     }
 
-    fun drawStrokes(canvas: Canvas, padLeft: Float, padTop: Float, inkPaint: Paint) {
-        if (!buildPaths || isEmpty) return
+    fun drawCompletedStrokes(canvas: Canvas, padLeft: Float, padTop: Float, inkPaint: Paint) {
+        if (!buildPaths || completedCount <= 0) return
+        val hasClip = canvas.getClipBounds(clipRect)
+        val margin = inkPaint.strokeWidth * 0.5f + 2f
+        val clipL = clipRect.left - padLeft - margin
+        val clipT = clipRect.top - padTop - margin
+        val clipR = clipRect.right - padLeft + margin
+        val clipB = clipRect.bottom - padTop + margin
         val save = canvas.save()
         canvas.translate(padLeft, padTop)
         for (i in 0 until completedCount) {
+            if (hasClip && (
+                    strokeMaxX[i] < clipL ||
+                    strokeMinX[i] > clipR ||
+                    strokeMaxY[i] < clipT ||
+                    strokeMinY[i] > clipB
+                )
+            ) {
+                continue
+            }
             if (isDotStroke[i]) {
                 canvas.drawPoint(dotXs[i], dotYs[i], inkPaint)
             } else if (i < completedPaths.size) {
                 canvas.drawPath(completedPaths[i], inkPaint)
             }
         }
-        if (activeStartPoint >= 0 && activePoints > 0) {
-            if (activePoints == 1) {
-                canvas.drawPoint(activePrevX, activePrevY, inkPaint)
-            } else {
-                activePath?.let { path ->
-                    canvas.drawPath(path, inkPaint)
-                    // Draw final segment from last midpoint to current finger tip without mutating path
-                    canvas.drawLine(activeMidX, activeMidY, activePrevX, activePrevY, inkPaint)
-                }
+        canvas.restoreToCount(save)
+    }
+
+    fun drawActiveStroke(canvas: Canvas, padLeft: Float, padTop: Float, inkPaint: Paint) {
+        if (!buildPaths || activeStartPoint < 0 || activePoints <= 0) return
+        if (canvas.getClipBounds(clipRect)) {
+            val margin = inkPaint.strokeWidth * 0.5f + 2f
+            if (activeMaxX < clipRect.left - padLeft - margin ||
+                activeMinX > clipRect.right - padLeft + margin ||
+                activeMaxY < clipRect.top - padTop - margin ||
+                activeMinY > clipRect.bottom - padTop + margin
+            ) {
+                return
+            }
+        }
+        val save = canvas.save()
+        canvas.translate(padLeft, padTop)
+        if (activePoints == 1) {
+            canvas.drawPoint(activePrevX, activePrevY, inkPaint)
+        } else {
+            activePath?.let { path ->
+                canvas.drawPath(path, inkPaint)
+                // Draw final segment from last midpoint to current finger tip without mutating path
+                canvas.drawLine(activeMidX, activeMidY, activePrevX, activePrevY, inkPaint)
             }
         }
         canvas.restoreToCount(save)
+    }
+
+    fun drawStrokes(canvas: Canvas, padLeft: Float, padTop: Float, inkPaint: Paint) {
+        if (!buildPaths || isEmpty) return
+        drawCompletedStrokes(canvas, padLeft, padTop, inkPaint)
+        drawActiveStroke(canvas, padLeft, padTop, inkPaint)
     }
 }
 
@@ -715,6 +806,7 @@ internal class KeytaoHandwritingPadRenderer {
         scaledDensity: Float,
         typeface: Typeface,
         iconTypeface: Typeface?,
+        toggleButtonRect: RectF? = null,
     ) {
         if (padRect.width() <= 1f || padRect.height() <= 1f) return
         val radius = cornerRadiusPx.coerceIn(0f, min(padRect.width(), padRect.height()) * 0.5f)
@@ -776,7 +868,29 @@ internal class KeytaoHandwritingPadRenderer {
             )
         }
 
-        // 3. User ink strokes (always on top, writable even during fade-out)
+        // 3. Corner toggle icon (only when model is ready and pad >= 120×100 dp; 30% alpha while ink is present)
+        if (uiState.modelState == HandwritingModelState.READY && toggleButtonRect != null) {
+            val iconAlpha = if (!strokeBuffer.isEmpty) 0.30f else (1f - blockAlpha).coerceIn(0f, 1f)
+            if (iconAlpha > 0.01f) {
+                val base = colors.toggleAccent
+                val argb = Color.argb(
+                    (255f * iconAlpha).roundToInt().coerceIn(0, 255),
+                    base.red,
+                    base.green,
+                    base.blue,
+                )
+                KeytaoTablerIcons.drawHandwritingToggleIcon(
+                    canvas = canvas,
+                    minimize = false,
+                    cx = toggleButtonRect.centerX(),
+                    cy = toggleButtonRect.centerY(),
+                    sizePx = HANDWRITING_TOGGLE_ICON_SIZE_DP * density,
+                    color = argb,
+                )
+            }
+        }
+
+        // 4. User ink strokes (always on top, writable even during fade-out and over the dimmed corner icon)
         if (!strokeBuffer.isEmpty) {
             inkPaint.color = colors.ink.toArgbInt()
             inkPaint.strokeWidth = strokeBuffer.strokeWidthForHeight(padRect.height())

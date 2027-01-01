@@ -188,6 +188,7 @@ internal data class HandwritingSessionState(
     val strokeCount: Int = 0,
     val replaceable: Boolean = false,
     val waitingKeyCommit: Boolean = false,
+    val recognitionPending: Boolean = false,
     val selectedIndex: Int = 0,
     val candidates: List<HandwritingCandidate> = emptyList(),
 )
@@ -223,6 +224,7 @@ internal data class HandwritingSessionResponse(
                         strokeCount = stateObj.optInt("strokeCount", 0).coerceAtLeast(0),
                         replaceable = stateObj.optBoolean("replaceable", false),
                         waitingKeyCommit = stateObj.optBoolean("waitingKeyCommit", false),
+                        recognitionPending = stateObj.optBoolean("recognitionPending", false),
                         selectedIndex = stateObj.optInt("selectedIndex", 0).coerceAtLeast(0),
                         candidates = HandwritingRecognizeResult.parseCandidates(stateObj.optJSONArray("candidates")),
                     )
@@ -427,7 +429,9 @@ internal interface KeytaoHandwritingHost<K> {
     fun finishActiveStrokeForWait()
     fun ignoreActivePointerUntilDown()
     fun snapshotStrokes(): HandwritingStrokeSnapshot?
+    fun writingSurfaceToken(): Int = 0
     fun replayPendingKey(key: K)
+    fun onPendingKeysDiscarded() {}
     fun scheduleSessionTimer(generation: Long, delayMs: Long)
     fun cancelSessionTimer()
     fun runRecognizeAsync(generation: Long, snapshot: HandwritingStrokeSnapshot, path: String)
@@ -475,6 +479,7 @@ internal class KeytaoHandwritingController<K>(
     private var pollScheduled = false
     private var lastStrokeLiftTimeMs: Long = 0L
     private var pendingUnknownRecognize: PendingUnknownRecognize? = null
+    private var pendingExpandCandidates: (() -> Unit)? = null
     private var destroyed = false
 
     var uiState: HandwritingUiState = HandwritingUiState()
@@ -482,6 +487,9 @@ internal class KeytaoHandwritingController<K>(
 
     val currentSessionState: HandwritingSessionState
         get() = sessionState
+
+    val hasPendingExpandCandidates: Boolean
+        get() = pendingExpandCandidates != null
 
     val hasActiveCandidates: Boolean
         get() = sessionState.candidates.isNotEmpty()
@@ -519,6 +527,7 @@ internal class KeytaoHandwritingController<K>(
                 ensureDownloadPollScheduled()
             }
         } else {
+            pendingExpandCandidates = null
             stopDownloadPoll()
         }
     }
@@ -594,6 +603,7 @@ internal class KeytaoHandwritingController<K>(
 
     fun onStrokeDown(x: Float, y: Float): Boolean {
         if (destroyed || !uiState.canWrite) return false
+        pendingExpandCandidates = null
         val handle = ensureSession()
         if (handle == 0L) return false
         if (uiState.modelState == HandwritingModelState.READY) {
@@ -601,9 +611,12 @@ internal class KeytaoHandwritingController<K>(
         } else if (uiState.modelState == HandwritingModelState.UNKNOWN) {
             requestModelStatusCheck()
         }
+        val surfaceToken = host.writingSurfaceToken()
         val resp = HandwritingSessionResponse.fromJson(native.sessionStrokeDown(handle))
-        applySessionResponse(resp, trigger = Trigger.STROKE_DOWN(x, y))
-        return padVisible && sessionState.phase == HandwritingSessionPhase.WRITING
+        applySessionResponse(resp, trigger = Trigger.STROKE_DOWN(x, y, surfaceToken))
+        return padVisible &&
+            sessionState.phase == HandwritingSessionPhase.WRITING &&
+            host.writingSurfaceToken() == surfaceToken
     }
 
     fun onStrokeUp() {
@@ -621,12 +634,16 @@ internal class KeytaoHandwritingController<K>(
         if (handle == 0L) return
         val resp = HandwritingSessionResponse.fromJson(native.sessionStrokeCancel(handle))
         applySessionResponse(resp, trigger = Trigger.OTHER)
+        if (!resp.stale && !destroyed) {
+            maybeCompletePendingExpandCandidates()
+        }
     }
 
     fun onSelectCandidate(index: Int): Boolean {
         if (destroyed) return false
         val handle = sessionHandle
         if (handle == 0L || index < 0 || index >= sessionState.candidates.size) return false
+        pendingExpandCandidates = null
         val resp = HandwritingSessionResponse.fromJson(native.sessionSelectCandidate(handle, index))
         applySessionResponse(resp, trigger = Trigger.OTHER)
         return true
@@ -637,7 +654,9 @@ internal class KeytaoHandwritingController<K>(
      * `false` when the host should delete text in the editor.
      */
     fun onBackspace(): Boolean {
-        if (destroyed || !hasSessionActivity) return false
+        if (destroyed) return false
+        pendingExpandCandidates = null
+        if (!hasSessionActivity) return false
         val handle = sessionHandle
         if (handle == 0L) return false
         val resp = HandwritingSessionResponse.fromJson(native.sessionBackspace(handle))
@@ -653,7 +672,9 @@ internal class KeytaoHandwritingController<K>(
      * execute the key immediately (any settled handwriting was already committed).
      */
     fun onBeforeKeyCommit(key: K): Boolean {
-        if (destroyed || !hasSessionActivity) return false
+        if (destroyed) return false
+        pendingExpandCandidates = null
+        if (!hasSessionActivity) return false
         val handle = sessionHandle
         if (handle == 0L) return false
         val wasWriting = sessionState.phase == HandwritingSessionPhase.WRITING
@@ -667,12 +688,53 @@ internal class KeytaoHandwritingController<K>(
         return resp.effect == HandwritingSessionEffect.WAIT
     }
 
+    fun cancelPendingExpandCandidates() {
+        pendingExpandCandidates = null
+    }
+
+    /**
+     * Handles tapping `∨` (expand candidates) in full-screen handwriting:
+     * "finish this character, then open".
+     *
+     * Returns `true` when the caller should NOT open the candidate panel yet
+     * (either armed to open after the running stroke/recognition finishes,
+     * cancelled by a second tap on `∨`, or blocked by another waiting key);
+     * returns `false` when the caller may open immediately.
+     */
+    fun onExpandCandidatesInFullScreen(openPanel: () -> Unit): Boolean {
+        if (destroyed) return false
+        if (pendingExpandCandidates != null) {
+            pendingExpandCandidates = null
+            return true
+        }
+        if (!hasActiveStrokesOrWait) return false
+        val state = sessionState
+        if (state.waitingKeyCommit) {
+            return true
+        }
+        if (state.phase == HandwritingSessionPhase.WRITING || state.recognitionPending) {
+            pendingExpandCandidates = openPanel
+            return true
+        }
+        if (state.phase == HandwritingSessionPhase.COMPOSING &&
+            state.strokeCount > 0 &&
+            state.candidates.isNotEmpty()
+        ) {
+            onTimerFired(state.generation)
+            return false
+        }
+        return false
+    }
+
     fun onTimerFired(generation: Long) {
         if (destroyed) return
         val handle = sessionHandle
         if (handle == 0L) return
         val resp = HandwritingSessionResponse.fromJson(native.sessionTimerFired(handle, generation))
         applySessionResponse(resp, trigger = Trigger.OTHER)
+        if (!resp.stale) {
+            pendingExpandCandidates = null
+        }
     }
 
     fun onRecognitionFinished(result: HandwritingRecognizeResult) {
@@ -686,6 +748,27 @@ internal class KeytaoHandwritingController<K>(
             native.sessionRecognitionResult(handle, result.generation, payload, elapsedMs),
         )
         applySessionResponse(resp, trigger = Trigger.OTHER)
+        if (!resp.stale && !destroyed) {
+            maybeCompletePendingExpandCandidates()
+        }
+    }
+
+    private fun maybeCompletePendingExpandCandidates() {
+        val openPanel = pendingExpandCandidates ?: return
+        if (sessionState.phase == HandwritingSessionPhase.WRITING || sessionState.recognitionPending) {
+            return
+        }
+        pendingExpandCandidates = null
+        if (sessionState.phase == HandwritingSessionPhase.COMPOSING &&
+            sessionState.strokeCount > 0 &&
+            !sessionState.waitingKeyCommit &&
+            sessionState.candidates.isNotEmpty()
+        ) {
+            onTimerFired(sessionState.generation)
+            if (!destroyed && sessionState.replaceable && sessionState.candidates.isNotEmpty()) {
+                openPanel()
+            }
+        }
     }
 
     fun onLoadFileFinished(path: String, loaded: Boolean) {
@@ -695,6 +778,7 @@ internal class KeytaoHandwritingController<K>(
         modelPath = null
         warmedUpPath = null
         pendingUnknownRecognize = null
+        pendingExpandCandidates = null
         val handle = sessionHandle
         if (handle != 0L && hasSessionActivity) {
             val resp = HandwritingSessionResponse.fromJson(native.sessionReset(handle))
@@ -798,6 +882,7 @@ internal class KeytaoHandwritingController<K>(
         host.cancelIdleUnload()
         pendingKeys.clear()
         pendingUnknownRecognize = null
+        pendingExpandCandidates = null
         warmedUpPath = null
         if (sessionHandle != 0L) {
             native.sessionDestroy(sessionHandle)
@@ -940,6 +1025,8 @@ internal class KeytaoHandwritingController<K>(
 
     private fun resetSession(discardPendingKeys: Boolean) {
         pendingUnknownRecognize = null
+        pendingExpandCandidates = null
+        val hadPendingKeys = discardPendingKeys && (pendingKeys.isNotEmpty() || sessionState.waitingKeyCommit)
         if (discardPendingKeys) {
             pendingKeys.clear()
         }
@@ -951,6 +1038,9 @@ internal class KeytaoHandwritingController<K>(
                 sessionState = HandwritingSessionState()
                 host.onCandidatesChanged(emptyList(), 0, false)
             }
+            if (hadPendingKeys && !destroyed) {
+                host.onPendingKeysDiscarded()
+            }
             return
         }
         val resp = HandwritingSessionResponse.fromJson(native.sessionReset(handle))
@@ -958,11 +1048,14 @@ internal class KeytaoHandwritingController<K>(
             resp,
             trigger = if (discardPendingKeys) Trigger.DISCARD_ON_RESET else Trigger.REPLAY_ON_RESET,
         )
+        if (hadPendingKeys && !destroyed) {
+            host.onPendingKeysDiscarded()
+        }
     }
 
     private sealed interface Trigger<out K> {
         data object OTHER : Trigger<Nothing>
-        data class STROKE_DOWN(val x: Float, val y: Float) : Trigger<Nothing>
+        data class STROKE_DOWN(val x: Float, val y: Float, val surfaceToken: Int) : Trigger<Nothing>
         data class BEFORE_KEY<K>(val key: K) : Trigger<K>
         data object DISCARD_ON_RESET : Trigger<Nothing>
         data object REPLAY_ON_RESET : Trigger<Nothing>
@@ -1029,11 +1122,14 @@ internal class KeytaoHandwritingController<K>(
         // Step 4: Handle triggering event
         when (trigger) {
             is Trigger.STROKE_DOWN -> {
-                if (!padVisible || !uiState.canWrite) {
+                if (!padVisible || !uiState.canWrite || host.writingSurfaceToken() != trigger.surfaceToken) {
                     val handle = sessionHandle
                     if (handle != 0L && sessionState.phase == HandwritingSessionPhase.WRITING) {
                         val resetResp = HandwritingSessionResponse.fromJson(native.sessionReset(handle))
                         sessionState = resetResp.state
+                        if (resetResp.strokesCleared) {
+                            host.clearStrokes()
+                        }
                     }
                     host.ignoreActivePointerUntilDown()
                 } else {

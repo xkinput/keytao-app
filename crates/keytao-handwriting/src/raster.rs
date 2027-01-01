@@ -52,9 +52,15 @@ pub fn rasterize_strokes(
     let bh = (y1 - y0).max(0.0);
 
     // Preserve natural character height for flat strokes (e.g. "一") or single
-    // dots while keeping multi-character lines compact and legible.
+    // dots while keeping multi-character lines compact and legible. In tall
+    // writing areas (full-screen or taller pad), cap the reference height to
+    // 0.7 × area width so normal characters are not shrunk too small.
     let area_h = if area_height.is_finite() && area_height > 0.0 {
-        area_height
+        if area_width.is_finite() && area_width > 0.0 {
+            area_height.min(0.7 * area_width)
+        } else {
+            area_height
+        }
     } else if area_width.is_finite() && area_width > 0.0 {
         area_width
     } else {
@@ -215,5 +221,41 @@ mod tests {
         let out = rasterize_strokes(&[&wide], 2000.0, 180.0).unwrap();
         assert!(out.width > MIN_INPUT_WIDTH);
         assert!(out.width <= MAX_INPUT_WIDTH);
+    }
+
+    #[test]
+    fn tall_area_clamps_reference_height_to_seventy_percent_of_width() {
+        // Horizontal character stroke ("一") drawn across ~110 dp on a 390×700 full-screen area.
+        let stroke = [(140.0f32, 300.0), (250.0, 305.0)];
+        let tall = rasterize_strokes(&[&stroke], 390.0, 700.0).unwrap();
+        let capped = rasterize_strokes(&[&stroke], 390.0, 390.0 * 0.7).unwrap();
+        assert_eq!(tall.width, capped.width);
+        assert_eq!(tall.data, capped.data);
+
+        // Count ink pixels in the first plane; without the 0.7*width cap, a 700-tall area
+        // would shrink this 110-wide stroke down to ~13 px wide instead of ~34 px wide.
+        let plane = &tall.data[..INPUT_HEIGHT * tall.width];
+        let mut min_x = tall.width;
+        let mut max_x = 0usize;
+        for y in 0..INPUT_HEIGHT {
+            for x in 0..tall.width {
+                if plane[y * tall.width + x] < -0.5 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        let ink_span_px = max_x.saturating_sub(min_x);
+        assert!(
+            ink_span_px >= 28,
+            "expected clamped ink span >= 28 px on tall 390x700 area, got {ink_span_px} px"
+        );
+
+        // Today's normal pad (300×180 where 180 <= 0.7×300 = 210) is unaffected.
+        let pad_stroke = [(80.0f32, 90.0), (190.0, 95.0)];
+        let pad = rasterize_strokes(&[&pad_stroke], 300.0, 180.0).unwrap();
+        let wider_pad = rasterize_strokes(&[&pad_stroke], 400.0, 180.0).unwrap();
+        assert_eq!(pad.width, wider_pad.width);
+        assert_eq!(pad.data, wider_pad.data);
     }
 }

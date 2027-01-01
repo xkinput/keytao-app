@@ -1,7 +1,9 @@
 package ink.rea.keytao_app
 
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Typeface
 import android.text.SpannableStringBuilder
 import android.text.Spanned
@@ -190,6 +192,77 @@ internal object KeytaoTablerIcons {
             }
             else -> null
         }
+    }
+
+    // Exact Tabler `arrows-diagonal` and `arrows-diagonal-minimize-2` paths (`viewBox 0 0 24 24`)
+    // from the approved design page `handwriting-full-1.html`.
+    private val arrowsDiagonalPath: Path by lazy {
+        Path().apply {
+            // M16 4h4v4
+            moveTo(16f, 4f)
+            lineTo(20f, 4f)
+            lineTo(20f, 8f)
+            // M14 10l6 -6
+            moveTo(14f, 10f)
+            lineTo(20f, 4f)
+            // M8 20h-4v-4
+            moveTo(8f, 20f)
+            lineTo(4f, 20f)
+            lineTo(4f, 16f)
+            // M4 20l6 -6
+            moveTo(4f, 20f)
+            lineTo(10f, 14f)
+        }
+    }
+
+    private val arrowsDiagonalMinimize2Path: Path by lazy {
+        Path().apply {
+            // M18 10h-4v-4
+            moveTo(18f, 10f)
+            lineTo(14f, 10f)
+            lineTo(14f, 6f)
+            // M20 4l-6 6
+            moveTo(20f, 4f)
+            lineTo(14f, 10f)
+            // M6 14h4v4
+            moveTo(6f, 14f)
+            lineTo(10f, 14f)
+            lineTo(10f, 18f)
+            // M10 14l-6 6
+            moveTo(10f, 14f)
+            lineTo(4f, 20f)
+        }
+    }
+
+    private val vectorStrokePaint: Paint by lazy {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.9f
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+    }
+
+    /**
+     * Draws Tabler `arrows-diagonal` ([minimize] == false) or `arrows-diagonal-minimize-2`
+     * ([minimize] == true) centered at ([cx], [cy]) in a [sizePx] × [sizePx] box.
+     */
+    fun drawHandwritingToggleIcon(
+        canvas: Canvas,
+        minimize: Boolean,
+        cx: Float,
+        cy: Float,
+        sizePx: Float,
+        color: Int,
+    ) {
+        if (sizePx <= 0.5f) return
+        val scale = sizePx / 24f
+        val save = canvas.save()
+        canvas.translate(cx - sizePx * 0.5f, cy - sizePx * 0.5f)
+        canvas.scale(scale, scale)
+        vectorStrokePaint.color = color
+        canvas.drawPath(if (minimize) arrowsDiagonalMinimize2Path else arrowsDiagonalPath, vectorStrokePaint)
+        canvas.restoreToCount(save)
     }
 
     private class IconTypefaceSpan(private val iconTypeface: Typeface) : MetricAffectingSpan() {

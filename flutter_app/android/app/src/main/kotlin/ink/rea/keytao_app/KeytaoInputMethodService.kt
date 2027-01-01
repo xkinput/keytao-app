@@ -116,30 +116,74 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 }
 
                 override fun clearStrokes() {
-                    keyboardView?.clearHandwritingStrokes()
+                    val overlay = keyboardHost?.handwritingOverlayView
+                    if (overlay != null) {
+                        overlay.clearStrokes()
+                        keyboardView?.invalidate()
+                    } else {
+                        keyboardView?.clearHandwritingStrokes()
+                    }
+                    if (!handwritingFullScreenActive && keyboardLayoutStateStore.handwritingFullScreen) {
+                        syncHandwritingFullScreenState()
+                    }
                 }
 
                 override fun popStroke() {
-                    keyboardView?.popHandwritingStroke()
+                    val overlay = keyboardHost?.handwritingOverlayView
+                    if (overlay != null) {
+                        overlay.popStroke()
+                    } else {
+                        keyboardView?.popHandwritingStroke()
+                    }
                 }
 
                 override fun startNewStroke(x: Float, y: Float) {
-                    keyboardView?.startHandwritingStrokeAt(x, y)
+                    val overlay = keyboardHost?.handwritingOverlayView
+                    if (overlay != null) {
+                        overlay.startStrokeAt(x, y)
+                    } else {
+                        keyboardView?.startHandwritingStrokeAt(x, y)
+                    }
                 }
 
                 override fun finishActiveStrokeForWait() {
-                    keyboardView?.finishHandwritingActiveStrokeForWait()
+                    val overlay = keyboardHost?.handwritingOverlayView
+                    if (overlay != null) {
+                        overlay.finishActiveStrokeForWait()
+                    } else {
+                        keyboardView?.finishHandwritingActiveStrokeForWait()
+                    }
                 }
 
                 override fun ignoreActivePointerUntilDown() {
-                    keyboardView?.ignoreActiveHandwritingPointer()
+                    val overlay = keyboardHost?.handwritingOverlayView
+                    if (overlay != null) {
+                        overlay.ignoreActivePointer()
+                    } else {
+                        keyboardView?.ignoreActiveHandwritingPointer()
+                    }
                 }
 
                 override fun snapshotStrokes(): HandwritingStrokeSnapshot? =
-                    keyboardView?.snapshotHandwritingStrokes()
+                    keyboardHost?.handwritingOverlayView?.snapshotStrokes()
+                        ?: keyboardView?.snapshotHandwritingStrokes()
+
+                override fun writingSurfaceToken(): Int = when {
+                    handwritingFullScreenActive && keyboardHost?.handwritingOverlayView != null -> 2
+                    keyboardView?.isHandwritingPadVisible() == true -> 1
+                    else -> 0
+                }
 
                 override fun replayPendingKey(key: () -> Unit) {
                     if (!serviceDestroyed) key()
+                }
+
+                override fun onPendingKeysDiscarded() {
+                    if (!serviceDestroyed) {
+                        handwritingFullScreenExit.onPendingKeysDiscarded {
+                            exitHandwritingFullScreenByUser()
+                        }
+                    }
                 }
 
                 override fun scheduleSessionTimer(generation: Long, delayMs: Long) {
@@ -280,6 +324,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
                 override fun onUiStateChanged(uiState: HandwritingUiState) {
                     keyboardView?.updateHandwritingUiState(uiState)
+                    syncHandwritingFullScreenState()
                 }
 
                 override fun onCandidatesChanged(
@@ -520,6 +565,36 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private var creatingInputView = false
     private var windowHiddenDuringConfigChange = false
     private var panelBackDownConsumed = false
+    private var handwritingFullScreenActive = false
+    private val handwritingFullScreenExit = HandwritingFullScreenExitCoordinator()
+    private var handwritingPresentationRestoreNeeded = false
+    private var handwritingScreenOff = false
+    private var syncingHandwritingFullScreen = false
+    private var handwritingScreenOffReceiver: BroadcastReceiver? = null
+    private var handwritingBackInvokedCallback: Any? = null
+    private val handwritingOverlayListener = object : KeytaoHandwritingOverlayView.Listener {
+        override fun onOverlayStrokeDown(x: Float, y: Float, areaWidth: Float, areaHeight: Float): Boolean {
+            val ctrl = if (handwritingControllerDelegate.isInitialized()) handwritingController else null
+            if (handwritingFullScreenExit.isClosing(ctrl)) return false
+            memoryReminderController.onKeyPressed()
+            onUserInteraction()
+            return handwritingController.onStrokeDown(x, y)
+        }
+
+        override fun onOverlayStrokeUp() {
+            handwritingController.onStrokeUp()
+        }
+
+        override fun onOverlayStrokeCancel() {
+            handwritingController.onStrokeCancel()
+        }
+
+        override fun onOverlayAreaSizeChanged(width: Int, height: Int) {
+            if (handwritingControllerDelegate.isInitialized()) {
+                handwritingController.onFieldChanged()
+            }
+        }
+    }
     @Volatile private var serviceDestroyed = false
     private var deploymentInputGeneration = 0L
     private var deploymentKeyScheduled = false
@@ -653,6 +728,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (handwritingControllerDelegate.isInitialized()) {
             handwritingController.destroy()
         }
+        syncHandwritingFullScreenState(reapplyPresentation = false, forceExit = true)
+        unregisterHandwritingFullScreenGuards()
         closeAiPanel()
         aiExecutor.shutdownNow()
         codeSuggestDispatcher.shutdown()
@@ -679,6 +756,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
             override fun onSystemBottomInsetChanged(insetPx: Int, navigationInsetPx: Int) {
                 handleSystemBottomInsetChanged(insetPx, navigationInsetPx)
+            }
+
+            override fun onHostSizeChanged(widthPx: Int, heightPx: Int) {
+                syncHandwritingFullScreenState()
             }
         }
         val (initialTheme, initialConfig) = withSingleStorageCheckForOpening {
@@ -715,6 +796,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         view.updateTextRecallAllowed(privacyMode.allowsTextRecall)
         val previousKeyboardView = keyboardView
         previousKeyboardView?.clearHandwritingStrokes()
+        syncHandwritingFullScreenState(reapplyPresentation = false, forceExit = true)
         keyboardHost = host
         keyboardView = view
         applyFullHeightImeWindow(host)
@@ -725,8 +807,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             creatingInputView = false
         }
         if (handwritingControllerDelegate.isInitialized() || view.hasHandwritingLayout()) {
-            handwritingController.onViewRecreated(view.isHandwritingPadVisible())
+            handwritingController.onViewRecreated(isHandwritingWritingSurfaceVisible())
         }
+        syncHandwritingFullScreenState()
         applySearchLifecycleAction(
             KeytaoUnifiedSearchLifecycle.onCreateInputView(emojiSearchQuery != null),
             targetView = view,
@@ -779,6 +862,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (!isInputViewShown || isExtractViewShown) return
         val host = keyboardHost ?: return
         val mode = presentedKeyboardLayoutMode()
+        val overlayVisible = isInputViewShown &&
+            !isExtractViewShown &&
+            !windowHidden &&
+            handwritingFullScreenActive &&
+            host.isHandwritingOverlayVisible
         host.getLocationInWindow(keyboardHostLocation)
         val plan = resolveImeWindowInsets(
             mode = mode,
@@ -788,6 +876,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             keyboardTop = host.effectiveKeyboardTop,
             hostWindowY = keyboardHostLocation[1],
             decorHeight = window?.window?.decorView?.height ?: 0,
+            handwritingOverlayVisible = overlayVisible,
         )
         if (plan.useEmptyTouchableRegion) {
             if (plan.requestInsetsAfterLayout) host.requestInsetsAfterLayout()
@@ -797,7 +886,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             outInsets.touchableRegion.setEmpty()
             return
         }
-        if (mode == KeyboardLayoutMode.FULL) {
+        if (plan.useFullWindowTouchableRegion) {
+            floatingTouchableRegion.set(0, 0, host.width, host.height)
+        } else if (mode == KeyboardLayoutMode.FULL) {
             floatingTouchableRegion.set(0, host.effectiveKeyboardTop, host.width, host.height)
         } else if (!host.populateFloatingTouchableRegion(floatingTouchableRegion)) {
             host.requestInsetsAfterLayout()
@@ -907,6 +998,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         // Some apps restart the same field after every commit.
         if (!restarting) lastCommittedText = null
         keyboardView?.updateState(currentState)
+        syncHandwritingFullScreenState()
         syncFloatingCodeView()
         refreshVoiceInput()
         updateReloadStampObserver()
@@ -936,6 +1028,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keptFloatingRestart = false
         inputViewShown = true
         windowHidden = false
+        handwritingScreenOff = false
         if (keptRestart) {
             migrateOpenCompositionPresentation(defaultPreeditPresentation())
             keyboardView?.updateState(currentState)
@@ -993,8 +1086,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         refreshVoiceInput()
         refreshVoiceRecognitionAvailability()
         keyboardView?.syncHandwritingPadOnShow()
+        syncHandwritingFullScreenState()
         if (handwritingControllerDelegate.isInitialized() || keyboardView?.hasHandwritingLayout() == true) {
-            handwritingController.onKeyboardShownWithPad(keyboardView?.isHandwritingPadVisible() == true)
+            handwritingController.onKeyboardShownWithPad(isHandwritingWritingSurfaceVisible())
         }
         if (!configurationChanging) scheduleAvailabilityRefresh()
         drainPendingWordCardPlan()
@@ -1039,6 +1133,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             keyboardView?.clearRecentClipboardSuggestion()
             keyboardView?.resetClipboardClearConfirmation()
         }
+        syncHandwritingFullScreenState(reapplyPresentation = false, forceExit = true)
         super.onFinishInputView(finishingInput)
         flushSessionHistograms()
         logMemorySnapshot("finish_input_view")
@@ -1055,12 +1150,14 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         super.onWindowShown()
         windowHiddenDuringConfigChange = false
         windowHidden = false
+        handwritingScreenOff = false
         keyboardView?.setCloudSuggestionsAllowed(canUseCloudBar())
         if (::engine.isInitialized) engine.runInBackground { engine.syncInputHabits() }
         keyboardView?.post { scheduleMemoryReminderCheck() }
         keyboardView?.syncHandwritingPadOnShow()
+        syncHandwritingFullScreenState()
         if (handwritingControllerDelegate.isInitialized() || keyboardView?.hasHandwritingLayout() == true) {
-            handwritingController.onKeyboardShownWithPad(keyboardView?.isHandwritingPadVisible() == true)
+            handwritingController.onKeyboardShownWithPad(isHandwritingWritingSurfaceVisible())
         }
         applyFullHeightImeWindow()
         val theme = presentedTheme ?: resolvePresentationTheme().also { presentedTheme = it }
@@ -1116,6 +1213,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             dropFloatingCompositionIfOpen()
             handwritingController.onKeyboardHidden()
         }
+        syncHandwritingFullScreenState(reapplyPresentation = false, forceExit = true)
         keyboardHost?.floatingCodeView?.updateCode("", null)
         panelBackDownConsumed = false
         val started = System.nanoTime()
@@ -1636,11 +1734,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             applyNavigationBarAppearance(theme)
             applyKeyboardPresentation(loadPresentationConfig(), resolvedTheme = theme)
         }
-        if (handwritingControllerDelegate.isInitialized() &&
-            (keyboardView !== previousView || handwritingController.hasSessionActivity)
-        ) {
-            handwritingController.onViewRecreated(keyboardView?.isHandwritingPadVisible() == true)
+        if (handwritingControllerDelegate.isInitialized() && keyboardView !== previousView) {
+            handwritingController.onViewRecreated(isHandwritingWritingSurfaceVisible())
         }
+        syncHandwritingFullScreenState()
         syncFloatingCodeView()
         if (!inputViewShown) scheduleReadinessRetry()
     }
@@ -1682,6 +1779,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     hasInputView = keyboardView != null,
                 ),
             )
+            syncHandwritingFullScreenState()
         }
     }
 
@@ -1727,7 +1825,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun presentedKeyboardLayoutMode(): KeyboardLayoutMode =
-        if (candidateStripOnly) KeyboardLayoutMode.FULL else keyboardLayoutState.mode
+        if (candidateStripOnly || handwritingFullScreenActive) KeyboardLayoutMode.FULL else keyboardLayoutState.mode
 
     private fun applyKeyboardPresentation(
         config: KeytaoAndroidImeConfig,
@@ -1739,6 +1837,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             isLandscape = presentationIsLandscape,
         )
         keyboardLayoutState = normalized
+        handwritingPresentationRestoreNeeded = false
         val layoutMode = presentedKeyboardLayoutMode()
         val screen = resources.configuration
         val wide = screen.smallestScreenWidthDp >= 600 && screen.screenWidthDp >= 600
@@ -1815,6 +1914,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     hasInputView = keyboardView != null,
                 ),
             )
+            syncHandwritingFullScreenState()
         }
     }
 
@@ -1854,8 +1954,13 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     private fun toggleFloatingKeyboard() {
         if (candidateStripOnly) return
+        val wasFullScreen = handwritingFullScreenActive
+        if (wasFullScreen) {
+            keyboardLayoutStateStore.handwritingFullScreen = false
+            syncHandwritingFullScreenState(reapplyPresentation = false, forceExit = true)
+        }
         val config = baseKeyboardConfig ?: loadPresentationConfig()
-        val nextMode = if (keyboardLayoutState.mode == KeyboardLayoutMode.FLOATING) {
+        val nextMode = if (!wasFullScreen && keyboardLayoutState.mode == KeyboardLayoutMode.FLOATING) {
             KeyboardLayoutMode.FULL
         } else {
             KeyboardLayoutMode.FLOATING
@@ -1871,8 +1976,13 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     private fun toggleOneHandedKeyboard() {
         if (candidateStripOnly || presentationIsLandscape) return
+        val wasFullScreen = handwritingFullScreenActive
+        if (wasFullScreen) {
+            keyboardLayoutStateStore.handwritingFullScreen = false
+            syncHandwritingFullScreenState(reapplyPresentation = false, forceExit = true)
+        }
         val config = baseKeyboardConfig ?: loadPresentationConfig()
-        val nextMode = if (keyboardLayoutState.mode == KeyboardLayoutMode.ONE_HANDED) {
+        val nextMode = if (!wasFullScreen && keyboardLayoutState.mode == KeyboardLayoutMode.ONE_HANDED) {
             KeyboardLayoutMode.FULL
         } else {
             KeyboardLayoutMode.ONE_HANDED
@@ -1894,6 +2004,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     override fun onFinishInput() {
         closeAiPanel()
+        syncHandwritingFullScreenState(reapplyPresentation = false, forceExit = true)
         handwritingController.onFieldChanged()
         pendingWordCardQueue.clear()
         dismissQuickAddPopup()
@@ -2014,6 +2125,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 panelBackDownConsumed = true
             }
             if (panelBackDownConsumed || keyboardView?.closeOverlayPanel() == true) {
+                panelBackDownConsumed = true
+                return true
+            }
+            if (handleHandwritingFullScreenBack()) {
                 panelBackDownConsumed = true
                 return true
             }
@@ -2324,6 +2439,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keyboardView?.setAiPanelWorking(false)
         host.showAiPanel(null, animate = animated)
         keyboardView?.setCloudSuggestionsAllowed(canUseCloudBar())
+        syncHandwritingFullScreenState()
         syncFloatingCodeView()
     }
 
@@ -2394,12 +2510,16 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         panel.updateTheme(resolvePresentationTheme())
         keyboardView?.setCloudSuggestionsAllowed(false)
         host.showAiPanel(panel, anchorInKeyboard = anchor, animate = true)
+        syncHandwritingFullScreenState()
         syncFloatingCodeView()
         panel.open()
     }
 
     override fun onKeyCommand(command: KeyCommand) {
         memoryReminderController.onKeyPressed()
+        if (handwritingControllerDelegate.isInitialized()) {
+            handwritingController.cancelPendingExpandCandidates()
+        }
         if (command.type == KeyCommandTypes.PANEL && command.value == "ai") {
             openAiPanel()
             return
@@ -2497,7 +2617,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 KeyCommandTypes.EDIT -> handleEditAction(command.value.orEmpty(), command.fallbackValue)
                 KeyCommandTypes.ONE_HANDED -> toggleOneHandedKeyboard()
                 KeyCommandTypes.FLOATING -> toggleFloatingKeyboard()
-                KeyCommandTypes.DISMISS_KEYBOARD -> requestHideSelf(0)
+                KeyCommandTypes.DISMISS_KEYBOARD -> {
+                    syncHandwritingFullScreenState(reapplyPresentation = false, forceExit = true)
+                    requestHideSelf(0)
+                }
                 KeyCommandTypes.PANEL -> Unit
             }
         } finally {
@@ -2597,7 +2720,261 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     override fun onHandwritingPadVisibilityChanged(visible: Boolean) {
-        handwritingController.onPadVisibleChanged(visible)
+        updateHandwritingControllerSurfaceVisibility()
+    }
+
+    override fun onHandwritingFullScreenExpandTapped() {
+        onUserInteraction()
+        handwritingScreenOff = false
+        if (handwritingControllerDelegate.isInitialized() && handwritingController.hasActiveStrokesOrWait) {
+            return
+        }
+        keyboardLayoutStateStore.handwritingFullScreen = true
+        syncHandwritingFullScreenState()
+    }
+
+    override fun onHandwritingFullScreenBackTapped() {
+        onUserInteraction()
+        val ctrl = if (handwritingControllerDelegate.isInitialized()) handwritingController else null
+        handwritingFullScreenExit.requestExit(ctrl) {
+            exitHandwritingFullScreenByUser()
+        }
+    }
+
+    override fun onHandwritingSurfaceContextChanged() {
+        syncHandwritingFullScreenState()
+    }
+
+    override fun onHandwritingPadAreaSizeChanged() {
+        if (handwritingControllerDelegate.isInitialized()) {
+            handwritingController.onFieldChanged()
+        }
+    }
+
+    private fun exitHandwritingFullScreenByUser() {
+        handwritingFullScreenExit.clear()
+        keyboardLayoutStateStore.handwritingFullScreen = false
+        syncHandwritingFullScreenState(
+            reapplyPresentation = inputViewShown && !windowHidden && !handwritingScreenOff && !creatingInputView,
+        )
+    }
+
+    private fun isHandwritingWritingSurfaceVisible(): Boolean =
+        keyboardView?.isHandwritingPadVisible() == true ||
+            (handwritingFullScreenActive && keyboardHost?.handwritingOverlayView != null)
+
+    private fun updateHandwritingControllerSurfaceVisibility() {
+        if (!handwritingControllerDelegate.isInitialized() && keyboardView?.hasHandwritingLayout() != true) return
+        handwritingController.onPadVisibleChanged(isHandwritingWritingSurfaceVisible())
+    }
+
+    private fun handleHandwritingFullScreenBack(): Boolean {
+        val hasInk = (keyboardHost?.handwritingOverlayView?.hasInk == true) ||
+            (handwritingControllerDelegate.isInitialized() && handwritingController.hasActiveStrokesOrWait)
+        return when (resolveHandwritingFullScreenBack(handwritingFullScreenActive, hasInk)) {
+            HandwritingFullScreenBackOutcome.NOT_HANDLED -> false
+            HandwritingFullScreenBackOutcome.CONSUMED_NO_OP_INK_PRESENT -> true
+            HandwritingFullScreenBackOutcome.CONSUMED_EXIT_TO_KEYBOARD_AREA -> {
+                exitHandwritingFullScreenByUser()
+                true
+            }
+        }
+    }
+
+    private fun registerHandwritingFullScreenGuards() {
+        if (handwritingScreenOffReceiver == null && !serviceDestroyed) {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                        handwritingScreenOff = true
+                        if (handwritingControllerDelegate.isInitialized()) {
+                            handwritingController.onKeyboardHidden()
+                        }
+                        syncHandwritingFullScreenState(reapplyPresentation = true, forceExit = true)
+                    }
+                }
+            }
+            runCatching {
+                ContextCompat.registerReceiver(
+                    this,
+                    receiver,
+                    IntentFilter(Intent.ACTION_SCREEN_OFF),
+                    ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+                handwritingScreenOffReceiver = receiver
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && handwritingBackInvokedCallback == null) {
+            val dispatcher = window?.window?.onBackInvokedDispatcher ?: return
+            val callback = android.window.OnBackInvokedCallback {
+                handleHandwritingFullScreenBack()
+            }
+            runCatching {
+                dispatcher.registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    callback,
+                )
+                handwritingBackInvokedCallback = callback
+            }
+        }
+    }
+
+    private fun unregisterHandwritingFullScreenGuards() {
+        handwritingScreenOffReceiver?.let { receiver ->
+            handwritingScreenOffReceiver = null
+            runCatching { unregisterReceiver(receiver) }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val callback = handwritingBackInvokedCallback as? android.window.OnBackInvokedCallback
+            handwritingBackInvokedCallback = null
+            if (callback != null) {
+                runCatching {
+                    window?.window?.onBackInvokedDispatcher?.unregisterOnBackInvokedCallback(callback)
+                }
+            }
+        }
+    }
+
+    private fun syncHandwritingFullScreenState(
+        reapplyPresentation: Boolean = true,
+        forceExit: Boolean = false,
+    ) {
+        if (syncingHandwritingFullScreen) return
+        val host = keyboardHost
+        val view = keyboardView
+        if (host == null || view == null) {
+            handwritingFullScreenActive = false
+            handwritingFullScreenExit.clear()
+            if (handwritingControllerDelegate.isInitialized()) {
+                handwritingController.cancelPendingExpandCandidates()
+            }
+            unregisterHandwritingFullScreenGuards()
+            return
+        }
+        if (!handwritingFullScreenActive &&
+            host.handwritingOverlayView == null &&
+            !handwritingPresentationRestoreNeeded &&
+            !view.hasHandwritingLayout()
+        ) {
+            return
+        }
+        val desiredActive = if (forceExit || serviceDestroyed) {
+            false
+        } else {
+            val density = resources.displayMetrics.density.coerceAtLeast(0.5f)
+            val baseConfig = baseKeyboardConfig ?: loadPresentationConfig()
+            val screen = resources.configuration
+            val wide = screen.smallestScreenWidthDp >= 600 && screen.screenWidthDp >= 600
+            val fullBarConfig = when {
+                presentationIsLandscape && !wide && screen.screenHeightDp in 1 until 600 ->
+                    baseConfig.fittedToCompactLandscape(screen.screenHeightDp)
+                else -> baseConfig.fittedToDefaultHeight(screen.screenHeightDp, wide)
+            }
+            val fullBottomInsetDp = resolveKeyboardBottomInsetDp(
+                systemBottomInsetDp,
+                navigationBottomInsetDp,
+                fullBarConfig.keyboardBottomInsetDp,
+                keyboardLayoutStateStore.flushBottom,
+            )
+            val bottomBarHeightDp = view.handwritingFullScreenBottomBarHeightDp(
+                targetConfig = fullBarConfig,
+                targetBottomInsetDp = fullBottomInsetDp,
+            )
+            val availW: Float
+            val availH: Float
+            if (host.width > 0 && host.height > 0) {
+                availW = host.width / density
+                availH = host.height / density - bottomBarHeightDp
+            } else {
+                availW = resources.configuration.screenWidthDp.toFloat()
+                availH = resources.configuration.screenHeightDp.toFloat() - bottomBarHeightDp
+            }
+            val eligible = shouldActivateHandwritingFullScreen(
+                HandwritingFullScreenEligibilityInput(
+                    userPreferredFullScreen = keyboardLayoutStateStore.handwritingFullScreen,
+                    modelReady = handwritingControllerDelegate.isInitialized() &&
+                        handwritingController.uiState.modelState == HandwritingModelState.READY,
+                    hasHandwritingLayout = view.hasHandwritingLayout(),
+                    isWritingLayer = view.isHandwritingWritingLayerActive(),
+                    inputViewShown = inputViewShown,
+                    windowHidden = windowHidden,
+                    screenOff = handwritingScreenOff,
+                    candidateStripOnly = candidateStripOnly,
+                    candidatePanelExpanded = view.isHandwritingPanelOrOverlayBlocking(),
+                    emojiSearchActive = emojiSearchQuery != null,
+                    voiceActive = voiceInput.state != KeytaoVoiceInput.State.IDLE,
+                    aiPanelOpen = host.aiPanel != null,
+                    wordCardShowing = quickAddPopup?.isShowing == true,
+                    packageSwitcherOpen = currentState.isPackageSwitcher,
+                    availableLayerWidthDp = availW,
+                    availableLayerHeightDp = availH,
+                ),
+            )
+            if (eligible && !handwritingFullScreenActive &&
+                handwritingControllerDelegate.isInitialized() &&
+                handwritingController.hasActiveStrokesOrWait
+            ) {
+                false
+            } else {
+                eligible
+            }
+        }
+        if (desiredActive == handwritingFullScreenActive) {
+            if (desiredActive && host.handwritingOverlayView == null) {
+                val theme = presentedTheme ?: resolvePresentationTheme()
+                host.setHandwritingOverlayVisible(true, theme, view.handwritingStrokeBuffer, handwritingOverlayListener)
+                registerHandwritingFullScreenGuards()
+            } else if (!desiredActive && handwritingPresentationRestoreNeeded && reapplyPresentation && !serviceDestroyed) {
+                val theme = presentedTheme ?: resolvePresentationTheme()
+                baseKeyboardConfig?.let { applyKeyboardPresentation(it, keyboardLayoutState, resolvedTheme = theme) }
+            }
+            updateHandwritingControllerSurfaceVisibility()
+            return
+        }
+        syncingHandwritingFullScreen = true
+        try {
+            handwritingFullScreenActive = desiredActive
+            val theme = presentedTheme ?: resolvePresentationTheme()
+            if (desiredActive) {
+                handwritingFullScreenExit.clear()
+                handwritingPresentationRestoreNeeded = false
+                view.setHandwritingFullScreenMode(true)
+                host.setHandwritingOverlayVisible(true, theme, view.handwritingStrokeBuffer, handwritingOverlayListener)
+                registerHandwritingFullScreenGuards()
+                if (reapplyPresentation) {
+                    baseKeyboardConfig?.let { applyKeyboardPresentation(it, keyboardLayoutState, resolvedTheme = theme) }
+                }
+            } else {
+                if (handwritingFullScreenExit.consumeExitRequestedOnFullScreenExit()) {
+                    keyboardLayoutStateStore.handwritingFullScreen = false
+                }
+                if (handwritingControllerDelegate.isInitialized()) {
+                    handwritingController.cancelPendingExpandCandidates()
+                }
+                host.setHandwritingOverlayVisible(false, theme, view.handwritingStrokeBuffer, handwritingOverlayListener)
+                unregisterHandwritingFullScreenGuards()
+                view.setHandwritingFullScreenMode(false)
+                if (handwritingControllerDelegate.isInitialized() &&
+                    (handwritingController.hasActiveStrokesOrWait || !view.handwritingStrokeBuffer.isEmpty)
+                ) {
+                    handwritingController.onFieldChanged()
+                }
+                if (!view.handwritingStrokeBuffer.isEmpty) {
+                    view.clearHandwritingStrokes()
+                }
+                if (reapplyPresentation && !serviceDestroyed) {
+                    baseKeyboardConfig?.let { applyKeyboardPresentation(it, keyboardLayoutState, resolvedTheme = theme) }
+                } else {
+                    handwritingPresentationRestoreNeeded = true
+                }
+            }
+            host.requestInsetsAfterLayout()
+            host.requestLayout()
+            window?.window?.decorView?.requestLayout()
+            updateHandwritingControllerSurfaceVisibility()
+        } finally {
+            syncingHandwritingFullScreen = false
+        }
     }
 
     override fun onHandwritingStrokeDown(x: Float, y: Float, padWidth: Float, padHeight: Float): Boolean {
@@ -2626,6 +3003,15 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     override fun onBeforeHandwritingKeyAction(action: () -> Unit): Boolean {
         return handwritingController.onBeforeKeyCommit(action)
+    }
+
+    override fun onBeforeHandwritingExpandCandidates(action: () -> Unit): Boolean {
+        if (!handwritingControllerDelegate.isInitialized()) return false
+        return prepareHandwritingFullScreenExpandCandidates(
+            controller = handwritingController,
+            fullScreenActive = handwritingFullScreenActive,
+            openPanel = action,
+        )
     }
 
     override fun onKeyboardSizeChanged() {
@@ -2840,6 +3226,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     override fun onDismissKeyboard() {
+        syncHandwritingFullScreenState(reapplyPresentation = false, forceExit = true)
         requestHideSelf(0)
     }
 
@@ -5731,6 +6118,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             voiceState = voiceInput.state,
         )
         keyboardView?.setCloudSuggestionsAllowed(canUseCloudBar())
+        syncHandwritingFullScreenState()
         syncFloatingCodeView()
     }
 
@@ -5894,6 +6282,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         ) {
             refreshVoiceInput()
             return false
+        }
+        if (handwritingControllerDelegate.isInitialized() && handwritingController.hasActiveStrokesOrWait) {
+            if (handwritingController.onBeforeKeyCommit { onVoiceInputRequested() }) {
+                return true
+            }
         }
         if (!hasAudioPermission) {
             runCatching {
@@ -6503,6 +6896,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             engine.setInputPolicy(privacyMode)
         }
         keyboardView?.setCloudSuggestionsAllowed(canUseCloudBar())
+        syncHandwritingFullScreenState()
         syncFloatingCodeView()
     }
 
@@ -6702,6 +7096,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             keyboardView?.showMessage("无法打开词条卡片", durationMs = 1800L)
         } else {
             keyboardView?.setCloudSuggestionsAllowed(canUseCloudBar())
+            syncHandwritingFullScreenState()
             syncFloatingCodeView()
         }
         return shown

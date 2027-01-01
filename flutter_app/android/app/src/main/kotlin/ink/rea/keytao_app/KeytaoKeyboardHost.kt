@@ -32,6 +32,8 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
 
         /** Real bottom avoidance for this window, in pixels. */
         fun onSystemBottomInsetChanged(insetPx: Int, navigationInsetPx: Int)
+
+        fun onHostSizeChanged(widthPx: Int, heightPx: Int) {}
     }
 
     var listener: Listener? = null
@@ -66,6 +68,47 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
     private var aiBounds: CloudBarBounds? = null
     private var departingAiPanel: KeytaoAiPanel? = null
     private var aiAnchorInKeyboard: PointF? = null
+    internal var handwritingOverlayView: KeytaoHandwritingOverlayView? = null
+        private set
+
+    val isHandwritingOverlayVisible: Boolean
+        get() = handwritingOverlayView?.let {
+            it.parent === this && it.visibility == View.VISIBLE && it.width > 0 && it.height > 0
+        } == true
+
+    internal fun setHandwritingOverlayVisible(
+        visible: Boolean,
+        theme: KeytaoImeTheme,
+        strokeBuffer: HandwritingStrokeBuffer,
+        overlayListener: KeytaoHandwritingOverlayView.Listener,
+    ) {
+        if (visible) {
+            val existing = handwritingOverlayView
+            if (existing != null && existing.parent === this) {
+                existing.listener = overlayListener
+                existing.updateTheme(theme)
+                if (existing.visibility != View.VISIBLE) {
+                    existing.visibility = View.VISIBLE
+                    requestLayout()
+                }
+                return
+            }
+            val overlay = KeytaoHandwritingOverlayView(context, strokeBuffer).apply {
+                this.listener = overlayListener
+                updateTheme(theme)
+            }
+            handwritingOverlayView = overlay
+            addView(overlay)
+            requestLayout()
+        } else {
+            val existing = handwritingOverlayView ?: return
+            existing.listener = null
+            existing.clearGestureExclusion()
+            handwritingOverlayView = null
+            removeView(existing)
+            requestLayout()
+        }
+    }
 
     private fun animatorsEnabled(): Boolean = if (Build.VERSION.SDK_INT >= 26) {
         ValueAnimator.areAnimatorsEnabled()
@@ -253,7 +296,6 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         normalHeightPx = nextNormalHeightPx
         safeBottomInsetPx = nextSafeBottomInsetPx
         if (lastTheme !== theme) {
-            lastTheme = theme
             updateTheme(theme)
         }
         aiPanel?.updateBottomInset(effectiveAiBottomInsetPx())
@@ -274,11 +316,20 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         }
     }
 
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0 && (w != oldw || h != oldh)) {
+            listener?.onHostSizeChanged(w, h)
+        }
+    }
+
     fun updateTheme(theme: KeytaoImeTheme) {
+        lastTheme = theme
         sideSwitchView.updateTheme(theme)
         voiceBarView.updateTheme(theme)
         floatingCodeView.updateTheme(theme)
         aiPanel?.updateTheme(theme)
+        handwritingOverlayView?.updateTheme(theme)
     }
 
     fun populateFloatingTouchableRegion(outRegion: Region): Boolean {
@@ -402,6 +453,13 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         } else {
             MeasureSpec.getSize(heightMeasureSpec).coerceAtLeast(1)
         }
+        handwritingOverlayView?.let { overlay ->
+            val overlayHeight = (measuredHeight - paddingBottom - child.measuredHeight).coerceAtLeast(0)
+            overlay.measure(
+                MeasureSpec.makeMeasureSpec(width.coerceAtLeast(0), MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(overlayHeight, MeasureSpec.EXACTLY),
+            )
+        }
         setMeasuredDimension(
             resolveSize(width, widthMeasureSpec),
             measuredHeight,
@@ -479,6 +537,10 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         } else {
             floatingCodeView.layout(0, 0, 0, 0)
         }
+        handwritingOverlayView?.let { overlay ->
+            val overlayBottom = child.top.coerceIn(0, height)
+            overlay.layout(0, 0, width.coerceAtLeast(0), overlayBottom)
+        }
         if (insetsAfterLayoutPending && width > 0 && height > 0 && child.width > 0 && child.height > 0) {
             insetsAfterLayoutPending = false
             // A single traversal after the first usable layout recomputes IME insets.
@@ -487,7 +549,7 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
     }
 
     override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
-        if (layoutState.mode != KeyboardLayoutMode.FLOATING) return false
+        if (handwritingOverlayView != null || layoutState.mode != KeyboardLayoutMode.FLOATING) return false
         return when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 if (aiBounds?.let { event.x >= it.left && event.x < it.right && event.y >= it.top && event.y < it.bottom } == true) {
