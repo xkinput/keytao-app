@@ -3488,7 +3488,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         "keyboardHeightDp" -> value.toFloatOrNull()?.roundToInt()?.let {
             if (it == KeytaoAndroidImeConfig.defaultKeyAreaHeightDp) it + 1 else it
         }
-        "candidateBarHeightDp", "haptics.intensity", "keySoundVolume" -> value.toFloatOrNull()?.roundToInt()
+        "haptics.intensity" -> value.toFloatOrNull()?.roundToInt()?.let {
+            if (it == KeytaoAndroidImeConfig.unchosenHapticIntensity) it + 1 else it
+        }
+        "candidateBarHeightDp", "keySoundVolume" -> value.toFloatOrNull()?.roundToInt()
         "candidateFontScale" -> value.toFloatOrNull()
         "keyHintVisible", "mnemonicHintsEnabled", "numberRowEnabled", "haptics.enabled", "keySoundEnabled", "keyPreviewEnabled" ->
             value.toBooleanStrictOrNull()
@@ -3528,7 +3531,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         "candidateBarHeightDp" to JSONObject.NULL,
         "numberRowEnabled" to false,
         "haptics.enabled" to true,
-        "haptics.intensity" to 42,
+        "haptics.intensity" to KeytaoAndroidImeConfig.unchosenHapticIntensity,
         "keySoundEnabled" to false,
         "keySoundVolume" to 100,
         "keyPreviewEnabled" to true,

@@ -608,6 +608,7 @@ fn android_ime_haptics_settings_from_config(
                 .get("hapticIntensity")
                 .and_then(|value| value.as_u64())
         })
+        // 42 stands for "not chosen": the keyboards use 60 on iPhone and 20 on Android for it.
         .unwrap_or(42)
         .clamp(1, 100) as u8;
     let enter_key_behavior = normalize_enter_key_behavior(

@@ -1372,9 +1372,10 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
             ?? (try? container.decode(Bool.self, forKey: .hapticsEnabled))
             ?? Self.fallback.hapticsEnabled
         self.hapticIntensity = Self.clampInt(
-            (try? haptics?.decode(Int.self, forKey: .intensity))
-                ?? (try? container.decode(Int.self, forKey: .hapticIntensity))
-                ?? Self.fallback.hapticIntensity,
+            Self.chosenHapticIntensity(
+                (try? haptics?.decode(Int.self, forKey: .intensity))
+                    ?? (try? container.decode(Int.self, forKey: .hapticIntensity))
+            ) ?? Self.fallback.hapticIntensity,
             min: 1,
             max: 100
         )
@@ -1841,6 +1842,14 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         return next
     }
 
+    /// The App, the cloud and older versions store 42, the old default, for a strength nobody chose.
+    /// It means the default of this platform, so the slider stores its neighbour.
+    static let unchosenHapticIntensity = 42
+
+    private static func chosenHapticIntensity(_ stored: Int?) -> Int? {
+        stored == unchosenHapticIntensity ? nil : stored
+    }
+
     private static func applyRuntimeSettings(
         _ config: KeyTaoIOSImeConfig,
         url: URL?
@@ -1857,7 +1866,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         var next = config
         next.hapticsEnabled = runtime.haptics?.enabled ?? runtime.hapticsEnabled ?? next.hapticsEnabled
         next.hapticIntensity = Self.clampInt(
-            runtime.haptics?.intensity ?? runtime.hapticIntensity ?? next.hapticIntensity,
+            Self.chosenHapticIntensity(runtime.haptics?.intensity ?? runtime.hapticIntensity) ?? next.hapticIntensity,
             min: 1,
             max: 100
         )
@@ -2135,7 +2144,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         maxKeyHeightDp: 54,
         floating: KeyTaoFloatingKeyboardConfig(),
         hapticsEnabled: true,
-        hapticIntensity: 42,
+        hapticIntensity: 60,
         enterKeyBehavior: KeyTaoEnterKeyBehavior.system,
         keyPreviewEnabled: true,
         longPressDelayMs: KeyTaoIMEInteractionTuning.longPressDelayDefaultMs,

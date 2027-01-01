@@ -19,7 +19,7 @@
   },
   "haptics": {
     "enabled": true,
-    "intensity": 42
+    "intensity": 20
   },
   "swipeThresholdDp": 34,
   "rows": [

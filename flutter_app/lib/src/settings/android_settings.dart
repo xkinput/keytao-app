@@ -2,6 +2,7 @@ import '../rust/api/types.dart';
 
 const androidDefaults = <String, Object>{
   'hapticsEnabled': true,
+  // 42 stands for "not chosen": the keyboards use 60 on iPhone and 20 on Android for it.
   'hapticIntensity': 42,
   'enterKeyBehavior': 'system',
   'keyPreviewEnabled': true,

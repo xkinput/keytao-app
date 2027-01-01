@@ -287,6 +287,21 @@ class KeytaoImeUpgradeTest {
         val clean = KeytaoAndroidImeConfig.parseSources(JSONObject(baseJson), null, bundledDefault)
         assertEquals(setOf("custom_only"), clean.customRows.keys)
 
+        // 42, the old default, was stored with every other setting: nobody chose it.
+        for ((stored, strength) in listOf(
+            "{}" to 20,
+            """{"haptics":{"intensity":42}}""" to 20,
+            """{"hapticIntensity":42}""" to 20,
+            """{"haptics":{"intensity":60}}""" to 60,
+            """{"haptics":{"intensity":43}}""" to 43,
+        )) {
+            for (layout in listOf(JSONObject(baseJson), null)) {
+                val config = KeytaoAndroidImeConfig.parseSources(layout, stored, bundledDefault)
+                assertEquals("vibration strength of $stored", strength, config.hapticIntensity)
+            }
+        }
+        assertEquals(20, clean.hapticIntensity)
+
         val mutators: List<Pair<String, (JSONObject) -> Unit>> = listOf(
             "numberRow" to { it.put("numberRow", "always") },
             "height" to { it.put("height", "tall") },

@@ -1745,7 +1745,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             // The standard height means "not set" in this file, so the slider stores its neighbour.
             return Double(value).map { Int($0.rounded()) }
                 .map { $0 == Int(KeyTaoIOSImeConfig.fallback.keyboardHeightDp) ? $0 + 1 : $0 }
-        case "candidateBarHeightDp", "haptics.intensity", "keySoundVolume":
+        case "haptics.intensity":
+            return Double(value).map { Int($0.rounded()) }
+                .map { $0 == KeyTaoIOSImeConfig.unchosenHapticIntensity ? $0 + 1 : $0 }
+        case "candidateBarHeightDp", "keySoundVolume":
             return Double(value).map { Int($0.rounded()) }
         case "candidateFontScale":
             return Double(value)
@@ -1832,7 +1835,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             "candidateBarHeightDp": NSNull(),
             "numberRowEnabled": false,
             "haptics.enabled": true,
-            "haptics.intensity": 42,
+            "haptics.intensity": KeyTaoIOSImeConfig.unchosenHapticIntensity,
             "keySoundEnabled": false,
             "keySoundVolume": 100,
             "keyPreviewEnabled": true,

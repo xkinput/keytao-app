@@ -444,6 +444,13 @@ data class KeytaoAndroidImeConfig(
         private const val keyboardSeedFileName = ".keyboard.seed"
         internal const val defaultKeyAreaHeightDp = 238
         internal const val defaultCandidateBarHeightDp = 50
+        private const val defaultHapticIntensity = 20
+
+        /**
+         * The App, the cloud and older versions store 42, the old default, for a strength nobody chose.
+         * It means the default of this platform, so the slider stores its neighbour.
+         */
+        internal const val unchosenHapticIntensity = 42
         private const val excludedToolbarActionId = "settings"
         internal val defaultToolbarActionOrder = listOf("rime", "language", "ai", "editor", "clipboard", "emoji", "layout")
         internal val defaultSymbolToolbarActionOrder = listOf("rime", "chinese", "english", "numbers", "letters", "layout")
@@ -671,8 +678,8 @@ data class KeytaoAndroidImeConfig(
                     .coerceIn(36f, 84f),
                 floating = floating,
                 hapticsEnabled = mergedBoolean(root, runtimeDefaultsRoot, haptics, fallbackHaptics, "enabled", "hapticsEnabled", true),
-                hapticIntensity = mergedInt(root, runtimeDefaultsRoot, haptics, fallbackHaptics, "intensity", "hapticIntensity", 42)
-                    .coerceIn(1, 100),
+                hapticIntensity = mergedInt(root, runtimeDefaultsRoot, haptics, fallbackHaptics, "intensity", "hapticIntensity", defaultHapticIntensity)
+                    .let(::hapticIntensityOf),
                 enterKeyBehavior = normalizeEnterKeyBehavior(
                     mergedString(root, runtimeDefaultsRoot, "enterKeyBehavior", EnterKeyBehaviors.SYSTEM),
                 ),
@@ -858,6 +865,9 @@ data class KeytaoAndroidImeConfig(
             }
         }
 
+        private fun hapticIntensityOf(stored: Int): Int =
+            if (stored == unchosenHapticIntensity) defaultHapticIntensity else stored.coerceIn(1, 100)
+
         private fun applyRuntimeSettings(
             config: KeytaoAndroidImeConfig,
             runtimeRoot: JSONObject?,
@@ -879,7 +889,7 @@ data class KeytaoAndroidImeConfig(
                     haptics?.has("intensity") == true -> haptics.optInt("intensity", config.hapticIntensity)
                     runtimeRoot.has("hapticIntensity") -> runtimeRoot.optInt("hapticIntensity", config.hapticIntensity)
                     else -> config.hapticIntensity
-                }.coerceIn(1, 100),
+                }.let(::hapticIntensityOf),
                 enterKeyBehavior = if (runtimeRoot.has("enterKeyBehavior")) {
                     normalizeEnterKeyBehavior(optJsonString(runtimeRoot, "enterKeyBehavior").orEmpty())
                 } else {

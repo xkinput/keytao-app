@@ -928,6 +928,18 @@ do {
     let damagedRuntimeURL = tempDir.appendingPathComponent("ios_ime_damaged.json")
     try Data(#"{"hapticIntensity": 77, "keyboardHeightScale": "bad", "longPressDelayMs": "bad"}"#.utf8).write(to: damagedRuntimeURL)
 
+    // 42, the old default, was stored with every other setting: nobody chose it.
+    let strengthURL = tempDir.appendingPathComponent("ios_ime_strength.json")
+    let baseJson = String(data: try JSONSerialization.data(withJSONObject: baseObj), encoding: .utf8)!
+    for (stored, strength) in [("{}", 60), (#"{"haptics":{"intensity":42}}"#, 60), (#"{"hapticIntensity":42}"#, 60),
+                               (#"{"haptics":{"intensity":20}}"#, 20), (#"{"haptics":{"intensity":43}}"#, 43)] {
+        try Data(stored.utf8).write(to: strengthURL)
+        for layout in [baseJson, nil] {
+            let config = KeyTaoIOSImeConfig.load(resolvedKeyboardJson: layout, userConfigURL: strengthURL)
+            expect(config.hapticIntensity, strength, "vibration strength of \(stored)")
+        }
+    }
+
     let mutations: [(String, (inout [String: Any]) -> Void)] = [
         ("numberRow", { $0["numberRow"] = "always" }),
         ("height", { $0["height"] = "tall" }),
