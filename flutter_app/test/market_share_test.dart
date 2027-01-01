@@ -21,7 +21,7 @@ import 'skin_fixture.dart' show byLabel;
 void main() {
   group('MarketSharePage', () {
     testWidgets(
-      'picks own theme/keyboard, previews via share_preview, shows own-picture note only when removedOwnPictures',
+      'picks own theme/keyboard, previews via share_preview, shows own-picture note only when hasOwnPictures',
       (tester) async {
         final core = MarketShareCore();
         final controller = MarketShareController(BridgePlatform.macOs, core);
@@ -45,14 +45,14 @@ void main() {
         expect(find.text('6/64'), findsOneWidget);
         expect(find.text('0/200'), findsOneWidget);
 
-        // Selecting theme with own picture shows 「自己的背景图不会分享」.
+        // Selecting theme with own picture shows 「图片会公开，请确认你有权分享。」.
         await tester.tap(find.byKey(const ValueKey('market-pick-theme-my.mist')));
         await settleMarket(tester);
         expect(
           core.previewRequests,
           contains((MarketKindDto.theme, 'my.mist')),
         );
-        expect(find.text('自己的背景图不会分享'), findsOneWidget);
+        expect(find.text('图片会公开，请确认你有权分享。'), findsOneWidget);
         expect(find.text('8/64'), findsOneWidget);
 
         // Switching to keyboard shows own keyboards and loads keyboard preview.
@@ -90,7 +90,7 @@ void main() {
           core.previewRequests,
           [(MarketKindDto.theme, 'my.mist')],
         );
-        expect(find.text('自己的背景图不会分享'), findsOneWidget);
+        expect(find.text('图片会公开，请确认你有权分享。'), findsOneWidget);
       },
     );
 
@@ -959,6 +959,174 @@ void main() {
           );
           await tester.tap(find.text('取消'));
           await settleMarket(tester);
+        }
+      },
+    );
+
+    testWidgets(
+      'repair F06: back during theme-with-pictures share asks to stop and cancels, plain theme pops immediately',
+      (tester) async {
+        final core = MarketShareCore();
+        final controller = MarketShareController(BridgePlatform.macOs, core);
+        final picTheme = core.fork(core.find('keytao.peach'), name: '带图主题');
+        core.ownPictureThemeIds.add(picTheme.id);
+        final hold = Completer<void>();
+        core.shareHold = hold;
+
+        final hostKey = GlobalKey<NavigatorState>();
+        await pumpMarketWidget(
+          tester,
+          core: core,
+          controller: controller,
+          size: const Size(960, 760),
+          child: Navigator(
+            key: hostKey,
+            onGenerateRoute: (_) => PageRouteBuilder<void>(
+              pageBuilder: (_, _, _) => const SizedBox(key: ValueKey('host-root')),
+            ),
+          ),
+        );
+        unawaited(
+          hostKey.currentState!.push(
+            PageRouteBuilder<void>(
+              pageBuilder: (_, _, _) => MarketSharePage(
+                controller: controller,
+                kind: MarketKindDto.theme,
+                localId: picTheme.id,
+              ),
+            ),
+          ),
+        );
+        await settleMarket(tester);
+
+        await tester.tap(find.byKey(const ValueKey('market-share-submit')));
+        await tester.pump();
+
+        // Attempt back pop while uploading theme with pictures -> must show stop confirmation!
+        unawaited(hostKey.currentState!.maybePop());
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(find.text('正在分享，确定要停止吗？'), findsOneWidget);
+        expect(find.byKey(const ValueKey('market-share-page')), findsOneWidget);
+        await tester.tap(find.text('停止'));
+        await settleMarket(tester);
+        expect(core.cancelSchemeShareCalls, 1);
+        expect(find.byKey(const ValueKey('market-share-page')), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'repair F07: picking another item clears _limitReached so 分享 re-enables',
+      (tester) async {
+        final core = MarketShareCore();
+        final controller = MarketShareController(BridgePlatform.macOs, core);
+        final t1 = core.fork(core.find('keytao.peach'), name: '主题一');
+        final t2 = core.fork(core.find('keytao.ridge'), name: '主题二');
+        core.shareError = const MarketErrorDto(
+          code: MarketErrorCodeDto.limitReached,
+          message: '已达到 30 项分享上限',
+        );
+
+        await pumpMarketWidget(
+          tester,
+          core: core,
+          controller: controller,
+          size: const Size(960, 760),
+          child: MarketSharePage(controller: controller),
+        );
+
+        await tester.tap(find.byKey(const ValueKey('market-share-submit')));
+        await settleMarket(tester);
+        expect(find.text('已达到 30 项分享上限'), findsOneWidget);
+
+        // Pick the second theme -> _limitReached must clear so 分享 works again!
+        core.shareError = null;
+        await tester.tap(find.text('主题二'));
+        await settleMarket(tester);
+        await tester.tap(find.byKey(const ValueKey('market-share-submit')));
+        await settleMarket(tester);
+        expect(core.shareRequests.any((r) => r.localId == t2.id), isTrue);
+        expect(t1.id, isNotEmpty);
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+
+    testWidgets(
+      'repair F08 (mine): caps concurrent marketLoadPictures to 4 and skips offscreen cards',
+      (tester) async {
+        final core = MarketShareCore();
+        final controller = MarketShareController(BridgePlatform.macOs, core);
+        final picId = 'custom-${'9' * 64}';
+        for (var i = 0; i < 16; i++) {
+          final id = 'm-${i.toString().padLeft(2, '0')}';
+          core.mineItems.add(
+            MarketItemDto(
+              id: id,
+              kind: MarketKindDto.theme,
+              name: '我的有图主题 $i',
+              description: '',
+              author: const MarketAuthorDto(id: 'a-me', name: '键友'),
+              formatVersion: 3,
+              contentHash: marketHash('mine-pic-$i'),
+              contentBytes: BigInt.from(1024),
+              publishedAt: '2027-01-02T00:00:00Z',
+              status: MarketItemStatusDto.published,
+              pictures: [
+                MarketPictureDto(
+                  id: picId,
+                  url: 'https://dl.keytao.rea.ink/market/pictures/$id.jpg',
+                  previewUrl: 'https://dl.keytao.rea.ink/market/pictures/$id-480.jpg',
+                  bytes: BigInt.from(1024),
+                  width: 64,
+                  height: 64,
+                ),
+              ],
+            ),
+          );
+          core.itemThemeIds[id] = 'keytao.peach';
+        }
+        var activePics = 0;
+        var peakPics = 0;
+        final gates = <Completer<MarketLoadedPicturesDto>>[];
+        core.onLoadPictures = (item, full) {
+          activePics++;
+          if (activePics > peakPics) peakPics = activePics;
+          final c = Completer<MarketLoadedPicturesDto>();
+          gates.add(c);
+          return c.future.whenComplete(() => activePics--);
+        };
+
+        await pumpMarketWidget(
+          tester,
+          core: core,
+          controller: controller,
+          size: const Size(390, 760),
+          child: MarketMinePage(controller: controller),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        expect(
+          peakPics,
+          lessThanOrEqualTo(4),
+          reason: 'MarketMinePage must cap concurrent marketLoadPictures to 4',
+        );
+        expect(
+          gates.length,
+          lessThan(16),
+          reason: 'MarketMinePage must not eagerly load pictures for all 16 offscreen items',
+        );
+
+        while (gates.isNotEmpty) {
+          final batch = List<Completer<MarketLoadedPicturesDto>>.of(gates);
+          gates.clear();
+          for (final g in batch) {
+            if (!g.isCompleted) {
+              g.complete(const MarketLoadedPicturesDto(dir: '', changed: false));
+            }
+          }
+          await tester.pump();
         }
       },
     );

@@ -536,3 +536,59 @@ async fn login_and_me_persist_level_and_badges_while_reading_legacy_users() {
     assert_eq!(refreshed.badges.len(), 1);
     assert_eq!(open_core(dir.path()).state().user.unwrap(), updated_user);
 }
+
+#[tokio::test]
+async fn repair_f14_429_long_retry_after_returns_immediately_without_retrying() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    core.import_legacy_state(Some("tok-429".into()), Some(json!({"id": 7})), false)
+        .unwrap();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_ref = hits.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            hits_ref.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"code":"rate_limited","error":"too fast"}"#;
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1800\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let started = Instant::now();
+    let resp = ApiClient::new(&core, &url)
+        .send_bytes(
+            reqwest::Method::POST,
+            "/api/market/pictures",
+            &[],
+            Some(b"abc".to_vec()),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    server.abort();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "429 with Retry-After > MAX_RETRY_AFTER must not auto-retry"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "429 with long Retry-After must return immediately, took {elapsed:?}"
+    );
+}

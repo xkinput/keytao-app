@@ -1015,7 +1015,7 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
   void initState() {
     super.initState();
     _dark = widget.initialDark;
-    _preview = widget.state.watchPreview(widget.item);
+    _preview = widget.state.watchPreview(widget.item, full: true);
     if (_preview.value.status == MarketPreviewStatus.ready) {
       _lastReady = _preview.value;
     }
@@ -1032,8 +1032,8 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
       } else if (_preview.value.status == MarketPreviewStatus.ready) {
         _lastReady = _preview.value;
       }
-      oldWidget.state.releasePreview(oldWidget.item);
-      _preview = widget.state.watchPreview(widget.item);
+      oldWidget.state.releasePreview(oldWidget.item, full: true);
+      _preview = widget.state.watchPreview(widget.item, full: true);
       if (_preview.value.status == MarketPreviewStatus.ready) {
         _lastReady = _preview.value;
       }
@@ -1042,7 +1042,7 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
 
   @override
   void dispose() {
-    widget.state.releasePreview(widget.item);
+    widget.state.releasePreview(widget.item, full: true);
     super.dispose();
   }
 
@@ -1211,10 +1211,14 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
                     looks: null,
                   ),
                 )
-              : buildMarketCandidatePreview(
-                  controller: c,
-                  theme: look,
-                  preedit: c.candidatePreviewPreedit ?? 'f',
+              : KeyedSubtree(
+                  key: ValueKey(entry.pictureRevision),
+                  child: buildMarketCandidatePreview(
+                    controller: c,
+                    theme: look,
+                    preedit: c.candidatePreviewPreedit ?? 'f',
+                    backgroundFallbackDirs: entry.detailPictureDirs,
+                  ),
                 ),
         ),
         PreviewStage.keyboard(
@@ -1231,10 +1235,12 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
                   ),
                 )
               : SizedBox(
+                  key: ValueKey(entry.pictureRevision),
                   width: 400,
                   child: buildMarketThemeKeyboardPreview(
                     controller: c,
                     theme: look,
+                    backgroundFallbackDirs: entry.detailPictureDirs,
                   ),
                 ),
         ),

@@ -26,6 +26,13 @@ const marketDescriptionMaxChars = 200;
 const marketSourceMaxChars = 300;
 const marketSchemeCopyrightDetail = '方案版权归原作者所有，如有侵权请举报。';
 const marketSchemeCopyrightShare = '方案版权归原作者所有，请确认你有权分享。';
+final _marketCustomPictureIdPattern = RegExp(r'^custom-[0-9a-f]{64}$');
+
+/// Whether [item] is a theme carrying at least one valid `custom-<sha256>`
+/// picture entry.
+bool marketItemHasValidPictures(MarketItemDto item) =>
+    item.kind == MarketKindDto.theme &&
+    item.pictures.any((p) => _marketCustomPictureIdPattern.hasMatch(p.id));
 
 String marketKindLabel(MarketKindDto kind) => switch (kind) {
   MarketKindDto.theme => '主题',
@@ -429,8 +436,11 @@ MarketUiError classifyMarketError(Object failure) {
       case MarketErrorCodeDto.rateLimited:
         final base = _safeUserMessage(raw, '操作过于频繁，请稍后再试');
         final waitSecs = failure.retryAfterSecs;
+        final stem = base
+            .replaceFirst(RegExp(r'[。！!]+$'), '')
+            .replaceFirst(RegExp(r'，请稍后再试$'), '');
         final text = waitSecs != null && waitSecs > 0
-            ? '${base.replaceFirst(RegExp(r'[。！!]+$'), '')}，请等待 ${formatMarketWaitTime(waitSecs)}后重试'
+            ? '$stem，请等待 ${formatMarketWaitTime(waitSecs)}后重试'
             : base;
         return MarketUiError(code: failure.code, message: text);
       case MarketErrorCodeDto.unauthorized:
@@ -478,6 +488,11 @@ MarketUiError classifyMarketError(Object failure) {
         return MarketUiError(
           code: failure.code,
           message: _safeUserMessage(raw, '不能喜欢自己分享的内容'),
+        );
+      case MarketErrorCodeDto.pictureMissing:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '主题图片尚未就绪，请重试'),
         );
     }
   }
@@ -603,10 +618,12 @@ Widget buildMarketCandidatePreview({
   required AppController controller,
   required Map<String, dynamic> theme,
   String? preedit,
+  List<String> backgroundFallbackDirs = const [],
 }) => Padding(
   padding: const EdgeInsets.all(AppSpace.s8),
   child: CandidatePanelPreview(
     userRoot: controller.info.userRoot,
+    backgroundFallbackDirs: backgroundFallbackDirs,
     fontCatalog: SystemFontCatalog.forController(controller),
     theme: theme,
     orientation: PanelOrientationDto.horizontal,
@@ -621,6 +638,7 @@ Widget buildMarketCandidatePreview({
 Widget buildMarketThemeKeyboardPreview({
   required AppController controller,
   required Map<String, dynamic> theme,
+  List<String> backgroundFallbackDirs = const [],
 }) {
   final keyboard =
       controller.keyboards.where((k) => k.current).firstOrNull ??
@@ -628,6 +646,7 @@ Widget buildMarketThemeKeyboardPreview({
   final activeVariant = keyboard == null ? null : activeVariantOf(keyboard);
   return CandidatePanelPreview(
     userRoot: controller.info.userRoot,
+    backgroundFallbackDirs: backgroundFallbackDirs,
     fontCatalog: SystemFontCatalog.forController(controller),
     theme: theme,
     orientation: PanelOrientationDto.horizontal,
@@ -659,12 +678,16 @@ class MarketLoadedThumb extends StatelessWidget {
     required this.kind,
     required this.loaded,
     required this.loading,
+    this.backgroundFallbackDirs = const [],
+    this.pictureRevision = 0,
   });
 
   final AppController controller;
   final MarketKindDto kind;
   final MarketLoadedItemDto? loaded;
   final bool loading;
+  final List<String> backgroundFallbackDirs;
+  final int pictureRevision;
 
   @override
   Widget build(BuildContext context) {
@@ -690,6 +713,8 @@ class MarketLoadedThumb extends StatelessWidget {
           return ThemeThumbnail.resolved(
             controller: controller,
             looks: (light: light, dark: dark),
+            backgroundFallbackDirs: backgroundFallbackDirs,
+            pictureRevision: pictureRevision,
           );
         }
       } else if (data.keyboardPreview case final preview?) {

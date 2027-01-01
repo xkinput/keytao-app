@@ -3,7 +3,7 @@
 //! Only user-owned themes and keyboards travel here; built-in items and quick
 //! adjustments of built-in themes travel via the profile (`look`).
 
-mod archive;
+pub(crate) mod archive;
 mod http;
 
 #[cfg(test)]
@@ -490,7 +490,7 @@ fn host_paths(host: &impl ImeHost) -> Result<(PathBuf, PathBuf), CoreError> {
     ))
 }
 
-fn notify_mobile_dir(host: &impl ImeHost, path: &Path) {
+pub(crate) fn notify_mobile_dir(host: &impl ImeHost, path: &Path) {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     if let Some(parent) = path.parent() {
         let _ = host.write_reload_stamp(parent);

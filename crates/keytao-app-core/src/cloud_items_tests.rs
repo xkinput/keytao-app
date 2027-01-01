@@ -4312,3 +4312,112 @@ fn stat_cache_rejects_mid_scan_theme_adjustment_and_image_changes() {
     .unwrap();
     assert!(!dirty7);
 }
+
+#[test]
+fn repair2_f06_install_validated_payload_rolls_back_created_images_and_guards_sibling_removal() {
+    let dev = TestDevice::new(101, true);
+    let bg_dir = dev.theme_path.with_file_name("theme-backgrounds");
+    fs::create_dir_all(&bg_dir).unwrap();
+
+    let new_img_bytes = sample_jpg_bytes(b"cloud-rollback-new");
+    let new_img_id = format!("custom-{:x}", Sha256::digest(&new_img_bytes));
+    let new_img_path = bg_dir.join(format!("{new_img_id}.jpg"));
+
+    let existing_img_bytes = sample_jpg_bytes(b"cloud-rollback-existing");
+    let existing_img_id = format!("custom-{:x}", Sha256::digest(&existing_img_bytes));
+    let existing_img_path = bg_dir.join(format!("{existing_img_id}.jpg"));
+    fs::write(&existing_img_path, &existing_img_bytes).unwrap();
+
+    // Invalid source_json (meta.id mismatch) forces save_cloud_theme / save_cloud_theme_if_unchanged to return Err
+    // right after install_theme_images has written new_img_path.
+    let mismatched_payload = archive::ValidatedCloudPayload::Theme(archive::UnpackedTheme {
+        source_json: json!({
+            "version": 1,
+            "meta": { "id": "my.other-id", "name": "Mismatch" },
+            "light": { "pc": { "panel": { "background": "#FFFFFF" } } }
+        })
+        .to_string(),
+        images: vec![
+            (existing_img_id.clone(), "jpg".into(), existing_img_bytes.clone()),
+            (new_img_id.clone(), "jpg".into(), new_img_bytes.clone()),
+        ],
+    });
+
+    // Site 3: expected_local_sha256 == None -> save_cloud_theme fails.
+    assert!(
+        archive::install_validated_payload(
+            "my.rollback-a",
+            &mismatched_payload,
+            &dev.theme_path,
+            &dev.keyboard_path,
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        !new_img_path.exists(),
+        "Site 3: newly created image must be removed when save_cloud_theme fails"
+    );
+    assert!(
+        existing_img_path.exists(),
+        "Site 3: pre-existing image must stay intact on rollback"
+    );
+
+    // Site 1: expected_local_sha256 == Some(_), but theme deleted locally -> save_cloud_theme fails.
+    assert!(
+        archive::install_validated_payload(
+            "my.rollback-missing",
+            &mismatched_payload,
+            &dev.theme_path,
+            &dev.keyboard_path,
+            Some("deadbeef"),
+        )
+        .is_err()
+    );
+    assert!(
+        !new_img_path.exists(),
+        "Site 1: newly created image must be removed when save_cloud_theme fails"
+    );
+    assert!(existing_img_path.exists());
+
+    // Site 2: expected_local_sha256 == Some(matching_sha), local theme exists -> save_cloud_theme_if_unchanged fails.
+    dev.write_own_theme("my.rollback-b", "本地主题", "#222222", None);
+    let local_sha = archive::pack_single_local_item(
+        CloudItemKind::Theme,
+        "my.rollback-b",
+        &dev.theme_path,
+        &dev.keyboard_path,
+    )
+    .unwrap()
+    .unwrap()
+    .sha256;
+    assert!(
+        archive::install_validated_payload(
+            "my.rollback-b",
+            &mismatched_payload,
+            &dev.theme_path,
+            &dev.keyboard_path,
+            Some(&local_sha),
+        )
+        .is_err()
+    );
+    assert!(
+        !new_img_path.exists(),
+        "Site 2: newly created image must be removed when save_cloud_theme_if_unchanged fails"
+    );
+    assert!(existing_img_path.exists());
+
+    // Item 8: remove_mismatched_sibling_image must only touch ids starting with "custom-".
+    let preset_sibling = bg_dir.join("dune-light.png");
+    fs::write(&preset_sibling, b"not-a-valid-image").unwrap();
+    let preset_jpg = sample_jpg_bytes(b"preset-dune");
+    archive::install_theme_images(
+        &dev.theme_path,
+        &[("dune-light".into(), "jpg".into(), preset_jpg)],
+    )
+    .unwrap();
+    assert!(
+        preset_sibling.exists(),
+        "non-custom sibling image must not be removed by remove_mismatched_sibling_image"
+    );
+}

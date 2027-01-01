@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{Cursor, Read, Write},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     time::UNIX_EPOCH,
 };
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -293,13 +293,13 @@ fn validate_jpeg(bytes: &[u8]) -> bool {
     false
 }
 
-fn custom_image_hash_matches(img_id: &str, bytes: &[u8]) -> bool {
+pub(crate) fn custom_image_hash_matches(img_id: &str, bytes: &[u8]) -> bool {
     img_id
         .strip_prefix("custom-")
         .is_none_or(|hex| format!("{:x}", Sha256::digest(bytes)).eq_ignore_ascii_case(hex))
 }
 
-fn check_no_symlinks_to(base: &Path, path: &Path) -> Result<(), CoreError> {
+pub(crate) fn check_no_symlinks_to(base: &Path, path: &Path) -> Result<(), CoreError> {
     for ancestor in path.ancestors().take_while(|a| *a != base) {
         match fs::symlink_metadata(ancestor) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -313,7 +313,7 @@ fn check_no_symlinks_to(base: &Path, path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn read_local_background_image(
+pub(crate) fn read_local_background_image(
     theme_path: &Path,
     img_id: &str,
 ) -> Result<Option<(String, Vec<u8>)>, CoreError> {
@@ -974,12 +974,33 @@ pub(crate) fn validate_downloaded_payload(
     }
 }
 
-fn install_theme_images(
+fn remove_mismatched_sibling_image(bg_dir: &Path, img_id: &str, ext: &str) {
+    if !img_id.starts_with("custom-") {
+        return;
+    }
+    let other_ext = if ext == "jpg" { "png" } else { "jpg" };
+    let sibling = bg_dir.join(format!("{img_id}.{other_ext}"));
+    if fs::symlink_metadata(&sibling).is_ok_and(|meta| meta.is_file())
+        && !fs::read(&sibling)
+            .ok()
+            .is_some_and(|bytes| custom_image_hash_matches(img_id, &bytes))
+    {
+        let _ = fs::remove_file(&sibling);
+    }
+}
+
+pub(crate) fn remove_created_theme_images(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub(crate) fn install_theme_images(
     theme_path: &Path,
     images: &[(String, String, Vec<u8>)],
-) -> Result<(), CoreError> {
+) -> Result<Vec<PathBuf>, CoreError> {
     if images.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let parent = theme_path.parent().unwrap_or_else(|| Path::new("."));
     let bg_dir = theme_path.with_file_name("theme-backgrounds");
@@ -996,24 +1017,39 @@ fn install_theme_images(
         {
             return Err(CoreError::Other("云端主题图片无效或校验失败".into()));
         }
+    }
+    let mut created = Vec::new();
+    for (img_id, ext, bytes) in images {
         let target = bg_dir.join(format!("{img_id}.{ext}"));
-        match fs::symlink_metadata(&target) {
+        let existed_before = match fs::symlink_metadata(&target) {
             Ok(meta) if !meta.is_file() => {
+                remove_created_theme_images(&created);
                 return Err(CoreError::Other("主题图片路径不是常规文件".into()));
             }
             Ok(meta)
                 if meta.len() == bytes.len() as u64
                     && fs::read(&target).ok().as_deref() == Some(bytes.as_slice()) =>
             {
+                remove_mismatched_sibling_image(&bg_dir, img_id, ext);
                 continue;
             }
-            Ok(_) => (),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
-            Err(err) => return Err(CoreError::Io(err)),
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                remove_created_theme_images(&created);
+                return Err(CoreError::Io(err));
+            }
+        };
+        if let Err(err) = keytao_core::write_file_atomic(&target, bytes) {
+            remove_created_theme_images(&created);
+            return Err(CoreError::Io(err));
         }
-        keytao_core::write_file_atomic(&target, bytes)?;
+        if !existed_before {
+            created.push(target);
+        }
+        remove_mismatched_sibling_image(&bg_dir, img_id, ext);
     }
-    Ok(())
+    Ok(created)
 }
 
 pub(crate) enum InstallOutcome {
@@ -1037,9 +1073,13 @@ pub(crate) fn install_validated_payload(
                     .map_err(CoreError::Other)?
                 else {
                     // Deleted locally during download; proceed to install cleanly or check below.
-                    install_theme_images(theme_path, &unpacked.images)?;
-                    theme_store::save_cloud_theme(theme_path, key, &unpacked.source_json)
-                        .map_err(CoreError::Other)?;
+                    let created = install_theme_images(theme_path, &unpacked.images)?;
+                    if let Err(err) =
+                        theme_store::save_cloud_theme(theme_path, key, &unpacked.source_json)
+                    {
+                        remove_created_theme_images(&created);
+                        return Err(CoreError::Other(err));
+                    }
                     return Ok(InstallOutcome::Installed {
                         has_image: !unpacked.images.is_empty(),
                     });
@@ -1049,26 +1089,35 @@ pub(crate) fn install_validated_payload(
                 if !current_packed.sha256.eq_ignore_ascii_case(expected_sha) {
                     return Ok(InstallOutcome::LocalChanged);
                 }
-                install_theme_images(theme_path, &unpacked.images)?;
+                let created = install_theme_images(theme_path, &unpacked.images)?;
                 match theme_store::save_cloud_theme_if_unchanged(
                     theme_path,
                     key,
                     &unpacked.source_json,
                     &expected_export,
-                )
-                .map_err(CoreError::Other)?
-                {
-                    theme_store::CloudThemeSaveOutcome::Saved(_) => Ok(InstallOutcome::Installed {
-                        has_image: !unpacked.images.is_empty(),
-                    }),
-                    theme_store::CloudThemeSaveOutcome::LocalChanged => {
+                ) {
+                    Ok(theme_store::CloudThemeSaveOutcome::Saved(_)) => {
+                        Ok(InstallOutcome::Installed {
+                            has_image: !unpacked.images.is_empty(),
+                        })
+                    }
+                    Ok(theme_store::CloudThemeSaveOutcome::LocalChanged) => {
+                        remove_created_theme_images(&created);
                         Ok(InstallOutcome::LocalChanged)
+                    }
+                    Err(err) => {
+                        remove_created_theme_images(&created);
+                        Err(CoreError::Other(err))
                     }
                 }
             } else {
-                install_theme_images(theme_path, &unpacked.images)?;
-                theme_store::save_cloud_theme(theme_path, key, &unpacked.source_json)
-                    .map_err(CoreError::Other)?;
+                let created = install_theme_images(theme_path, &unpacked.images)?;
+                if let Err(err) =
+                    theme_store::save_cloud_theme(theme_path, key, &unpacked.source_json)
+                {
+                    remove_created_theme_images(&created);
+                    return Err(CoreError::Other(err));
+                }
                 Ok(InstallOutcome::Installed {
                     has_image: !unpacked.images.is_empty(),
                 })

@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show SynchronousFuture;
+import 'package:flutter/foundation.dart'
+    show SynchronousFuture, visibleForTesting;
 import 'package:flutter/widgets.dart';
 
 const themeBackgroundPresets = {
@@ -130,7 +132,26 @@ class CoverResizeImage extends ImageProvider<CoverResizeImageKey> {
       );
     }
 
-    return imageProvider.loadImage(key._providerCacheKey, decodeCover);
+    final completer = imageProvider.loadImage(
+      key._providerCacheKey,
+      decodeCover,
+    );
+    late final ImageStreamListener cleanup;
+    cleanup = ImageStreamListener(
+      (info, _) {
+        info.dispose();
+        completer.removeListener(cleanup);
+      },
+      onError: (_, _) {
+        completer.removeListener(cleanup);
+        PaintingBinding.instance.imageCache.evict(key);
+        if (imageProvider case final FileImage file) {
+          _forgetCustomBackgroundPath(file.file.path);
+        }
+      },
+    );
+    completer.addListener(cleanup);
+    return completer;
   }
 }
 
@@ -174,23 +195,97 @@ ImageProvider themeBackgroundPreviewProvider(
   return ResizeImage.resizeIfNeeded(cacheWidth, cacheHeight, provider);
 }
 
-FileImage? themeBackgroundImage(String? root, Object? id) {
-  if (root == null ||
-      root.isEmpty ||
-      id is! String ||
-      !(themeBackgroundPresets.containsKey(id) ||
-          _retiredThemeBackgrounds.contains(id) ||
-          _customBackgroundId.hasMatch(id))) {
+const _maxResolvedCustomBackgrounds = 64;
+final LinkedHashMap<String, FileImage> _resolvedCustomBackgrounds =
+    LinkedHashMap<String, FileImage>();
+
+String _customBackgroundCacheKey(
+  String? root,
+  String id,
+  List<String> fallbackDirs,
+) => fallbackDirs.isEmpty
+    ? '${root ?? ''}\x00$id'
+    : '${root ?? ''}\x00$id\x00${fallbackDirs.join('\x00')}';
+
+FileImage _rememberCustomBackground(String key, FileImage image) {
+  _resolvedCustomBackgrounds.remove(key);
+  while (_resolvedCustomBackgrounds.length >= _maxResolvedCustomBackgrounds) {
+    _resolvedCustomBackgrounds.remove(_resolvedCustomBackgrounds.keys.first);
+  }
+  return _resolvedCustomBackgrounds[key] = image;
+}
+
+void _forgetCustomBackgroundPath(String path) {
+  _resolvedCustomBackgrounds.removeWhere((_, image) => image.file.path == path);
+}
+
+@visibleForTesting
+void resetThemeBackgroundImageCacheForTest() =>
+    _resolvedCustomBackgrounds.clear();
+
+FileImage? themeBackgroundImage(
+  String? root,
+  Object? id, {
+  List<String> fallbackDirs = const [],
+}) {
+  if (id is! String) return null;
+  final isCustom = _customBackgroundId.hasMatch(id);
+  if (!isCustom &&
+      !themeBackgroundPresets.containsKey(id) &&
+      !_retiredThemeBackgrounds.contains(id)) {
     return null;
   }
-  final dir = Directory(root).uri;
-  if (themeBackgroundPresets.containsKey(id)) {
-    final jpg = File.fromUri(dir.resolve('theme-backgrounds/$id.jpg'));
-    if (jpg.existsSync()) return FileImage(jpg);
+  final cacheKey = isCustom
+      ? _customBackgroundCacheKey(root, id, fallbackDirs)
+      : null;
+  if (cacheKey != null) {
+    final cached = _resolvedCustomBackgrounds.remove(cacheKey);
+    if (cached != null) {
+      return _resolvedCustomBackgrounds[cacheKey] = cached;
+    }
   }
-  return FileImage(
-    File.fromUri(dir.resolve('theme-backgrounds/$id.png')),
-  );
+  final hasRoot = root != null && root.isNotEmpty;
+  if (hasRoot) {
+    final dir = Directory(root).uri;
+    final jpg = File.fromUri(dir.resolve('theme-backgrounds/$id.jpg'));
+    if (jpg.existsSync()) {
+      final image = FileImage(jpg);
+      return cacheKey != null
+          ? _rememberCustomBackground(cacheKey, image)
+          : image;
+    }
+    final png = File.fromUri(dir.resolve('theme-backgrounds/$id.png'));
+    if (png.existsSync()) {
+      final image = FileImage(png);
+      return cacheKey != null
+          ? _rememberCustomBackground(cacheKey, image)
+          : image;
+    }
+  }
+  for (final extra in fallbackDirs) {
+    if (extra.isEmpty) continue;
+    final dir = Directory(extra).uri;
+    final jpg = File.fromUri(dir.resolve('$id.jpg'));
+    if (jpg.existsSync()) {
+      final image = FileImage(jpg);
+      return cacheKey != null
+          ? _rememberCustomBackground(cacheKey, image)
+          : image;
+    }
+    final png = File.fromUri(dir.resolve('$id.png'));
+    if (png.existsSync()) {
+      final image = FileImage(png);
+      return cacheKey != null
+          ? _rememberCustomBackground(cacheKey, image)
+          : image;
+    }
+  }
+  if (hasRoot && fallbackDirs.isEmpty) {
+    return FileImage(
+      File.fromUri(Directory(root).uri.resolve('theme-backgrounds/$id.png')),
+    );
+  }
+  return null;
 }
 
 Widget? themePreviewImage(
@@ -200,8 +295,9 @@ Widget? themePreviewImage(
   BoxFit fit = BoxFit.cover,
   int? cacheWidth,
   int? cacheHeight,
+  List<String> fallbackDirs = const [],
 }) {
-  final file = themeBackgroundImage(root, id);
+  final file = themeBackgroundImage(root, id, fallbackDirs: fallbackDirs);
   if (file == null) return null;
   final image = themeBackgroundPreviewProvider(
     file,
@@ -216,7 +312,11 @@ Widget? themePreviewImage(
     excludeFromSemantics: true,
     opacity: AlwaysStoppedAnimation(background.a),
     frameBuilder: (_, child, frame, _) => frame == null ? fallback() : child,
-    errorBuilder: (_, _, _) => fallback(),
+    errorBuilder: (_, _, _) {
+      _forgetCustomBackgroundPath(file.file.path);
+      unawaited(image.evict());
+      return fallback();
+    },
   );
 }
 
@@ -229,6 +329,7 @@ Widget? themePreviewPanelBackdrop(
   BoxFit fit = BoxFit.cover,
   int? cacheWidth,
   int? cacheHeight,
+  List<String> fallbackDirs = const [],
 }) {
   final image = themePreviewImage(
     root,
@@ -237,6 +338,7 @@ Widget? themePreviewPanelBackdrop(
     fit: fit,
     cacheWidth: cacheWidth,
     cacheHeight: cacheHeight,
+    fallbackDirs: fallbackDirs,
   );
   final sigma = switch (material) {
     'frosted' => 12.0,

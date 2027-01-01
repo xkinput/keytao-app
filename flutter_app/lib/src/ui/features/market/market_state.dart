@@ -25,7 +25,11 @@ import '../../../rust/api/types.dart';
 import '../input/scheme_view.dart' show conversionJob;
 import '../skin/theme_thumbnail.dart' show ThemeLooks;
 import 'market_share_support.dart'
-    show classifyMarketError, decodePreviewTheme, marketCatalogRevision;
+    show
+        classifyMarketError,
+        decodePreviewTheme,
+        marketCatalogRevision,
+        marketItemHasValidPictures;
 
 /// Loading status of a single market item's rendered preview.
 enum MarketPreviewStatus { idle, loading, ready, broken, offline, needsUpdate }
@@ -38,6 +42,9 @@ class MarketPreviewEntry {
     this.keyboardPreview,
     this.schemeInfo,
     this.contentHash,
+    this.previewPictureDir,
+    this.fullPictureDir,
+    this.pictureRevision = 0,
   });
 
   const MarketPreviewEntry.idle() : this(status: MarketPreviewStatus.idle);
@@ -54,6 +61,35 @@ class MarketPreviewEntry {
   final KeyboardImportPreviewDto? keyboardPreview;
   final MarketSchemeInfoDto? schemeInfo;
   final String? contentHash;
+  final String? previewPictureDir;
+  final String? fullPictureDir;
+  final int pictureRevision;
+
+  List<String> get cardPictureDirs => [
+    if (previewPictureDir != null && previewPictureDir!.isNotEmpty)
+      previewPictureDir!,
+    if (fullPictureDir != null && fullPictureDir!.isNotEmpty) fullPictureDir!,
+  ];
+
+  List<String> get detailPictureDirs => [
+    if (fullPictureDir != null && fullPictureDir!.isNotEmpty) fullPictureDir!,
+    if (previewPictureDir != null && previewPictureDir!.isNotEmpty)
+      previewPictureDir!,
+  ];
+
+  MarketPreviewEntry withPictures({
+    String? previewDir,
+    String? fullDir,
+  }) => MarketPreviewEntry(
+    status: status,
+    themeLooks: themeLooks,
+    keyboardPreview: keyboardPreview,
+    schemeInfo: schemeInfo,
+    contentHash: contentHash,
+    previewPictureDir: previewDir ?? previewPictureDir,
+    fullPictureDir: fullDir ?? fullPictureDir,
+    pictureRevision: pictureRevision + 1,
+  );
 }
 
 /// Shared state for the online market browse slice: list, paging, debounced
@@ -86,6 +122,7 @@ class MarketState extends ChangeNotifier {
   static const maxKeyboardFormatVersion = 2;
   static const searchDebounce = Duration(milliseconds: 300);
   static const maxConcurrentPreviews = 4;
+  static const maxConcurrentPictureLoads = 4;
 
   /// Maximum number of resolved theme/keyboard/scheme previews kept in memory at
   /// once. Scrolling through 200 items evicts the least-recently-used entries
@@ -153,16 +190,23 @@ class MarketState extends ChangeNotifier {
   final Set<String> _brokenPreviews = {};
   final Map<String, ValueNotifier<MarketPreviewEntry>> _previewNotifiers = {};
   final Map<String, int> _previewWatchers = {};
+  final Map<String, int> _detailWatchers = {};
   final Set<String> _priorityKeys = {};
   final List<MarketItemDto> _previewQueue = [];
+  final List<({MarketItemDto item, bool full})> _pictureQueue = [];
   final Set<String> _inFlightPreviews = {};
+  final Set<String> _inFlightPictures = {};
   bool _pumpScheduled = false;
+  bool _picturePumpScheduled = false;
   int _peakConcurrentPreviews = 0;
 
   static String previewKeyOf(MarketItemDto item) =>
       '${item.id}:${item.contentHash}';
 
   bool _hasWatchers(String key) => (_previewWatchers[key] ?? 0) > 0;
+  bool _hasDetailWatchers(String key) => (_detailWatchers[key] ?? 0) > 0;
+  bool _hasCardWatchers(String key) =>
+      (_previewWatchers[key] ?? 0) > (_detailWatchers[key] ?? 0);
 
   MarketKindDto get kind => _kind;
   MarketSortDto get sort => _sort;
@@ -446,6 +490,10 @@ class MarketState extends ChangeNotifier {
     }
     _previewNotifiers.clear();
     _previewWatchers.clear();
+    _detailWatchers.clear();
+    _priorityKeys.clear();
+    _previewQueue.clear();
+    _pictureQueue.clear();
     super.dispose();
   }
 
@@ -649,15 +697,6 @@ class MarketState extends ChangeNotifier {
       if (controller.accountUser != null) syncAccountMarketState(force: true),
       _fetchFirstPage(showSkeleton: _items.isEmpty),
     ]);
-    // Re-queue mounted cards whose previews were still idle due to offline state.
-    for (final item in visibleItems) {
-      final key = previewKeyOf(item);
-      if (_hasWatchers(key) &&
-          !needsAppUpdate(item) &&
-          !_previewCache.containsKey(key)) {
-        _enqueuePreview(item);
-      }
-    }
   }
 
   bool _isOfflineError(Object failure) =>
@@ -702,6 +741,26 @@ class MarketState extends ChangeNotifier {
       _error = null;
       _hasLoaded = true;
       _catalogDirty = false;
+      for (final item in visibleItems) {
+        final key = previewKeyOf(item);
+        if (!_hasWatchers(key) || needsAppUpdate(item)) continue;
+        final full = _hasDetailWatchers(key);
+        if (!_previewCache.containsKey(key)) {
+          if (!_brokenPreviews.contains(key)) {
+            _enqueuePreview(item, front: full);
+          }
+        } else if (marketItemHasValidPictures(item)) {
+          _enqueuePictures(item, full: full, front: full);
+        }
+      }
+      if (_previewQueue.isNotEmpty && !_pumpScheduled) {
+        _pumpScheduled = true;
+        Future.microtask(_pumpPreviews);
+      }
+      if (_pictureQueue.isNotEmpty && !_picturePumpScheduled) {
+        _picturePumpScheduled = true;
+        Future.microtask(_pumpPictures);
+      }
     } catch (failure) {
       if (_disposed || seq != _listSeq) return;
       if (_isOfflineError(failure)) {
@@ -776,9 +835,18 @@ class MarketState extends ChangeNotifier {
 
   // ---------- Lazy preview loading (max 4 concurrent, LRU cap 40) ----------
 
-  ValueListenable<MarketPreviewEntry> watchPreview(MarketItemDto item) {
+  ValueListenable<MarketPreviewEntry> watchPreview(
+    MarketItemDto item, {
+    bool full = false,
+  }) {
     final key = previewKeyOf(item);
     _previewWatchers[key] = (_previewWatchers[key] ?? 0) + 1;
+    if (full) {
+      _detailWatchers[key] = (_detailWatchers[key] ?? 0) + 1;
+      _pictureQueue.removeWhere(
+        (queued) => !queued.full && previewKeyOf(queued.item) == key,
+      );
+    }
     if (needsAppUpdate(item)) {
       return _notifierFor(key, const MarketPreviewEntry.needsUpdate());
     }
@@ -787,6 +855,13 @@ class MarketState extends ChangeNotifier {
       // Promote to most-recently-used.
       _previewCache.remove(key);
       _previewCache[key] = cached;
+      if (marketItemHasValidPictures(item)) {
+        if (full) {
+          _enqueuePictures(item, full: true, front: true);
+        } else if (!_hasDetailWatchers(key)) {
+          _enqueuePictures(item, full: false);
+        }
+      }
       return _notifierFor(key, cached);
     }
     if (_brokenPreviews.contains(key)) {
@@ -796,32 +871,62 @@ class MarketState extends ChangeNotifier {
       return _notifierFor(key, const MarketPreviewEntry.offline());
     }
     final notifier = _notifierFor(key, const MarketPreviewEntry.idle());
-    _enqueuePreview(item);
+    _enqueuePreview(item, front: full);
     return notifier;
   }
 
   void requestDetailPreview(MarketItemDto item) {
     if (needsAppUpdate(item)) return;
     final key = previewKeyOf(item);
+    if (marketItemHasValidPictures(item)) {
+      _pictureQueue.removeWhere(
+        (queued) => !queued.full && previewKeyOf(queued.item) == key,
+      );
+    }
     final cached = _previewCache[key];
     if (cached != null) {
       _previewCache.remove(key);
       _previewCache[key] = cached;
+      if (marketItemHasValidPictures(item)) {
+        _enqueuePictures(item, full: true, front: true);
+      }
       return;
     }
     _priorityKeys.add(key);
     _enqueuePreview(item, front: true);
   }
 
-  void releasePreview(MarketItemDto item) {
+  void releasePreview(MarketItemDto item, {bool full = false}) {
     final key = previewKeyOf(item);
+    if (full) {
+      final remainingDetail = (_detailWatchers[key] ?? 0) - 1;
+      if (remainingDetail > 0) {
+        _detailWatchers[key] = remainingDetail;
+      } else {
+        _detailWatchers.remove(key);
+        _pictureQueue.removeWhere(
+          (queued) => queued.full && previewKeyOf(queued.item) == key,
+        );
+      }
+    }
     final remaining = (_previewWatchers[key] ?? 0) - 1;
     if (remaining > 0) {
       _previewWatchers[key] = remaining;
+      if (!_hasCardWatchers(key)) {
+        _pictureQueue.removeWhere(
+          (queued) => !queued.full && previewKeyOf(queued.item) == key,
+        );
+      } else if (full &&
+          !_hasDetailWatchers(key) &&
+          _previewCache.containsKey(key) &&
+          marketItemHasValidPictures(item)) {
+        _enqueuePictures(item, full: false);
+      }
       return;
     }
     _previewWatchers.remove(key);
     _previewQueue.removeWhere((queued) => previewKeyOf(queued) == key);
+    _pictureQueue.removeWhere((queued) => previewKeyOf(queued.item) == key);
     if (!_previewCache.containsKey(key) &&
         !_inFlightPreviews.contains(key) &&
         !_priorityKeys.contains(key)) {
@@ -914,6 +1019,13 @@ class MarketState extends ChangeNotifier {
       } else {
         _putPreviewCache(key, entry);
         _setPreview(key, entry);
+        if (marketItemHasValidPictures(item)) {
+          if (_hasDetailWatchers(key)) {
+            _enqueuePictures(item, full: true, front: true);
+          } else if (_hasCardWatchers(key)) {
+            _enqueuePictures(item, full: false);
+          }
+        }
       }
     } catch (failure) {
       if (_disposed) return;
@@ -936,6 +1048,96 @@ class MarketState extends ChangeNotifier {
       }
       if (!_disposed && _previewQueue.isNotEmpty) {
         _pumpPreviews();
+      }
+    }
+  }
+
+  void _enqueuePictures(
+    MarketItemDto item, {
+    required bool full,
+    bool front = false,
+  }) {
+    if (_disposed || _offline) return;
+    final key = previewKeyOf(item);
+    final flightKey = '$key:${full ? 'full' : 'preview'}';
+    if (_inFlightPictures.contains(flightKey)) return;
+    if (full) {
+      _pictureQueue.removeWhere(
+        (queued) => !queued.full && previewKeyOf(queued.item) == key,
+      );
+    }
+    final existingIdx = _pictureQueue.indexWhere(
+      (queued) => queued.full == full && previewKeyOf(queued.item) == key,
+    );
+    if (existingIdx != -1) {
+      if (front && existingIdx != 0) {
+        final existing = _pictureQueue.removeAt(existingIdx);
+        _pictureQueue.insert(0, existing);
+      }
+      return;
+    }
+    final req = (item: item, full: full);
+    if (front) {
+      _pictureQueue.insert(0, req);
+    } else {
+      _pictureQueue.add(req);
+    }
+    if (!_picturePumpScheduled) {
+      _picturePumpScheduled = true;
+      Future.microtask(_pumpPictures);
+    }
+  }
+
+  void _pumpPictures() {
+    _picturePumpScheduled = false;
+    if (_disposed || _offline) return;
+    while (_inFlightPictures.length < maxConcurrentPictureLoads &&
+        _pictureQueue.isNotEmpty) {
+      final req = _pictureQueue.removeAt(0);
+      final key = previewKeyOf(req.item);
+      final flightKey = '$key:${req.full ? 'full' : 'preview'}';
+      if (_inFlightPictures.contains(flightKey)) continue;
+      if (req.full) {
+        if (!_hasDetailWatchers(key)) continue;
+      } else {
+        if (!_hasCardWatchers(key) || _hasDetailWatchers(key)) continue;
+      }
+      _inFlightPictures.add(flightKey);
+      unawaited(_fetchPictures(req.item, key, full: req.full));
+    }
+  }
+
+  Future<void> _fetchPictures(
+    MarketItemDto item,
+    String key, {
+    required bool full,
+  }) async {
+    final flightKey = '$key:${full ? 'full' : 'preview'}';
+    try {
+      final res = await market.marketLoadPictures(item: item, full: full);
+      if (_disposed || res.dir.isEmpty) return;
+      final current = _previewCache[key] ?? _previewNotifiers[key]?.value;
+      if (current == null || current.status != MarketPreviewStatus.ready) {
+        return;
+      }
+      final isNewDir = full
+          ? current.fullPictureDir != res.dir
+          : current.previewPictureDir != res.dir;
+      if (!res.changed && !isNewDir) return;
+      final updated = current.withPictures(
+        previewDir: full ? null : res.dir,
+        fullDir: full ? res.dir : null,
+      );
+      if (_previewCache.containsKey(key)) {
+        _previewCache[key] = updated;
+      }
+      _setPreview(key, updated);
+    } catch (_) {
+      // Missing pictures keep showing the theme's background colour, never an error.
+    } finally {
+      _inFlightPictures.remove(flightKey);
+      if (!_disposed && _pictureQueue.isNotEmpty) {
+        _pumpPictures();
       }
     }
   }
@@ -968,6 +1170,7 @@ class MarketState extends ChangeNotifier {
           status: MarketPreviewStatus.ready,
           themeLooks: (light: light, dark: dark),
           contentHash: loaded.contentHash,
+          previewPictureDir: loaded.pictureCacheDir,
         );
       }
       final kb = loaded.keyboardPreview;
@@ -1022,6 +1225,9 @@ class MarketState extends ChangeNotifier {
       _previewNotifiers.remove(key)?.dispose();
     }
     _previewQueue.removeWhere((item) => !_hasWatchers(previewKeyOf(item)));
+    _pictureQueue.removeWhere(
+      (req) => !_hasWatchers(previewKeyOf(req.item)),
+    );
   }
 
   // ---------- Download, Use, Report, Block ----------

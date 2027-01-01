@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -41,6 +42,7 @@ void main() {
   group('tab', () => _shots(_tab));
   group('schemes', () => _shots(_schemes));
   group('repair3', () => _shots(_repair3));
+  group('own-pictures', () => _shots(_ownPictures));
 }
 
 void _shots(Future<void> Function(_Market m) body) => shots((s) async {
@@ -716,6 +718,151 @@ Future<void> _repair3(_Market m) async {
     await s.tap(find.byKey(const ValueKey('market-card-open-s-01')));
     await s.settle();
     await s.shoot('market-scheme-detail-offline');
+  } finally {
+    s.tester.view.physicalSize = s.size;
+  }
+}
+
+Future<void> _ownPictures(_Market m) async {
+  final s = m.s;
+  final isPhone = s.device == 'phone-390';
+  final isDesktopLight =
+      s.device == 'desktop-1200' && s.brightness == Brightness.light;
+  if (!isPhone && !isDesktopLight) return;
+
+  final targetSize = isDesktopLight ? const Size(1280, 820) : s.size;
+  final previewCache = Directory.systemTemp.createTempSync(
+    'keytao-mkt-pic-shots-',
+  );
+  addTearDown(() => previewCache.deleteSync(recursive: true));
+
+  final dayPanelId = 'custom-${'1' * 64}';
+  final dayKbId = 'custom-${'2' * 64}';
+  final nightPanelId = 'custom-${'3' * 64}';
+  final nightKbId = 'custom-${'4' * 64}';
+  final mapFiles = {
+    dayPanelId: '../crates/keytao-theme/backgrounds/sky-day-panel.jpg',
+    dayKbId: '../crates/keytao-theme/backgrounds/sky-day.jpg',
+    nightPanelId: '../crates/keytao-theme/backgrounds/ridge-night-panel.jpg',
+    nightKbId: '../crates/keytao-theme/backgrounds/ridge-night.jpg',
+  };
+  for (final entry in mapFiles.entries) {
+    File(entry.value).copySync('${previewCache.path}/${entry.key}.jpg');
+  }
+
+  await s.tester.runAsync(() async {
+    final context = s.tester.element(find.byType(SizedBox));
+    for (final id in mapFiles.keys) {
+      final image = themeBackgroundImage(
+        null,
+        id,
+        fallbackDirs: [previewCache.path],
+      )!;
+      await precacheImage(image, context);
+      for (final (width, height) in const [
+        (320, 240),
+        (480, 240),
+        (480, 320),
+        (640, 240),
+        (640, 320),
+      ]) {
+        if (context.mounted) {
+          await precacheImage(
+            CoverResizeImage(image, minWidth: width, minHeight: height),
+            context,
+          );
+        }
+      }
+    }
+  });
+
+  final picItem = MarketItemDto(
+    id: 't-own-pic',
+    kind: MarketKindDto.theme,
+    name: '晴空远山',
+    description: '带自定义壁纸的昼夜主题',
+    author: const MarketAuthorDto(id: 'a-pic', name: '林间松'),
+    formatVersion: 3,
+    contentHash: 'a'.padRight(64, '1'),
+    contentBytes: BigInt.from(1840),
+    publishedAt: '2027-01-02T00:00:00Z',
+    downloadCount: 326,
+    likeCount: 84,
+    pictures: [
+      for (final id in mapFiles.keys)
+        MarketPictureDto(
+          id: id,
+          url: 'https://dl.keytao.rea.ink/market/pictures/$id.jpg',
+          previewUrl: 'https://dl.keytao.rea.ink/market/pictures/$id-480.jpg',
+          bytes: BigInt.from(65536),
+          width: 1200,
+          height: 800,
+        ),
+    ],
+  );
+  final plainItem = MarketItemDto(
+    id: 't-plain',
+    kind: MarketKindDto.theme,
+    name: '青瓷素纸',
+    description: '纯色主题',
+    author: const MarketAuthorDto(id: 'a-plain', name: '素墨'),
+    formatVersion: 3,
+    contentHash: 'b'.padRight(64, '2'),
+    contentBytes: BigInt.from(920),
+    publishedAt: '2027-01-02T00:00:00Z',
+    downloadCount: 192,
+    likeCount: 41,
+  );
+
+  s.tester.view.physicalSize = targetSize;
+  try {
+    RustLib.dispose();
+    final core = MarketCore(
+      themeSeeds: [
+        MarketSeedItem(item: picItem, backingThemeId: 'keytao.sky'),
+        MarketSeedItem(item: plainItem, backingThemeId: 'keytao.peach'),
+      ],
+    );
+    core.onLoad = (item) async {
+      final backing = core.find(
+        item.id == picItem.id ? 'keytao.sky' : 'keytao.peach',
+      );
+      Map<String, dynamic> buildLook(Map<String, dynamic> raw, bool dark) {
+        final copy = jsonDecode(jsonEncode(raw)) as Map<String, dynamic>;
+        final font = copy['font'];
+        if (font is Map && font['effectiveFamily'] == null) {
+          font['effectiveFamily'] = 'packages/forui/Inter';
+        }
+        if (item.id == picItem.id) {
+          (copy['panel'] as Map)['backgroundImage'] =
+              dark ? nightPanelId : dayPanelId;
+          ((copy['mobile'] as Map)['keyboard'] as Map)['backgroundImage'] =
+              dark ? nightKbId : dayKbId;
+        }
+        return copy;
+      }
+
+      return MarketLoadedItemDto(
+        kind: MarketKindDto.theme,
+        contentHash: item.contentHash,
+        fromCache: false,
+        lightPreviewJson: jsonEncode(buildLook(backing.looks['light'], false)),
+        darkPreviewJson: jsonEncode(buildLook(backing.looks['dark'], true)),
+        pictureCacheDir: item.id == picItem.id ? previewCache.path : null,
+      );
+    };
+    core.onLoadPictures = (item, full) async => MarketLoadedPicturesDto(
+      dir: item.id == picItem.id ? previewCache.path : '',
+      changed: false,
+    );
+    RustLib.initMock(api: core);
+    final app = MarketController(s.platform, core, userRoot: _root);
+    app.candidatePageSize = 5;
+    await s.open(app, page: AppPage.market);
+    s.tester.view.physicalSize = targetSize;
+    await s.settle();
+    await s.settle();
+    await s.shoot(isDesktopLight ? '1280-market-pictures' : 'market-pictures');
   } finally {
     s.tester.view.physicalSize = s.size;
   }

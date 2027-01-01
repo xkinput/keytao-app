@@ -45,6 +45,16 @@ use std::{
 #[path = "market_tests.rs"]
 mod market_tests;
 
+#[path = "market_pictures.rs"]
+mod market_pictures;
+
+use market_pictures::{
+    MAX_MARKET_THEME_PICTURES, PreparedPicture, collect_custom_picture_ids_in_value,
+    fetch_verified_full_picture, fetch_verified_preview_picture, full_picture_cache_dir_for,
+    is_custom_picture_id, prepare_picture_for_upload, preview_picture_cache_dir_for,
+    rewrite_picture_ids_in_value, slot_background_rgb_for_id, validate_market_picture_url,
+};
+
 const MARKET_STATE_FILE: &str = "market-state.json";
 const MARKET_CACHE_DIR: &str = "market-content";
 const MAX_MARKET_CACHE_BYTES: u64 = 16 * 1024 * 1024;
@@ -65,18 +75,17 @@ const BUNDLED_SCHEME_KEY_PREFIX: &str = "local-bundled-";
 
 static STATE_LOCK: Mutex<()> = Mutex::new(());
 static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static SHARE_SCHEME_CANCEL: LazyLock<tokio::sync::watch::Sender<u64>> =
+static SHARE_CANCEL: LazyLock<tokio::sync::watch::Sender<u64>> =
     LazyLock::new(|| tokio::sync::watch::channel(0u64).0);
 
-/// Requests cancellation of any in-flight scheme share upload.
-/// Checked before creating the upload ticket, during streaming PUT, and immediately
-/// before the publishing `POST /api/market/items` request so nothing is published after stop.
-pub fn cancel_scheme_share() {
-    SHARE_SCHEME_CANCEL.send_modify(|seq| *seq = seq.wrapping_add(1));
+/// Requests cancellation of any in-flight share upload (scheme or theme with own pictures).
+/// Checked before every upload step and immediately before publishing `POST /api/market/items`.
+pub fn cancel_share() {
+    SHARE_CANCEL.send_modify(|seq| *seq = seq.wrapping_add(1));
 }
 
-fn check_scheme_share_cancelled(cancel_gen: u64) -> Result<(), MarketError> {
-    if *SHARE_SCHEME_CANCEL.borrow() != cancel_gen {
+fn check_share_cancelled(cancel_gen: u64) -> Result<(), MarketError> {
+    if *SHARE_CANCEL.borrow() != cancel_gen {
         return Err(MarketError::invalid("已停止分享"));
     }
     Ok(())
@@ -168,6 +177,7 @@ pub enum MarketErrorCode {
     NeedsAppUpdate,
     NotDownloaded,
     OwnItem,
+    PictureMissing,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +283,105 @@ where
     })
 }
 
+fn parse_market_picture_value(entry: Value) -> MarketPicture {
+    let malformed = MarketPicture {
+        id: String::new(),
+        url: None,
+        preview_url: None,
+        bytes: 0,
+        width: 0,
+        height: 0,
+    };
+    let Some(obj) = entry.as_object() else {
+        return malformed;
+    };
+    let Some(id) = obj.get("id").and_then(Value::as_str) else {
+        return malformed;
+    };
+    let opt_str = |key: &str| -> Result<Option<String>, ()> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(()),
+        }
+    };
+    let opt_u64 = |key: &str| -> Result<u64, ()> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(0),
+            Some(Value::Number(n)) => n.as_u64().ok_or(()),
+            Some(_) => Err(()),
+        }
+    };
+    let opt_u32 = |key: &str| -> Result<u32, ()> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(0),
+            Some(Value::Number(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or(()),
+            Some(_) => Err(()),
+        }
+    };
+    let (Ok(url), Ok(preview_url), Ok(bytes), Ok(width), Ok(height)) = (
+        opt_str("url"),
+        opt_str("previewUrl"),
+        opt_u64("bytes"),
+        opt_u32("width"),
+        opt_u32("height"),
+    ) else {
+        return malformed;
+    };
+    MarketPicture {
+        id: id.to_owned(),
+        url,
+        preview_url,
+        bytes,
+        width,
+        height,
+    }
+}
+
+fn deserialize_optional_pictures<'de, D>(
+    deserializer: D,
+) -> Result<Vec<MarketPicture>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(entries)) => entries.into_iter().map(parse_market_picture_value).collect(),
+        Some(_) => vec![MarketPicture {
+            id: String::new(),
+            url: None,
+            preview_url: None,
+            bytes: 0,
+            width: 0,
+            height: 0,
+        }],
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketLoadedPictures {
+    pub dir: String,
+    pub changed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketPicture {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketItem {
@@ -304,6 +413,12 @@ pub struct MarketItem {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheme: Option<MarketSchemeSummary>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_pictures",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub pictures: Vec<MarketPicture>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,6 +463,8 @@ pub struct MarketLoadedTheme {
     pub dark_preview_json: String,
     pub content_hash: String,
     pub from_cache: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_cache_dir: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -381,6 +498,8 @@ pub struct MarketSharePreview {
     pub local_id: String,
     pub default_name: String,
     pub removed_own_pictures: bool,
+    #[serde(default)]
+    pub has_own_pictures: bool,
     pub content_bytes: u64,
     pub max_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -522,6 +641,19 @@ fn clean_market_item(mut item: MarketItem) -> MarketItem {
             .take()
             .map(|a| clean_market_text(&a))
             .filter(|a| !a.is_empty());
+    }
+    for pic in &mut item.pictures {
+        pic.id = pic.id.trim().to_owned();
+        pic.url = pic
+            .url
+            .take()
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty());
+        pic.preview_url = pic
+            .preview_url
+            .take()
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty());
     }
     item
 }
@@ -848,6 +980,7 @@ async fn parse_error_response(mut response: Response) -> MarketError {
         Some("unavailable") => MarketErrorCode::Unavailable,
         Some("not_downloaded") => MarketErrorCode::NotDownloaded,
         Some("own_item") => MarketErrorCode::OwnItem,
+        Some("picture_missing") => MarketErrorCode::PictureMissing,
         _ => match status {
             StatusCode::UNAUTHORIZED => MarketErrorCode::Unauthorized,
             StatusCode::FORBIDDEN => MarketErrorCode::Forbidden,
@@ -875,6 +1008,7 @@ async fn parse_error_response(mut response: Response) -> MarketError {
         MarketErrorCode::NeedsAppUpdate => "需要更新 App".into(),
         MarketErrorCode::NotDownloaded => "下载后才能喜欢".into(),
         MarketErrorCode::OwnItem => "不能喜欢自己分享的内容".into(),
+        MarketErrorCode::PictureMissing => "主题图片尚未就绪，请重试".into(),
     });
     MarketError {
         code,
@@ -912,6 +1046,21 @@ async fn send_authenticated(
     body: Option<&Value>,
 ) -> Result<Response, MarketError> {
     ApiClient::new(core, api_base)
+        .send_raw(method, path, body)
+        .await
+        .map_err(map_core_error)
+}
+
+async fn send_authenticated_for_account(
+    core: &Core,
+    api_base: &str,
+    account: i64,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Response, MarketError> {
+    ensure_market_account(core, Some(account))?;
+    ApiClient::for_account(core, api_base, account)
         .send_raw(method, path, body)
         .await
         .map_err(map_core_error)
@@ -1579,29 +1728,48 @@ fn is_own_picture_id(id: &str) -> bool {
         && !theme_library::is_bundled_background(id)
 }
 
-fn is_non_bundled_background_image(value: &Value) -> bool {
+fn is_kept_theme_picture(value: Option<&Value>, allowed_custom_ids: &HashSet<String>) -> bool {
+    value.and_then(Value::as_str).is_some_and(|id| {
+        theme_library::is_bundled_background(id) || allowed_custom_ids.contains(id)
+    })
+}
+
+fn is_stripped_background_image(value: &Value, allowed_custom_ids: &HashSet<String>) -> bool {
     match value {
-        Value::String(s) => !s.is_empty() && !theme_library::is_bundled_background(s),
+        Value::String(s) => {
+            !s.is_empty()
+                && !theme_library::is_bundled_background(s)
+                && !allowed_custom_ids.contains(s)
+        }
         _ => true,
     }
 }
 
 /// Walk the entire JSON value and remove every own picture ID (`custom-<64 hex>`,
-/// excluding the bundled recipe IDs), across both known and unknown fields.
-/// When `strip_unknown_bg_fields` is true (themes), any unknown non-bundled
-/// `backgroundImage` value is also removed so unknown IDs count as no picture.
-fn walk_strip_own_pictures(value: &mut Value, strip_unknown_bg_fields: bool) -> bool {
+/// excluding the bundled recipe IDs and any IDs in `allowed_custom_ids`), across
+/// both known and unknown fields.
+/// When `strip_unknown_bg_fields` is true (themes), any unknown non-bundled,
+/// non-allowed `backgroundImage` value is also removed so unknown IDs count as no picture.
+fn walk_strip_own_pictures(
+    value: &mut Value,
+    strip_unknown_bg_fields: bool,
+    allowed_custom_ids: &HashSet<String>,
+) -> bool {
     match value {
         Value::Object(map) => {
             let mut removed = false;
             let keys: Vec<String> = map.keys().cloned().collect();
             for key in keys {
                 let remove_entry = match map.get(&key) {
-                    Some(Value::String(s)) if is_own_picture_id(s) => true,
+                    Some(Value::String(s))
+                        if is_own_picture_id(s) && !allowed_custom_ids.contains(s) =>
+                    {
+                        true
+                    }
                     Some(v)
                         if strip_unknown_bg_fields
                             && key == "backgroundImage"
-                            && is_non_bundled_background_image(v) =>
+                            && is_stripped_background_image(v, allowed_custom_ids) =>
                     {
                         true
                     }
@@ -1615,7 +1783,7 @@ fn walk_strip_own_pictures(value: &mut Value, strip_unknown_bg_fields: bool) -> 
                 if let Some(child) = map.get_mut(&key) {
                     let was_non_empty_object =
                         child.as_object().is_some_and(|o| !o.is_empty());
-                    if walk_strip_own_pictures(child, strip_unknown_bg_fields) {
+                    if walk_strip_own_pictures(child, strip_unknown_bg_fields, allowed_custom_ids) {
                         removed = true;
                         if was_non_empty_object
                             && child.as_object().is_some_and(serde_json::Map::is_empty)
@@ -1631,12 +1799,19 @@ fn walk_strip_own_pictures(value: &mut Value, strip_unknown_bg_fields: bool) -> 
             let mut removed = false;
             let mut index = 0;
             while index < items.len() {
-                if items[index].as_str().is_some_and(is_own_picture_id) {
+                if items[index]
+                    .as_str()
+                    .is_some_and(|s| is_own_picture_id(s) && !allowed_custom_ids.contains(s))
+                {
                     items.remove(index);
                     removed = true;
                     continue;
                 }
-                if walk_strip_own_pictures(&mut items[index], strip_unknown_bg_fields) {
+                if walk_strip_own_pictures(
+                    &mut items[index],
+                    strip_unknown_bg_fields,
+                    allowed_custom_ids,
+                ) {
                     removed = true;
                 }
                 index += 1;
@@ -1647,17 +1822,23 @@ fn walk_strip_own_pictures(value: &mut Value, strip_unknown_bg_fields: bool) -> 
     }
 }
 
-/// Strip own pictures across the entire JSON for both themes and keyboards.
-/// For themes, preserves root bundled pictures with variant `""` overrides and
+/// Strip own pictures across the entire JSON for both themes and keyboards,
+/// keeping any custom picture IDs listed in `allowed_custom_ids` (themes only).
+/// For themes, preserves root kept pictures with variant `""` overrides and
 /// cleans up orphaned `""` overrides when a theme slot loses its picture.
-fn strip_own_pictures_from_document(value: &mut Value, kind: MarketKind) -> bool {
+fn strip_own_pictures_from_document_except(
+    value: &mut Value,
+    kind: MarketKind,
+    allowed_custom_ids: &HashSet<String>,
+) -> bool {
     if kind == MarketKind::Keyboard {
-        return walk_strip_own_pictures(value, false);
+        let empty = HashSet::new();
+        return walk_strip_own_pictures(value, false, &empty);
     }
 
     // Track known theme slots before the whole-JSON walk so variant overrides
-    // over a bundled root picture turn into `""` instead of inheriting root's picture,
-    // and orphaned `""` overrides are cleaned up when root has no bundled picture.
+    // over a kept root picture turn into `""` instead of inheriting root's picture,
+    // and orphaned `""` overrides are cleaned up when root has no kept picture.
     let slots: [&[&str]; 2] = [
         &["pc", "panel", "backgroundImage"],
         &["mobile", "keyboard", "backgroundImage"],
@@ -1665,28 +1846,34 @@ fn strip_own_pictures_from_document(value: &mut Value, kind: MarketKind) -> bool
     let mut slot_had_removed = [false; 2];
     let mut variant_needs_empty_override = Vec::new();
     for (idx, slot) in slots.iter().enumerate() {
-        let root_has_bundled = is_bundled_picture(get_nested(value, slot));
-        if get_nested(value, slot).is_some_and(is_non_bundled_background_image) {
+        let root_has_kept = is_kept_theme_picture(get_nested(value, slot), allowed_custom_ids);
+        if get_nested(value, slot)
+            .is_some_and(|v| is_stripped_background_image(v, allowed_custom_ids))
+        {
             slot_had_removed[idx] = true;
         }
         for layer in ["light", "dark"] {
             let layer_path = [layer, slot[0], slot[1], slot[2]];
-            if get_nested(value, &layer_path).is_some_and(is_non_bundled_background_image) {
+            if get_nested(value, &layer_path)
+                .is_some_and(|v| is_stripped_background_image(v, allowed_custom_ids))
+            {
                 slot_had_removed[idx] = true;
-                if root_has_bundled {
+                if root_has_kept {
                     variant_needs_empty_override.push(layer_path);
                 }
             }
         }
     }
 
-    let removed = walk_strip_own_pictures(value, true);
+    let removed = walk_strip_own_pictures(value, true, allowed_custom_ids);
 
     for layer_path in variant_needs_empty_override {
         set_nested(value, &layer_path, Value::String(String::new()));
     }
     for (idx, slot) in slots.iter().enumerate() {
-        if slot_had_removed[idx] && !is_bundled_picture(get_nested(value, slot)) {
+        if slot_had_removed[idx]
+            && !is_kept_theme_picture(get_nested(value, slot), allowed_custom_ids)
+        {
             if is_empty_picture_override(get_nested(value, slot)) {
                 remove_nested_pruning(value, slot);
             }
@@ -1699,6 +1886,11 @@ fn strip_own_pictures_from_document(value: &mut Value, kind: MarketKind) -> bool
         }
     }
     removed
+}
+
+fn strip_own_pictures_from_document(value: &mut Value, kind: MarketKind) -> bool {
+    let empty = HashSet::new();
+    strip_own_pictures_from_document_except(value, kind, &empty)
 }
 
 fn theme_uses_bundled_background(value: &Value) -> bool {
@@ -2053,16 +2245,19 @@ fn parse_and_validate_content(kind: MarketKind, content: &str) -> Result<Value, 
     Ok(value)
 }
 
-fn prepare_incoming_theme_json(
+fn prepare_incoming_theme_json_with_pictures(
     content: &str,
     fallback_name: Option<&str>,
-) -> Result<(String, bool), MarketError> {
+    allowed_custom_ids: &HashSet<String>,
+) -> Result<(String, bool, Vec<String>), MarketError> {
     let mut value = parse_and_validate_content(MarketKind::Theme, content)?;
-    strip_own_pictures_from_document(&mut value, MarketKind::Theme);
+    strip_own_pictures_from_document_except(&mut value, MarketKind::Theme, allowed_custom_ids);
     clean_meta_texts(&mut value, fallback_name)?;
     let has_bundled = theme_uses_bundled_background(&value);
+    let mut referenced = Vec::new();
+    collect_custom_picture_ids_in_value(&value, &mut referenced);
     let canonical = canonical_json(&value).map_err(MarketError::invalid)?;
-    Ok((canonical, has_bundled))
+    Ok((canonical, has_bundled, referenced))
 }
 
 fn prepare_incoming_keyboard_json(
@@ -2439,7 +2634,7 @@ async fn share_scheme_at(
     source: &str,
     expected_sha256: &str,
 ) -> Result<MarketItem, MarketError> {
-    let mut cancel_rx = SHARE_SCHEME_CANCEL.subscribe();
+    let mut cancel_rx = SHARE_CANCEL.subscribe();
     let cancel_gen = *cancel_rx.borrow_and_update();
 
     crate::scheme::validate_scheme_key(scheme_key).map_err(MarketError::invalid)?;
@@ -2456,13 +2651,12 @@ async fn share_scheme_at(
         return Err(MarketError::invalid("来源长度需为 1–300 个字符"));
     }
     let expected_sha256 = normalize_sha256_hex(expected_sha256)?;
-    let account = account_id(core);
-    if account.is_none() {
+    let Some(account) = account_id(core) else {
         return Err(MarketError::new(
             MarketErrorCode::Unauthorized,
             "请先登录 KeyTao 账号",
         ));
-    }
+    };
 
     let store = PackageStore::new(core);
     let meta = store
@@ -2496,7 +2690,7 @@ async fn share_scheme_at(
             Some(MAX_SCHEME_PACKAGE_BYTES as u64),
         )?
     };
-    check_scheme_share_cancelled(cancel_gen)?;
+    check_share_cancelled(cancel_gen)?;
     if built.archive_bytes > MAX_SCHEME_PACKAGE_BYTES as u64 {
         return Err(MarketError::too_large("方案包超过 30 MB 上限"));
     }
@@ -2506,8 +2700,8 @@ async fn share_scheme_at(
     let info_json = built.info.to_bounded_json()?;
     validate_scheme_info_json(&info_json)?;
 
-    ensure_market_account(core, account)?;
-    check_scheme_share_cancelled(cancel_gen)?;
+    ensure_market_account(core, Some(account))?;
+    check_share_cancelled(cancel_gen)?;
 
     let archive_size = built.archive_bytes;
     let progress = CloudTransferProgress {
@@ -2536,15 +2730,16 @@ async fn share_scheme_at(
         _ = cancel_rx.changed() => {
             return Err(MarketError::invalid("已停止分享"));
         }
-        res = send_authenticated(
+        res = send_authenticated_for_account(
             core,
             api_base,
+            account,
             Method::POST,
             "/api/market/packages",
             Some(&pkg_body),
         ) => res?,
     };
-    check_scheme_share_cancelled(cancel_gen)?;
+    check_share_cancelled(cancel_gen)?;
     let ticket_val = read_json_value(ticket_resp).await?;
     let ticket: PackageUploadTicket =
         serde_json::from_value(ticket_val).map_err(|_| MarketError::invalid("解析上传凭据失败"))?;
@@ -2553,8 +2748,8 @@ async fn share_scheme_at(
     }
     let upload_url = validate_upload_url(&ticket.upload_url)?;
 
-    ensure_market_account(core, account)?;
-    check_scheme_share_cancelled(cancel_gen)?;
+    ensure_market_account(core, Some(account))?;
+    check_share_cancelled(cancel_gen)?;
 
     // Stream the deterministic ZIP from the temporary file with CloudTransferProgress.
     let zip_file = built
@@ -2575,7 +2770,7 @@ async fn share_scheme_at(
         move |(mut file, mut sent, mut progress)| {
             let sink = sink.clone();
             async move {
-                if *SHARE_SCHEME_CANCEL.borrow() != cancel_gen {
+                if *SHARE_CANCEL.borrow() != cancel_gen {
                     return Some((
                         Err(std::io::Error::new(ErrorKind::Interrupted, "share cancelled")),
                         (file, archive_size, progress),
@@ -2611,19 +2806,19 @@ async fn share_scheme_at(
         res = put_send => match res {
             Ok(resp) => resp,
             Err(_) => {
-                check_scheme_share_cancelled(cancel_gen)?;
+                check_share_cancelled(cancel_gen)?;
                 return Err(MarketError::offline("方案包上传失败，请检查网络连接"));
             }
         }
     };
-    check_scheme_share_cancelled(cancel_gen)?;
+    check_share_cancelled(cancel_gen)?;
     if !put_resp.status().is_success() {
         return Err(parse_error_response(put_resp).await);
     }
 
-    ensure_market_account(core, account)?;
+    ensure_market_account(core, Some(account))?;
     // Final cancel check immediately before the publishing request (R7).
-    check_scheme_share_cancelled(cancel_gen)?;
+    check_share_cancelled(cancel_gen)?;
 
     let publish_body = json!({
         "kind": "scheme",
@@ -2633,9 +2828,10 @@ async fn share_scheme_at(
         "packageId": ticket.package_id,
         "content": info_json,
     });
-    let publish_resp = send_authenticated(
+    let publish_resp = send_authenticated_for_account(
         core,
         api_base,
+        account,
         Method::POST,
         "/api/market/items",
         Some(&publish_body),
@@ -2643,6 +2839,68 @@ async fn share_scheme_at(
     .await?;
     let value = read_json_value(publish_resp).await?;
     parse_single_market_item(value, "解析分享响应失败")
+}
+
+struct PreparedShareTheme {
+    json: String,
+    value: Value,
+    name: String,
+    removed_own_pictures: bool,
+    kept_picture_ids: Vec<String>,
+    readable_pictures: BTreeMap<String, (String, Vec<u8>)>,
+}
+
+fn prepare_share_theme_in(
+    paths: &StorePaths,
+    local_id: &str,
+    enforce_size_limit: bool,
+) -> Result<PreparedShareTheme, MarketError> {
+    let exported =
+        theme_store::export_theme(&paths.theme_path, local_id).map_err(MarketError::invalid)?;
+    let mut value: Value =
+        serde_json::from_str(&exported.json).map_err(|e| MarketError::invalid(e.to_string()))?;
+    let mut candidate_ids = Vec::new();
+    collect_custom_picture_ids_in_value(&value, &mut candidate_ids);
+
+    let mut readable_pictures = BTreeMap::new();
+    let mut allowed_ids = HashSet::new();
+    for id in candidate_ids {
+        match crate::cloud_items::archive::read_local_background_image(&paths.theme_path, &id) {
+            Ok(Some((ext, bytes))) => {
+                allowed_ids.insert(id.clone());
+                readable_pictures.insert(id, (ext, bytes));
+            }
+            Ok(None) => {}
+            Err(err) => return Err(map_core_error(err)),
+        }
+    }
+
+    let removed_own_pictures =
+        strip_own_pictures_from_document_except(&mut value, MarketKind::Theme, &allowed_ids);
+    let mut kept_picture_ids = Vec::new();
+    collect_custom_picture_ids_in_value(&value, &mut kept_picture_ids);
+    if kept_picture_ids.len() > MAX_MARKET_THEME_PICTURES {
+        return Err(MarketError::invalid(format!(
+            "一个主题最多只能包含 {MAX_MARKET_THEME_PICTURES} 张不同的自定义图片"
+        )));
+    }
+
+    validate_market_document(MarketKind::Theme, &value)?;
+    let canonical = canonical_json(&value).map_err(MarketError::invalid)?;
+    let source = parse_theme_source_json(&canonical).map_err(MarketError::invalid)?;
+    let json = export_theme_source_json(&source).map_err(MarketError::invalid)?;
+    if enforce_size_limit && json.len() > MarketKind::Theme.max_content_bytes() {
+        return Err(MarketError::too_large("主题内容超过 64 KiB 上限"));
+    }
+    let name = clean_market_text(source.name());
+    Ok(PreparedShareTheme {
+        json,
+        value,
+        name,
+        removed_own_pictures,
+        kept_picture_ids,
+        readable_pictures,
+    })
 }
 
 fn prepare_share_content_in(
@@ -2653,20 +2911,8 @@ fn prepare_share_content_in(
 ) -> Result<(String, String, bool), MarketError> {
     match kind {
         MarketKind::Theme => {
-            let exported = theme_store::export_theme(&paths.theme_path, local_id)
-                .map_err(MarketError::invalid)?;
-            let mut value: Value = serde_json::from_str(&exported.json)
-                .map_err(|e| MarketError::invalid(e.to_string()))?;
-            let removed_own_pictures = strip_own_pictures_from_document(&mut value, kind);
-            validate_market_document(kind, &value)?;
-            let canonical = canonical_json(&value).map_err(MarketError::invalid)?;
-            let source = parse_theme_source_json(&canonical).map_err(MarketError::invalid)?;
-            let json = export_theme_source_json(&source).map_err(MarketError::invalid)?;
-            if enforce_size_limit && json.len() > kind.max_content_bytes() {
-                return Err(MarketError::too_large("主题内容超过 64 KiB 上限"));
-            }
-            let name = clean_market_text(source.name());
-            Ok((json, name, removed_own_pictures))
+            let prepared = prepare_share_theme_in(paths, local_id, enforce_size_limit)?;
+            Ok((prepared.json, prepared.name, prepared.removed_own_pictures))
         }
         MarketKind::Keyboard => {
             let exported = keyboard_store::export_keyboard(&paths.keyboard_path, local_id)
@@ -2692,6 +2938,95 @@ fn prepare_share_content_in(
     }
 }
 
+fn prepare_theme_for_upload_in(
+    paths: &StorePaths,
+    local_id: &str,
+) -> Result<(String, Vec<PreparedPicture>), MarketError> {
+    let mut prepared = prepare_share_theme_in(paths, local_id, false)?;
+    if prepared.kept_picture_ids.is_empty() {
+        if prepared.json.len() > MarketKind::Theme.max_content_bytes() {
+            return Err(MarketError::too_large("主题内容超过 64 KiB 上限"));
+        }
+        return Ok((prepared.json, Vec::new()));
+    }
+
+    let mut id_map = BTreeMap::new();
+    let mut upload_list = Vec::new();
+    let mut seen_upload_ids = BTreeSet::new();
+
+    for old_id in &prepared.kept_picture_ids {
+        let (ext, raw_bytes) = prepared
+            .readable_pictures
+            .get(old_id)
+            .ok_or_else(|| MarketError::invalid("无法读取主题背景图片"))?;
+        let slot_bg = slot_background_rgb_for_id(&prepared.json, &prepared.value, old_id);
+        let pic = prepare_picture_for_upload(ext, raw_bytes, slot_bg)?;
+        id_map.insert(old_id.clone(), pic.id.clone());
+        if seen_upload_ids.insert(pic.id.clone()) {
+            upload_list.push(pic);
+        }
+    }
+
+    rewrite_picture_ids_in_value(&mut prepared.value, &id_map);
+    validate_market_document(MarketKind::Theme, &prepared.value)?;
+    let canonical = canonical_json(&prepared.value).map_err(MarketError::invalid)?;
+    let source = parse_theme_source_json(&canonical).map_err(MarketError::invalid)?;
+    let json = export_theme_source_json(&source).map_err(MarketError::invalid)?;
+    if json.len() > MarketKind::Theme.max_content_bytes() {
+        return Err(MarketError::too_large("主题内容超过 64 KiB 上限"));
+    }
+    Ok((json, upload_list))
+}
+
+async fn upload_market_pictures(
+    core: &Core,
+    api_base: &str,
+    account: i64,
+    pictures: &[PreparedPicture],
+    cancel_gen: u64,
+    cancel_rx: &mut tokio::sync::watch::Receiver<u64>,
+) -> Result<(), MarketError> {
+    let client = ApiClient::for_account(core, api_base, account);
+    for pic in pictures {
+        ensure_market_account(core, Some(account))?;
+        check_share_cancelled(cancel_gen)?;
+        let headers = [("Content-Type", pic.content_type.to_owned())];
+        let response = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                return Err(MarketError::invalid("已停止分享"));
+            }
+            res = client.send_bytes(
+                Method::POST,
+                "/api/market/pictures",
+                &headers,
+                Some(pic.bytes.clone()),
+                TRANSFER_TIMEOUT,
+            ) => res.map_err(map_core_error)?,
+        };
+        check_share_cancelled(cancel_gen)?;
+        if !response.status().is_success() {
+            let mut err = parse_error_response(response).await;
+            if err.code == MarketErrorCode::LimitReached {
+                err.code = MarketErrorCode::RateLimited;
+                err.message = "上传的图片太多了，请一小时后再试".into();
+                err.retry_after_secs = None;
+            }
+            return Err(err);
+        }
+        let value = read_json_value(response).await?;
+        if let Some(returned_id) = value
+            .get("picture")
+            .and_then(|p| p.get("id"))
+            .and_then(Value::as_str)
+            && returned_id != pic.id
+        {
+            return Err(MarketError::invalid("服务器返回的图片标识与上传内容不匹配"));
+        }
+    }
+    Ok(())
+}
+
 pub fn share_preview(
     host: &impl ImeHost,
     kind: MarketKind,
@@ -2706,21 +3041,21 @@ fn share_preview_in(
     kind: MarketKind,
     local_id: &str,
 ) -> Result<MarketSharePreview, MarketError> {
-    let (content, default_name, removed_own_pictures) =
-        prepare_share_content_in(paths, kind, local_id, false)?;
-    let content_bytes = content.len() as u64;
-    let max_bytes = kind.max_content_bytes() as u64;
     match kind {
         MarketKind::Theme => {
-            let light =
-                resolve_theme_editor_preview(&content, false).map_err(MarketError::invalid)?;
-            let dark =
-                resolve_theme_editor_preview(&content, true).map_err(MarketError::invalid)?;
+            let prepared = prepare_share_theme_in(paths, local_id, false)?;
+            let content_bytes = prepared.json.len() as u64;
+            let max_bytes = kind.max_content_bytes() as u64;
+            let light = resolve_theme_editor_preview(&prepared.json, false)
+                .map_err(MarketError::invalid)?;
+            let dark = resolve_theme_editor_preview(&prepared.json, true)
+                .map_err(MarketError::invalid)?;
             Ok(MarketSharePreview {
                 kind,
                 local_id: local_id.to_owned(),
-                default_name,
-                removed_own_pictures,
+                default_name: prepared.name,
+                removed_own_pictures: prepared.removed_own_pictures,
+                has_own_pictures: !prepared.kept_picture_ids.is_empty(),
                 content_bytes,
                 max_bytes,
                 light_preview_json: Some(light),
@@ -2729,6 +3064,10 @@ fn share_preview_in(
             })
         }
         MarketKind::Keyboard => {
+            let (content, default_name, removed_own_pictures) =
+                prepare_share_content_in(paths, kind, local_id, false)?;
+            let content_bytes = content.len() as u64;
+            let max_bytes = kind.max_content_bytes() as u64;
             let preview = keyboard_store::preview_keyboard_import(&paths.keyboard_path, &content)
                 .map_err(MarketError::invalid)?;
             Ok(MarketSharePreview {
@@ -2736,6 +3075,7 @@ fn share_preview_in(
                 local_id: local_id.to_owned(),
                 default_name,
                 removed_own_pictures,
+                has_own_pictures: false,
                 content_bytes,
                 max_bytes,
                 light_preview_json: None,
@@ -2768,6 +3108,9 @@ async fn share_at(
     name: &str,
     description: &str,
 ) -> Result<MarketItem, MarketError> {
+    let mut cancel_rx = SHARE_CANCEL.subscribe();
+    let cancel_gen = *cancel_rx.borrow_and_update();
+
     let name = clean_market_text(name);
     if name.is_empty() || name.chars().count() > 64 {
         return Err(MarketError::invalid("名称长度需为 1–64 个字符"));
@@ -2776,15 +3119,90 @@ async fn share_at(
     if description.chars().count() > 200 {
         return Err(MarketError::invalid("简介不能超过 200 个字符"));
     }
-    let (content, _, _) = prepare_share_content_in(paths, kind, local_id, true)?;
+    let Some(account) = account_id(core) else {
+        return Err(MarketError::new(
+            MarketErrorCode::Unauthorized,
+            "请先登录 KeyTao 账号",
+        ));
+    };
+
+    let (content, upload_pictures) = match kind {
+        MarketKind::Theme => {
+            let paths_owned = paths.clone();
+            let id_owned = local_id.to_owned();
+            tokio::task::spawn_blocking(move || {
+                prepare_theme_for_upload_in(&paths_owned, &id_owned)
+            })
+            .await
+            .map_err(|e| MarketError::invalid(format!("准备主题图片失败：{e}")))??
+        }
+        MarketKind::Keyboard => {
+            let (content, _, _) = prepare_share_content_in(paths, kind, local_id, true)?;
+            (content, Vec::new())
+        }
+        MarketKind::Scheme => {
+            return Err(MarketError::invalid("方案分享请使用方案专用接口"));
+        }
+    };
+
+    let has_pictures = !upload_pictures.is_empty();
+    if has_pictures {
+        check_share_cancelled(cancel_gen)?;
+        upload_market_pictures(
+            core,
+            api_base,
+            account,
+            &upload_pictures,
+            cancel_gen,
+            &mut cancel_rx,
+        )
+        .await?;
+        check_share_cancelled(cancel_gen)?;
+    }
+
     let body = json!({
         "kind": kind,
         "name": name,
         "description": description,
         "content": content,
     });
-    let response =
-        send_authenticated(core, api_base, Method::POST, "/api/market/items", Some(&body)).await?;
+    let response = send_authenticated_for_account(
+        core,
+        api_base,
+        account,
+        Method::POST,
+        "/api/market/items",
+        Some(&body),
+    )
+    .await?;
+    if !response.status().is_success() {
+        let err = parse_error_response(response).await;
+        if err.code == MarketErrorCode::PictureMissing && has_pictures {
+            check_share_cancelled(cancel_gen)?;
+            upload_market_pictures(
+                core,
+                api_base,
+                account,
+                &upload_pictures,
+                cancel_gen,
+                &mut cancel_rx,
+            )
+            .await?;
+            check_share_cancelled(cancel_gen)?;
+            let retry_resp = send_authenticated_for_account(
+                core,
+                api_base,
+                account,
+                Method::POST,
+                "/api/market/items",
+                Some(&body),
+            )
+            .await?;
+            let value = read_json_value(retry_resp).await?;
+            return parse_single_market_item(value, "解析分享响应失败");
+        }
+        return Err(err);
+    }
     let value = read_json_value(response).await?;
     parse_single_market_item(value, "解析分享响应失败")
 }
@@ -2832,16 +3250,29 @@ async fn load_at_with_cdn(
         fetch_verified_content(core, api_base, cdn_base, item, true).await?;
     match item.kind {
         MarketKind::Theme => {
-            let (sanitized, _) = prepare_incoming_theme_json(&content, Some(&item.name))?;
+            let allowed_ids: HashSet<String> = item
+                .pictures
+                .iter()
+                .filter(|p| is_custom_picture_id(&p.id))
+                .map(|p| p.id.clone())
+                .collect();
+            let (sanitized, _, referenced_ids) = prepare_incoming_theme_json_with_pictures(
+                &content,
+                Some(&item.name),
+                &allowed_ids,
+            )?;
             let light =
                 resolve_theme_editor_preview(&sanitized, false).map_err(MarketError::invalid)?;
             let dark =
                 resolve_theme_editor_preview(&sanitized, true).map_err(MarketError::invalid)?;
+            let picture_cache_dir = (!referenced_ids.is_empty())
+                .then(|| preview_picture_cache_dir_for(core).to_string_lossy().into_owned());
             Ok(MarketLoadedItem::Theme(MarketLoadedTheme {
                 light_preview_json: light,
                 dark_preview_json: dark,
                 content_hash,
                 from_cache,
+                picture_cache_dir,
             }))
         }
         MarketKind::Keyboard => {
@@ -2856,6 +3287,75 @@ async fn load_at_with_cdn(
         }
         MarketKind::Scheme => unreachable!(),
     }
+}
+
+/// Download and verify market theme pictures into the bounded picture cache
+/// (8 MiB `preview/`, 24 MiB `full/`).
+/// When `full` is false, fetches only `previewUrl` (<= 256 KiB JPEG) for cards;
+/// when `full` is true, fetches `url` (<= 1 MiB JPEG/PNG, SHA-256 verified) for detail views.
+/// Reports `changed == true` when this call wrote at least one picture file into the cache.
+pub async fn load_pictures(
+    core: &Core,
+    item: &MarketItem,
+    full: bool,
+) -> Result<MarketLoadedPictures, MarketError> {
+    let cdn_base = market_cdn_base();
+    load_pictures_at_with_cdn(core, &cdn_base, item, full).await
+}
+
+async fn load_pictures_at_with_cdn(
+    core: &Core,
+    cdn_base: &str,
+    item: &MarketItem,
+    full: bool,
+) -> Result<MarketLoadedPictures, MarketError> {
+    validate_item_id(&item.id)?;
+    if item.kind != MarketKind::Theme || item.pictures.is_empty() {
+        return Ok(MarketLoadedPictures {
+            dir: String::new(),
+            changed: false,
+        });
+    }
+    let target_dir = if full {
+        full_picture_cache_dir_for(core)
+    } else {
+        preview_picture_cache_dir_for(core)
+    };
+    let mut seen = BTreeSet::new();
+    let mut changed = false;
+    for pic in item.pictures.iter() {
+        if seen.len() >= MAX_MARKET_THEME_PICTURES {
+            break;
+        }
+        if !is_custom_picture_id(&pic.id) || !seen.insert(pic.id.as_str()) {
+            continue;
+        }
+        if full {
+            match fetch_verified_full_picture(core, cdn_base, None, pic).await {
+                Ok((_, _, wrote)) => changed |= wrote,
+                Err(error) => {
+                    tracing::warn!(%error, picture_id = %pic.id, "Failed to load full market picture");
+                }
+            }
+        } else {
+            match fetch_verified_preview_picture(core, cdn_base, pic).await {
+                Ok((_, wrote)) => changed |= wrote,
+                Err(error) => {
+                    tracing::warn!(%error, picture_id = %pic.id, "Failed to load market preview picture");
+                }
+            }
+        }
+    }
+    if seen.is_empty() {
+        return Ok(MarketLoadedPictures {
+            dir: String::new(),
+            changed: false,
+        });
+    }
+    Ok(MarketLoadedPictures {
+        dir: target_dir.to_string_lossy().into_owned(),
+        changed,
+    })
 }
 
 async fn download_verified_scheme_zip(
@@ -2959,7 +3459,10 @@ pub async fn install(
 ) -> Result<MarketInstallResult, MarketError> {
     let paths = StorePaths::from_host(host)?;
     let cdn_base = market_cdn_base();
-    install_at_with_cdn(core, &cdn_base, &paths, item).await
+    install_at_with_notifier(core, &cdn_base, &paths, item, |theme_path| {
+        crate::cloud_items::notify_mobile_dir(host, theme_path);
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -2969,14 +3472,15 @@ async fn install_at(
     paths: &StorePaths,
     item: &MarketItem,
 ) -> Result<MarketInstallResult, MarketError> {
-    install_at_with_cdn(core, cdn_base, paths, item).await
+    install_at_with_notifier(core, cdn_base, paths, item, |_| {}).await
 }
 
-async fn install_at_with_cdn(
+async fn install_at_with_notifier(
     core: &Core,
     cdn_base: &str,
     paths: &StorePaths,
     item: &MarketItem,
+    notify_mobile: impl FnOnce(&Path),
 ) -> Result<MarketInstallResult, MarketError> {
     validate_item_id(&item.id)?;
     if !item.kind.is_supported_format_version(item.format_version) {
@@ -3091,16 +3595,61 @@ async fn install_at_with_cdn(
 
     let (content, content_hash, _) =
         fetch_verified_content(core, API_BASE, cdn_base, item, false).await?;
+    let mut created_images: Vec<PathBuf> = Vec::new();
+    let mut installed_theme_pictures = false;
     let (local_id, local_name, disposition, warnings) = match item.kind {
         MarketKind::Theme => {
-            let (sanitized, has_bundled) =
-                prepare_incoming_theme_json(&content, Some(&item.name))?;
+            if item.pictures.iter().any(|pic| !is_custom_picture_id(&pic.id)) {
+                return Err(MarketError::invalid("主题图片信息无效"));
+            }
+            let mut picture_map: BTreeMap<&str, &MarketPicture> = BTreeMap::new();
+            for pic in &item.pictures {
+                validate_market_picture_url(pic.url.as_deref(), cdn_base)?;
+                picture_map.entry(pic.id.as_str()).or_insert(pic);
+            }
+            let allowed_ids: HashSet<String> =
+                picture_map.keys().map(|id| (*id).to_owned()).collect();
+            let (sanitized, has_bundled, referenced_ids) =
+                prepare_incoming_theme_json_with_pictures(
+                    &content,
+                    Some(&item.name),
+                    &allowed_ids,
+                )?;
+            if referenced_ids.len() > MAX_MARKET_THEME_PICTURES {
+                return Err(MarketError::invalid(format!(
+                    "主题自定义图片数量超过 {MAX_MARKET_THEME_PICTURES} 张上限"
+                )));
+            }
+            let mut verified_images: Vec<(String, String, Vec<u8>)> =
+                Vec::with_capacity(referenced_ids.len());
+            for pic_id in &referenced_ids {
+                let pic = picture_map
+                    .get(pic_id.as_str())
+                    .ok_or_else(|| MarketError::invalid("主题图片信息缺失"))?;
+                let (ext, bytes, _) =
+                    fetch_verified_full_picture(core, cdn_base, Some(&paths.theme_path), pic)
+                        .await?;
+                verified_images.push((pic_id.clone(), ext, bytes));
+            }
             if has_bundled {
                 theme_library::install_theme_backgrounds(&paths.theme_path)
                     .map_err(MarketError::invalid)?;
             }
-            let imported = theme_store::import_theme(&paths.theme_path, &sanitized, false)
-                .map_err(MarketError::invalid)?;
+            if !verified_images.is_empty() {
+                created_images = crate::cloud_items::archive::install_theme_images(
+                    &paths.theme_path,
+                    &verified_images,
+                )
+                .map_err(map_core_error)?;
+                installed_theme_pictures = true;
+            }
+            let imported = match theme_store::import_theme(&paths.theme_path, &sanitized, false) {
+                Ok(imported) => imported,
+                Err(err) => {
+                    crate::cloud_items::archive::remove_created_theme_images(&created_images);
+                    return Err(MarketError::invalid(err));
+                }
+            };
             (
                 imported.id,
                 clean_market_text(&imported.name),
@@ -3132,6 +3681,7 @@ async fn install_at_with_cdn(
         );
     });
     if let Err(err) = state_write {
+        crate::cloud_items::archive::remove_created_theme_images(&created_images);
         if disposition != "alreadyInstalled" {
             match item.kind {
                 MarketKind::Theme => {
@@ -3146,6 +3696,9 @@ async fn install_at_with_cdn(
             }
         }
         return Err(err);
+    }
+    if installed_theme_pictures {
+        notify_mobile(&paths.theme_path);
     }
     Ok(MarketInstallResult {
         item_id: item.id.clone(),

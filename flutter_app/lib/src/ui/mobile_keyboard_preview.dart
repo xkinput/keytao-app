@@ -703,6 +703,7 @@ class MobileKeyboardPreview extends StatelessWidget {
     this.pressedKey,
     this.backgroundCacheWidth,
     this.backgroundCacheHeight,
+    this.backgroundFallbackDirs = const [],
     this.staticPaint = false,
   });
 
@@ -748,6 +749,7 @@ class MobileKeyboardPreview extends StatelessWidget {
   final String? pressedKey;
   final int? backgroundCacheWidth;
   final int? backgroundCacheHeight;
+  final List<String> backgroundFallbackDirs;
 
   /// When true (non-interactive thumbnails), paints simple key rows on one
   /// [CustomPaint] canvas instead of building hundreds of per-key render
@@ -3624,6 +3626,7 @@ class MobileKeyboardPreview extends StatelessWidget {
           backgroundCacheWidth ?? themeBackgroundCacheWidth(width, dpr),
       cacheHeight:
           backgroundCacheHeight ?? themeBackgroundCacheHeight(height, dpr),
+      fallbackDirs: backgroundFallbackDirs,
     );
     final gradient = image == null && candidateField != 'expandedBackground'
         ? themePreviewGradient(keyboard)

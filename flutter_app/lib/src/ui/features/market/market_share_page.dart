@@ -320,6 +320,8 @@ class _MarketSharePageState extends State<MarketSharePage> {
     if (id == _pickedId || _submitting) return;
     setState(() {
       _pickedId = id;
+      _limitReached = false;
+      _bannerError = null;
       _preview = null;
       _schemePreview = null;
       _previewError = null;
@@ -480,7 +482,7 @@ class _MarketSharePageState extends State<MarketSharePage> {
       if (!stop || !mounted || !_submitting) return;
       _cancelRequested = true;
       try {
-        await market.marketCancelSchemeShare();
+        await market.marketCancelShare();
       } catch (_) {}
       if (!mounted) return;
       setState(() => _submitting = false);
@@ -628,9 +630,11 @@ class _MarketSharePageState extends State<MarketSharePage> {
     final stages = isScheme ? null : _buildPreviewStages(context);
     final form = schemeEmpty ? null : _buildForm(context);
 
+    final canCancelSubmit = isScheme || _preview?.hasOwnPictures == true;
+
     return PopScope(
-      // Themes and keyboards are one short request that cannot be stopped.
-      canPop: !_submitting || !isScheme,
+      // Plain themes and keyboards are one short request that cannot be stopped.
+      canPop: !_submitting || !canCancelSubmit,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) unawaited(_confirmStopUpload());
       },
@@ -917,9 +921,9 @@ class _MarketSharePageState extends State<MarketSharePage> {
                     theme: resolved,
                   ),
           ),
-          if (preview?.removedOwnPictures == true)
+          if (preview?.hasOwnPictures == true)
             Text(
-              '自己的背景图不会分享',
+              '图片会公开，请确认你有权分享。',
               key: const ValueKey('market-own-picture-note'),
               style: AppType.caption.copyWith(color: palette.muted),
             ),

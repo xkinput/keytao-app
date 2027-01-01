@@ -397,6 +397,7 @@ class CandidatePanelPreview extends StatelessWidget {
     super.key,
     required this.theme,
     this.userRoot,
+    this.backgroundFallbackDirs = const [],
     this.orientation,
     required this.showPreedit,
     this.showNavigation = true,
@@ -429,6 +430,7 @@ class CandidatePanelPreview extends StatelessWidget {
 
   final Map<String, dynamic> theme;
   final String? userRoot;
+  final List<String> backgroundFallbackDirs;
   final PanelOrientationDto? orientation;
   final int candidateCount;
   final int selectedIndex;
@@ -551,6 +553,7 @@ class CandidatePanelPreview extends StatelessWidget {
           pressedKey: pressedKey,
           backgroundCacheWidth: backgroundCacheWidth,
           backgroundCacheHeight: backgroundCacheHeight,
+          backgroundFallbackDirs: backgroundFallbackDirs,
         ),
       );
     }
@@ -582,6 +585,7 @@ class CandidatePanelPreview extends StatelessWidget {
       gradient: gradient,
       cacheWidth: effectiveCacheWidth,
       cacheHeight: effectiveCacheHeight,
+      fallbackDirs: backgroundFallbackDirs,
     );
     final option = theme['candidate'] as Map<String, dynamic>;
     final selectedGradient = themePreviewGradient(option, 'selectedBackground');

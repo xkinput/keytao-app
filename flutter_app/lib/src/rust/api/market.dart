@@ -10,7 +10,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'types.dart';
 
 // These functions are ignored because they are not marked as `pub`: `loaded_item_to_dto`, `runtime_err`, `share_preview_to_dto`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 Future<MarketListPageDto> marketList({
   required MarketKindDto kind,
@@ -74,6 +74,14 @@ Future<void> marketWithdraw({required String id}) =>
 Future<MarketLoadedItemDto> marketLoad({required MarketItemDto item}) =>
     RustLib.instance.api.crateApiMarketMarketLoad(item: item);
 
+Future<MarketLoadedPicturesDto> marketLoadPictures({
+  required MarketItemDto item,
+  required bool full,
+}) => RustLib.instance.api.crateApiMarketMarketLoadPictures(
+  item: item,
+  full: full,
+);
+
 Future<MarketSchemeInfoDto> marketSchemeInfo({required MarketItemDto item}) =>
     RustLib.instance.api.crateApiMarketMarketSchemeInfo(item: item);
 
@@ -100,8 +108,8 @@ Future<MarketItemDto> marketShareScheme({
   expectedSha256: expectedSha256,
 );
 
-Future<void> marketCancelSchemeShare() =>
-    RustLib.instance.api.crateApiMarketMarketCancelSchemeShare();
+Future<void> marketCancelShare() =>
+    RustLib.instance.api.crateApiMarketMarketCancelShare();
 
 Future<MarketSharePreviewDto> marketSharePreview({
   required MarketKindDto kind,
@@ -194,6 +202,7 @@ enum MarketErrorCodeDto {
   needsAppUpdate,
   notDownloaded,
   ownItem,
+  pictureMissing,
 }
 
 class MarketErrorDto implements FrbException {
@@ -281,6 +290,7 @@ class MarketItemDto {
   final String? fileUrl;
   final String? source;
   final MarketSchemeSummaryDto? scheme;
+  final List<MarketPictureDto> pictures;
 
   const MarketItemDto({
     required this.id,
@@ -299,6 +309,7 @@ class MarketItemDto {
     this.fileUrl,
     this.source,
     this.scheme,
+    this.pictures = const [],
   });
 
   @override
@@ -318,7 +329,8 @@ class MarketItemDto {
       note.hashCode ^
       fileUrl.hashCode ^
       source.hashCode ^
-      scheme.hashCode;
+      scheme.hashCode ^
+      pictures.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -340,7 +352,8 @@ class MarketItemDto {
           note == other.note &&
           fileUrl == other.fileUrl &&
           source == other.source &&
-          scheme == other.scheme;
+          scheme == other.scheme &&
+          pictures == other.pictures;
 }
 
 class MarketItemStatsDto {
@@ -405,6 +418,7 @@ class MarketLoadedItemDto {
   final String? darkPreviewJson;
   final KeyboardImportPreviewDto? keyboardPreview;
   final MarketSchemeInfoDto? schemeInfo;
+  final String? pictureCacheDir;
 
   const MarketLoadedItemDto({
     required this.kind,
@@ -414,6 +428,7 @@ class MarketLoadedItemDto {
     this.darkPreviewJson,
     this.keyboardPreview,
     this.schemeInfo,
+    this.pictureCacheDir,
   });
 
   @override
@@ -424,7 +439,8 @@ class MarketLoadedItemDto {
       lightPreviewJson.hashCode ^
       darkPreviewJson.hashCode ^
       keyboardPreview.hashCode ^
-      schemeInfo.hashCode;
+      schemeInfo.hashCode ^
+      pictureCacheDir.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -437,7 +453,26 @@ class MarketLoadedItemDto {
           lightPreviewJson == other.lightPreviewJson &&
           darkPreviewJson == other.darkPreviewJson &&
           keyboardPreview == other.keyboardPreview &&
-          schemeInfo == other.schemeInfo;
+          schemeInfo == other.schemeInfo &&
+          pictureCacheDir == other.pictureCacheDir;
+}
+
+class MarketLoadedPicturesDto {
+  final String dir;
+  final bool changed;
+
+  const MarketLoadedPicturesDto({required this.dir, required this.changed});
+
+  @override
+  int get hashCode => dir.hashCode ^ changed.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MarketLoadedPicturesDto &&
+          runtimeType == other.runtimeType &&
+          dir == other.dir &&
+          changed == other.changed;
 }
 
 class MarketMarkDto {
@@ -474,6 +509,45 @@ class MarketMineResultDto {
           runtimeType == other.runtimeType &&
           items == other.items &&
           limit == other.limit;
+}
+
+class MarketPictureDto {
+  final String id;
+  final String? url;
+  final String? previewUrl;
+  final BigInt bytes;
+  final int width;
+  final int height;
+
+  const MarketPictureDto({
+    required this.id,
+    this.url,
+    this.previewUrl,
+    required this.bytes,
+    this.width = 0,
+    this.height = 0,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      url.hashCode ^
+      previewUrl.hashCode ^
+      bytes.hashCode ^
+      width.hashCode ^
+      height.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MarketPictureDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          url == other.url &&
+          previewUrl == other.previewUrl &&
+          bytes == other.bytes &&
+          width == other.width &&
+          height == other.height;
 }
 
 enum MarketReportReasonDto { infringement, sexual, violence, spam, other }
@@ -716,6 +790,7 @@ class MarketSharePreviewDto {
   final String localId;
   final String defaultName;
   final bool removedOwnPictures;
+  final bool hasOwnPictures;
   final BigInt contentBytes;
   final BigInt maxBytes;
   final String? lightPreviewJson;
@@ -727,6 +802,7 @@ class MarketSharePreviewDto {
     required this.localId,
     required this.defaultName,
     required this.removedOwnPictures,
+    this.hasOwnPictures = false,
     required this.contentBytes,
     required this.maxBytes,
     this.lightPreviewJson,
@@ -740,6 +816,7 @@ class MarketSharePreviewDto {
       localId.hashCode ^
       defaultName.hashCode ^
       removedOwnPictures.hashCode ^
+      hasOwnPictures.hashCode ^
       contentBytes.hashCode ^
       maxBytes.hashCode ^
       lightPreviewJson.hashCode ^
@@ -755,6 +832,7 @@ class MarketSharePreviewDto {
           localId == other.localId &&
           defaultName == other.defaultName &&
           removedOwnPictures == other.removedOwnPictures &&
+          hasOwnPictures == other.hasOwnPictures &&
           contentBytes == other.contentBytes &&
           maxBytes == other.maxBytes &&
           lightPreviewJson == other.lightPreviewJson &&

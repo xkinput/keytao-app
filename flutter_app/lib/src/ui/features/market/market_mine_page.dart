@@ -40,13 +40,21 @@ class MarketMinePage extends StatefulWidget {
 
 class _MarketMinePageState extends State<MarketMinePage> {
   static const _maxPreviewConcurrency = 4;
+  static const _maxPictureConcurrency = 4;
 
   List<MarketItemDto> _items = const [];
   final _loadedPreviews = <String, MarketLoadedItemDto>{};
   final _fallbackPreviews = <String, MarketLoadedItemDto>{};
+  final _previewPictureDirs = <String, String>{};
+  final _pictureRevisions = <String, int>{};
   final _loadingPreviews = <String>{};
   final _failedPreviews = <String>{};
+  final _visibleWatchers = <String, int>{};
   final _previewQueue = <MarketItemDto>[];
+  final _pictureQueue = <MarketItemDto>[];
+  final _inFlightPictures = <String>{};
+  bool _previewPumpScheduled = false;
+  bool _picturePumpScheduled = false;
   int _activePreviewLoads = 0;
 
   bool _loading = false;
@@ -128,7 +136,6 @@ class _MarketMinePageState extends State<MarketMinePage> {
         _loading = false;
         _loaded = true;
       });
-      _enqueuePreviews(result.items);
     } catch (failure) {
       if (!mounted) return;
       final classified = classifyMarketError(failure);
@@ -145,30 +152,55 @@ class _MarketMinePageState extends State<MarketMinePage> {
     }
   }
 
-  void _enqueuePreviews(List<MarketItemDto> items) {
-    for (final item in items) {
-      if (item.kind == MarketKindDto.scheme) continue;
-      final key = _previewKey(item);
-      if (_loadedPreviews.containsKey(key) ||
-          _loadingPreviews.contains(key) ||
-          _failedPreviews.contains(key) ||
-          _previewQueue.any((queued) => _previewKey(queued) == key)) {
-        continue;
-      }
-      _previewQueue.add(item);
-    }
-    _pumpPreviewQueue();
-  }
-
   String _previewKey(MarketItemDto item) => '${item.id}:${item.contentHash}';
 
+  bool _isVisible(String key) => (_visibleWatchers[key] ?? 0) > 0;
+
+  void _watchItem(MarketItemDto item) {
+    if (item.kind == MarketKindDto.scheme) return;
+    final key = _previewKey(item);
+    _visibleWatchers[key] = (_visibleWatchers[key] ?? 0) + 1;
+    if (_loadedPreviews.containsKey(key)) {
+      if (marketItemHasValidPictures(item)) {
+        _enqueuePictures(item);
+      }
+      return;
+    }
+    if (_loadingPreviews.contains(key) ||
+        _failedPreviews.contains(key) ||
+        _previewQueue.any((queued) => _previewKey(queued) == key)) {
+      return;
+    }
+    _previewQueue.add(item);
+    if (!_previewPumpScheduled) {
+      _previewPumpScheduled = true;
+      Future.microtask(_pumpPreviewQueue);
+    }
+  }
+
+  void _releaseItem(MarketItemDto item) {
+    if (item.kind == MarketKindDto.scheme) return;
+    final key = _previewKey(item);
+    final remaining = (_visibleWatchers[key] ?? 0) - 1;
+    if (remaining > 0) {
+      _visibleWatchers[key] = remaining;
+      return;
+    }
+    _visibleWatchers.remove(key);
+    _previewQueue.removeWhere((queued) => _previewKey(queued) == key);
+    _pictureQueue.removeWhere((queued) => _previewKey(queued) == key);
+  }
+
   void _pumpPreviewQueue() {
+    _previewPumpScheduled = false;
     while (mounted &&
         _activePreviewLoads < _maxPreviewConcurrency &&
         _previewQueue.isNotEmpty) {
       final item = _previewQueue.removeAt(0);
       final key = _previewKey(item);
-      if (_loadedPreviews.containsKey(key) || _loadingPreviews.contains(key)) {
+      if (!_isVisible(key) ||
+          _loadedPreviews.containsKey(key) ||
+          _loadingPreviews.contains(key)) {
         continue;
       }
       _activePreviewLoads++;
@@ -184,8 +216,14 @@ class _MarketMinePageState extends State<MarketMinePage> {
       setState(() {
         _loadedPreviews[key] = loaded;
         _fallbackPreviews[item.id] = loaded;
+        if (loaded.pictureCacheDir case final dir? when dir.isNotEmpty) {
+          _previewPictureDirs[key] = dir;
+        }
         _loadingPreviews.remove(key);
       });
+      if (marketItemHasValidPictures(item) && _isVisible(key)) {
+        _enqueuePictures(item);
+      }
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -195,6 +233,53 @@ class _MarketMinePageState extends State<MarketMinePage> {
     } finally {
       _activePreviewLoads--;
       if (mounted) _pumpPreviewQueue();
+    }
+  }
+
+  void _enqueuePictures(MarketItemDto item) {
+    final key = _previewKey(item);
+    if (_inFlightPictures.contains(key) ||
+        _pictureQueue.any((queued) => _previewKey(queued) == key)) {
+      return;
+    }
+    _pictureQueue.add(item);
+    if (!_picturePumpScheduled) {
+      _picturePumpScheduled = true;
+      Future.microtask(_pumpPictureQueue);
+    }
+  }
+
+  void _pumpPictureQueue() {
+    _picturePumpScheduled = false;
+    while (mounted &&
+        _inFlightPictures.length < _maxPictureConcurrency &&
+        _pictureQueue.isNotEmpty) {
+      final item = _pictureQueue.removeAt(0);
+      final key = _previewKey(item);
+      if (!_isVisible(key) || _inFlightPictures.contains(key)) {
+        continue;
+      }
+      _inFlightPictures.add(key);
+      unawaited(_loadOnePreviewPictures(item, key));
+    }
+  }
+
+  Future<void> _loadOnePreviewPictures(MarketItemDto item, String key) async {
+    try {
+      final res = await market.marketLoadPictures(item: item, full: false);
+      if (!mounted || res.dir.isEmpty) return;
+      final isNewDir = _previewPictureDirs[key] != res.dir;
+      if (!res.changed && !isNewDir) return;
+      setState(() {
+        _previewPictureDirs[key] = res.dir;
+        _pictureRevisions[key] = (_pictureRevisions[key] ?? 0) + 1;
+      });
+    } catch (_) {
+    } finally {
+      _inFlightPictures.remove(key);
+      if (mounted && _pictureQueue.isNotEmpty) {
+        _pumpPictureQueue();
+      }
     }
   }
 
@@ -219,7 +304,6 @@ class _MarketMinePageState extends State<MarketMinePage> {
       ];
       _failedPreviews.remove(newKey);
     });
-    _enqueuePreviews([updated]);
     notifyMarketCatalogChanged(_controller);
     showToast(context, '已更新');
   }
@@ -269,6 +353,33 @@ class _MarketMinePageState extends State<MarketMinePage> {
 
   @override
   Widget build(BuildContext context) {
+    final itemsSliver = _items.isEmpty
+        ? null
+        : SliverList.separated(
+            key: const ValueKey('market-mine-list'),
+            itemCount: _items.length,
+            separatorBuilder: (_, _) => const SizedBox(height: AppSpace.s12),
+            itemBuilder: (context, index) {
+              final item = _items[index];
+              final key = _previewKey(item);
+              return _MineCard(
+                key: ValueKey('market-mine-card-${item.id}'),
+                controller: _controller,
+                item: item,
+                loaded: _loadedPreviews[key] ?? _fallbackPreviews[item.id],
+                pictureCacheDir: _previewPictureDirs[key],
+                pictureRevision: _pictureRevisions[key] ?? 0,
+                loadingPreview: _loadingPreviews.contains(key),
+                withdrawing: _withdrawingId == item.id,
+                busy: _withdrawingId != null,
+                onWatch: _watchItem,
+                onRelease: _releaseItem,
+                onEdit: () => _editItem(item),
+                onWithdraw: () => _withdrawItem(item),
+              );
+            },
+          );
+
     return PageScaffold(
       key: const ValueKey('market-mine-page'),
       title: '我的分享',
@@ -283,6 +394,7 @@ class _MarketMinePageState extends State<MarketMinePage> {
           onPress: _openShare,
         ),
       ],
+      sliver: itemsSliver,
       children: _buildBody(context),
     );
   }
@@ -379,46 +491,23 @@ class _MarketMinePageState extends State<MarketMinePage> {
       return children;
     }
 
-    if (_items.isNotEmpty) {
-      children.add(
-        Column(
-          key: const ValueKey('market-mine-list'),
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: AppSpace.s12,
-          children: [
-            for (final item in _items)
-              _MineCard(
-                key: ValueKey('market-mine-card-${item.id}'),
-                controller: _controller,
-                item: item,
-                loaded:
-                    _loadedPreviews[_previewKey(item)] ??
-                    _fallbackPreviews[item.id],
-                loadingPreview: _loadingPreviews.contains(_previewKey(item)),
-                withdrawing: _withdrawingId == item.id,
-                busy: _withdrawingId != null,
-                onEdit: () => _editItem(item),
-                onWithdraw: () => _withdrawItem(item),
-              ),
-          ],
-        ),
-      );
-    }
-
     return children;
   }
 }
 
-class _MineCard extends StatelessWidget {
+class _MineCard extends StatefulWidget {
   const _MineCard({
     super.key,
     required this.controller,
     required this.item,
     required this.loaded,
+    this.pictureCacheDir,
+    this.pictureRevision = 0,
     required this.loadingPreview,
     required this.withdrawing,
     required this.busy,
+    required this.onWatch,
+    required this.onRelease,
     required this.onEdit,
     required this.onWithdraw,
   });
@@ -426,14 +515,55 @@ class _MineCard extends StatelessWidget {
   final AppController controller;
   final MarketItemDto item;
   final MarketLoadedItemDto? loaded;
+  final String? pictureCacheDir;
+  final int pictureRevision;
   final bool loadingPreview;
   final bool withdrawing;
   final bool busy;
+  final void Function(MarketItemDto) onWatch;
+  final void Function(MarketItemDto) onRelease;
   final VoidCallback onEdit;
   final VoidCallback onWithdraw;
 
   @override
+  State<_MineCard> createState() => _MineCardState();
+}
+
+class _MineCardState extends State<_MineCard> {
+  @override
+  void initState() {
+    super.initState();
+    widget.onWatch(widget.item);
+  }
+
+  @override
+  void didUpdateWidget(_MineCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.item.id != widget.item.id ||
+        oldWidget.item.contentHash != widget.item.contentHash) {
+      oldWidget.onRelease(oldWidget.item);
+      widget.onWatch(widget.item);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.onRelease(widget.item);
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final controller = widget.controller;
+    final item = widget.item;
+    final loaded = widget.loaded;
+    final pictureCacheDir = widget.pictureCacheDir;
+    final pictureRevision = widget.pictureRevision;
+    final loadingPreview = widget.loadingPreview;
+    final withdrawing = widget.withdrawing;
+    final busy = widget.busy;
+    final onEdit = widget.onEdit;
+    final onWithdraw = widget.onWithdraw;
     final palette = AppPalette.of(context);
     final width = WidthClass.of(context);
     final wide = width >= WidthClass.expanded;
@@ -451,6 +581,11 @@ class _MineCard extends StatelessWidget {
         kind: item.kind,
         loaded: loaded,
         loading: loadingPreview,
+        backgroundFallbackDirs: [
+          if (pictureCacheDir != null && pictureCacheDir.isNotEmpty)
+            pictureCacheDir,
+        ],
+        pictureRevision: pictureRevision,
       );
       final thumbRatio = item.kind == MarketKindDto.theme
           ? ThemeThumbnail.ratio

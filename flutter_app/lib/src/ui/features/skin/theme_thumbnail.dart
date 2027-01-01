@@ -151,7 +151,9 @@ class ThemeThumbnail extends StatelessWidget {
     required ThemeSummaryDto this.theme,
   }) : looks = null,
        lightColors = null,
-       darkColors = null;
+       darkColors = null,
+       backgroundFallbackDirs = const [],
+       pictureRevision = 0;
 
   /// Draws from already-resolved [looks] (or fallback plain colors when
   /// [looks] is null), sharing the exact same layout for the online market.
@@ -161,6 +163,8 @@ class ThemeThumbnail extends StatelessWidget {
     required this.looks,
     this.lightColors = defaultLightColors,
     this.darkColors = defaultDarkColors,
+    this.backgroundFallbackDirs = const [],
+    this.pictureRevision = 0,
   }) : theme = null;
 
   final AppController controller;
@@ -168,6 +172,8 @@ class ThemeThumbnail extends StatelessWidget {
   final ThemeLooks? looks;
   final ThemePreviewColorsDto? lightColors;
   final ThemePreviewColorsDto? darkColors;
+  final List<String> backgroundFallbackDirs;
+  final int pictureRevision;
 
   static const _width = 360, _candidates = 96, _keyboard = 200;
   static const ratio = _width / (_candidates + _keyboard);
@@ -202,6 +208,8 @@ class ThemeThumbnail extends StatelessWidget {
       looks: looks,
       lightColors: lightColors ?? defaultLightColors,
       darkColors: darkColors ?? defaultDarkColors,
+      backgroundFallbackDirs: backgroundFallbackDirs,
+      pictureRevision: pictureRevision,
     );
   }
 }
@@ -293,12 +301,16 @@ class _ThemeThumbnailBody extends StatefulWidget {
     required this.looks,
     required this.lightColors,
     required this.darkColors,
+    this.backgroundFallbackDirs = const [],
+    this.pictureRevision = 0,
   });
 
   final AppController controller;
   final ThemeLooks? looks;
   final ThemePreviewColorsDto lightColors;
   final ThemePreviewColorsDto darkColors;
+  final List<String> backgroundFallbackDirs;
+  final int pictureRevision;
 
   @override
   State<_ThemeThumbnailBody> createState() => _ThemeThumbnailBodyState();
@@ -316,6 +328,8 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
   String? _cachedSchemeName;
   int? _cachedBackgroundWidth;
   int? _cachedBackgroundHeight;
+  List<String>? _cachedFallbackDirs;
+  int _cachedPictureRevision = -1;
   Widget? _cachedContent;
 
   Widget _content(int? backgroundCacheWidth, int? backgroundCacheHeight) {
@@ -331,7 +345,9 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
         _cachedUserRoot == userRoot &&
         _cachedSchemeName == schemeName &&
         _cachedBackgroundWidth == backgroundCacheWidth &&
-        _cachedBackgroundHeight == backgroundCacheHeight) {
+        _cachedBackgroundHeight == backgroundCacheHeight &&
+        listEquals(_cachedFallbackDirs, widget.backgroundFallbackDirs) &&
+        _cachedPictureRevision == widget.pictureRevision) {
       return _cachedContent!;
     }
     _cachedLooks = looks;
@@ -342,7 +358,10 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
     _cachedSchemeName = schemeName;
     _cachedBackgroundWidth = backgroundCacheWidth;
     _cachedBackgroundHeight = backgroundCacheHeight;
+    _cachedFallbackDirs = List<String>.of(widget.backgroundFallbackDirs);
+    _cachedPictureRevision = widget.pictureRevision;
     return _cachedContent = ExcludeSemantics(
+      key: ValueKey(widget.pictureRevision),
       child: IgnorePointer(
         child: Stack(
           fit: StackFit.expand,
@@ -484,6 +503,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
                     : CandidatePanelPreview(
                         theme: look,
                         userRoot: userRoot,
+                        backgroundFallbackDirs: widget.backgroundFallbackDirs,
                         fontCatalog: fontCatalog,
                         showPreedit: false,
                         showNavigation: false,
@@ -528,6 +548,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
           child: _FontLoadedKeyboard(
             theme: look,
             userRoot: userRoot,
+            backgroundFallbackDirs: widget.backgroundFallbackDirs,
             schemeName: schemeName,
             fontCatalog: fontCatalog,
             backgroundCacheWidth: backgroundCacheWidth,
@@ -543,6 +564,7 @@ class _FontLoadedKeyboard extends StatelessWidget {
   const _FontLoadedKeyboard({
     required this.theme,
     required this.userRoot,
+    this.backgroundFallbackDirs = const [],
     required this.schemeName,
     required this.fontCatalog,
     required this.backgroundCacheWidth,
@@ -551,6 +573,7 @@ class _FontLoadedKeyboard extends StatelessWidget {
 
   final Map<String, dynamic> theme;
   final String userRoot;
+  final List<String> backgroundFallbackDirs;
   final String schemeName;
   final SystemFontCatalog fontCatalog;
   final int? backgroundCacheWidth;
@@ -559,6 +582,7 @@ class _FontLoadedKeyboard extends StatelessWidget {
   Widget _keyboard(String? family) => MobileKeyboardPreview(
     theme: theme,
     userRoot: userRoot,
+    backgroundFallbackDirs: backgroundFallbackDirs,
     schemeName: schemeName,
     layoutOverride: _thumbKeyboardLayout,
     previewWidth: _ThemeThumbnailBodyState._keyboardWidth,

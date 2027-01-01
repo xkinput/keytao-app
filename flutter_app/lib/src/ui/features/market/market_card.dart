@@ -658,6 +658,8 @@ class _MarketThumbnail extends StatelessWidget {
             looks: entry.status == MarketPreviewStatus.ready
                 ? entry.themeLooks
                 : null,
+            backgroundFallbackDirs: entry.cardPictureDirs,
+            pictureRevision: entry.pictureRevision,
           );
         }
         final kb = entry.status == MarketPreviewStatus.ready

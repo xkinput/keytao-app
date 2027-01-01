@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -19,6 +20,8 @@ import 'package:keytao/src/ui/features/market/market_state.dart';
 import 'package:keytao/src/ui/features/search/search_index.dart';
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart'
     show CandidatePanelPreview;
+import 'package:keytao/src/ui/features/skin/theme_background_preview.dart'
+    show CoverResizeImage, resetThemeBackgroundImageCacheForTest;
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/shell_frame.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -947,7 +950,7 @@ void main() {
               message: 'Too many requests',
               retryAfterSecs: 60,
             ),
-            '操作过于频繁，请稍后再试，请等待 1 分钟后重试',
+            '操作过于频繁，请等待 1 分钟后重试',
           ),
           (
             const MarketErrorDto(
@@ -2165,6 +2168,776 @@ void main() {
         await tester.pump(const Duration(milliseconds: 250));
         expect(tester.takeException(), isNull);
         expect(find.byKey(const ValueKey('market-detail-like-t-01')), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'market theme card renders cached preview picture when present and falls back cleanly without it',
+      (tester) async {
+        final previewDir = Directory.systemTemp.createTempSync('keytao-card-pic-');
+        addTearDown(() => previewDir.deleteSync(recursive: true));
+        final fullDir = Directory.systemTemp.createTempSync('keytao-card-full-');
+        addTearDown(() => fullDir.deleteSync(recursive: true));
+
+        final cachedPicId = 'custom-${'1' * 64}';
+        final missingPicId = 'custom-${'2' * 64}';
+        final cachedJpg = File('${previewDir.path}/$cachedPicId.jpg');
+        File('../crates/keytao-theme/backgrounds/ridge-day.jpg')
+            .copySync(cachedJpg.path);
+
+        MarketItemDto makeItem(String id, String name, String picId) =>
+            MarketItemDto(
+              id: id,
+              kind: MarketKindDto.theme,
+              name: name,
+              description: '',
+              author: const MarketAuthorDto(id: 'a1', name: '键友'),
+              formatVersion: 3,
+              contentHash: '${id.codeUnits.first}'.padRight(64, '0'),
+              contentBytes: BigInt.from(512),
+              publishedAt: '2027-01-02T00:00:00Z',
+              pictures: [
+                MarketPictureDto(
+                  id: picId,
+                  url: 'https://dl.keytao.rea.ink/market/pictures/$id.jpg',
+                  previewUrl:
+                      'https://dl.keytao.rea.ink/market/pictures/$id-480.jpg',
+                  bytes: BigInt.from(20480),
+                  width: 800,
+                  height: 600,
+                ),
+              ],
+            );
+
+        final withPic = makeItem('t-pic-ok', '有图主题', cachedPicId);
+        final withoutPic = makeItem('t-pic-miss', '无缓存图主题', missingPicId);
+
+        final core = MarketCore(
+          themeSeeds: [
+            MarketSeedItem(item: withPic, backingThemeId: 'keytao.peach'),
+            MarketSeedItem(item: withoutPic, backingThemeId: 'keytao.peach'),
+          ],
+        );
+        core.onLoad = (item) async {
+          final backing = core.find('keytao.peach');
+          final picId = item.pictures.first.id;
+          Map<String, dynamic> withCustomBg(Map<String, dynamic> raw) {
+            final copy = jsonDecode(jsonEncode(raw)) as Map<String, dynamic>;
+            (copy['panel'] as Map)['backgroundImage'] = picId;
+            ((copy['mobile'] as Map)['keyboard'] as Map)['backgroundImage'] =
+                picId;
+            final font = copy['font'];
+            if (font is Map && font['effectiveFamily'] == null) {
+              font['effectiveFamily'] = 'packages/forui/Inter';
+            }
+            return copy;
+          }
+
+          return MarketLoadedItemDto(
+            kind: MarketKindDto.theme,
+            contentHash: item.contentHash,
+            fromCache: false,
+            lightPreviewJson: jsonEncode(withCustomBg(backing.looks['light'])),
+            darkPreviewJson: jsonEncode(withCustomBg(backing.looks['dark'])),
+            pictureCacheDir: previewDir.path,
+          );
+        };
+        core.onLoadPictures = (item, full) async => MarketLoadedPicturesDto(
+          dir: full ? fullDir.path : previewDir.path,
+          changed: false,
+        );
+
+        await _pumpMarketApp(
+          tester,
+          platform: BridgePlatform.macOs,
+          size: const Size(1200, 840),
+          core: core,
+          openMarketDirectly: true,
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        FileImage? unwrapFileImage(ImageProvider provider) => switch (provider) {
+          final FileImage file => file,
+          final ResizeImage resized => unwrapFileImage(resized.imageProvider),
+          final CoverResizeImage covered => unwrapFileImage(
+            covered.imageProvider,
+          ),
+          _ => null,
+        };
+
+        // Card with cached preview picture renders Image backed by previewDir/<id>.jpg.
+        final okCardImages = tester
+            .widgetList<Image>(
+              find.descendant(
+                of: find.byKey(const ValueKey('market-card-t-pic-ok')),
+                matching: find.byType(Image),
+              ),
+            )
+            .map((img) => unwrapFileImage(img.image)?.file.path)
+            .whereType<String>()
+            .toList();
+        expect(okCardImages, isNotEmpty);
+        expect(okCardImages, everyElement(cachedJpg.path));
+
+        // Card without cached preview picture renders cleanly with no Image and no error.
+        final missCardImages = tester.widgetList<Image>(
+          find.descendant(
+            of: find.byKey(const ValueKey('market-card-t-pic-miss')),
+            matching: find.byType(Image),
+          ),
+        );
+        expect(missCardImages, isEmpty);
+        expect(tester.takeException(), isNull);
+
+        // Cards requested preview pictures only (full: false).
+        expect(
+          core.loadPictureCalls,
+          containsAll([
+            (id: 't-pic-ok', full: false),
+            (id: 't-pic-miss', full: false),
+          ]),
+        );
+        expect(
+          core.loadPictureCalls.where((c) => c.full),
+          isEmpty,
+        );
+
+        // Opening detail requests full pictures (full: true).
+        await tester.tap(find.byKey(const ValueKey('market-card-open-t-pic-ok')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          core.loadPictureCalls,
+          contains((id: 't-pic-ok', full: true)),
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'repair F08: caps concurrent marketLoadPictures to 4, detail loads full only, card uses full when no preview',
+      (tester) async {
+        final fullDir = Directory.systemTemp.createTempSync('keytao-f08-full-');
+        addTearDown(() => fullDir.deleteSync(recursive: true));
+        final seeds = <MarketSeedItem>[];
+        for (var i = 0; i < 16; i++) {
+          final id = 't-p${i.toString().padLeft(2, '0')}';
+          final picId = 'custom-${i.toRadixString(16).padLeft(64, '0')}';
+          seeds.add(
+            MarketSeedItem(
+              backingThemeId: 'keytao.peach',
+              item: MarketItemDto(
+                id: id,
+                kind: MarketKindDto.theme,
+                name: '有图主题 $i',
+                description: '',
+                author: const MarketAuthorDto(id: 'a1', name: '键友'),
+                formatVersion: 3,
+                contentHash: marketHash('f08-$id'),
+                contentBytes: BigInt.from(512),
+                publishedAt: '2027-01-02T00:00:00Z',
+                pictures: [
+                  MarketPictureDto(
+                    id: picId,
+                    url: 'https://dl.keytao.rea.ink/market/pictures/$id.jpg',
+                    previewUrl:
+                        'https://dl.keytao.rea.ink/market/pictures/$id-480.jpg',
+                    bytes: BigInt.from(2048),
+                    width: 64,
+                    height: 64,
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+
+        var activePics = 0;
+        var peakPics = 0;
+        final picGates = <Completer<MarketLoadedPicturesDto>>[];
+        final core = MarketCore(themeSeeds: seeds);
+        core.onLoadPictures = (item, full) {
+          activePics++;
+          if (activePics > peakPics) peakPics = activePics;
+          final c = Completer<MarketLoadedPicturesDto>();
+          picGates.add(c);
+          return c.future.whenComplete(() => activePics--);
+        };
+
+        await _pumpMarketApp(
+          tester,
+          platform: BridgePlatform.macOs,
+          size: const Size(1200, 840),
+          core: core,
+          openMarketDirectly: true,
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        expect(
+          peakPics,
+          lessThanOrEqualTo(4),
+          reason: 'MarketState must cap concurrent marketLoadPictures to 4',
+        );
+        while (picGates.isNotEmpty) {
+          final batch = List<Completer<MarketLoadedPicturesDto>>.of(picGates);
+          picGates.clear();
+          for (final g in batch) {
+            if (!g.isCompleted) {
+              g.complete(const MarketLoadedPicturesDto(dir: '', changed: false));
+            }
+          }
+          await tester.pump();
+        }
+
+        // Detail opened on an unloaded item must load ONLY full pictures (never full: false).
+        final detailItem = seeds.first.item;
+        final detailPicFile = File('${fullDir.path}/${detailItem.pictures.first.id}.jpg');
+        detailPicFile.writeAsBytesSync([0xFF, 0xD8, 0xFF, 0xD9]);
+        final core2 = MarketCore(themeSeeds: [seeds.first]);
+        core2.onLoadPictures = (item, full) async => MarketLoadedPicturesDto(
+          dir: full ? fullDir.path : '',
+          changed: true,
+        );
+        RustLib.dispose();
+        RustLib.initMock(api: core2);
+        final app2 = MarketController(BridgePlatform.macOs, core2);
+        addTearDown(app2.dispose);
+        final state2 = MarketState.of(app2);
+        state2.requestDetailPreview(detailItem);
+        final notifier = state2.watchPreview(detailItem, full: true);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          core2.loadPictureCalls,
+          [(id: detailItem.id, full: true)],
+          reason: 'Opening detail for an unloaded card must load full pictures only',
+        );
+        expect(
+          notifier.value.cardPictureDirs,
+          contains(fullDir.path),
+          reason: 'Card must use full pictures when it has no small preview pictures',
+        );
+        state2.releasePreview(detailItem, full: true);
+      },
+    );
+
+    testWidgets(
+      'repair2 F01a: LRU eviction while picture load is in flight does not leave card permanently blank',
+      (tester) async {
+        final fullDir = Directory.systemTemp.createTempSync('keytao-r2-f01a-full-');
+        final previewDir = Directory.systemTemp.createTempSync('keytao-r2-f01a-prev-');
+        addTearDown(() {
+          fullDir.deleteSync(recursive: true);
+          previewDir.deleteSync(recursive: true);
+        });
+        final seeds = <MarketSeedItem>[
+          for (var i = 0; i < 27; i++)
+            MarketSeedItem(
+              backingThemeId: 'keytao.peach',
+              item: MarketItemDto(
+                id: 't-lru-${i.toString().padLeft(2, '0')}',
+                kind: MarketKindDto.theme,
+                name: 'LRU主题 $i',
+                description: '',
+                author: const MarketAuthorDto(id: 'a1', name: '键友'),
+                formatVersion: 3,
+                contentHash: marketHash('r2-lru-$i'),
+                contentBytes: BigInt.from(512),
+                publishedAt: '2027-01-02T00:00:00Z',
+                pictures: i == 0
+                    ? [
+                        MarketPictureDto(
+                          id: 'custom-${'a' * 64}',
+                          url: 'https://dl.keytao.rea.ink/market/pictures/a.jpg',
+                          previewUrl:
+                              'https://dl.keytao.rea.ink/market/pictures/a-480.jpg',
+                          bytes: BigInt.from(2048),
+                          width: 64,
+                          height: 64,
+                        ),
+                      ]
+                    : const [],
+              ),
+            ),
+        ];
+        final gate0 = Completer<MarketLoadedPicturesDto>();
+        final core = MarketCore(themeSeeds: seeds);
+        core.onLoadPictures = (item, full) {
+          if (item.id == 't-lru-00' && full && !gate0.isCompleted) {
+            return gate0.future;
+          }
+          return Future.value(
+            MarketLoadedPicturesDto(
+              dir: full ? fullDir.path : previewDir.path,
+              changed: true,
+            ),
+          );
+        };
+        RustLib.dispose();
+        RustLib.initMock(api: core);
+        final app = MarketController(BridgePlatform.macOs, core);
+        addTearDown(app.dispose);
+        final state = MarketState.of(app);
+
+        final target = seeds.first.item;
+        state.requestDetailPreview(target);
+        state.watchPreview(target, full: true);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(core.loadPictureCalls, [(id: 't-lru-00', full: true)]);
+
+        // Unmount target, evict it from the 24-entry LRU cache while full load is still in flight.
+        state.releasePreview(target, full: true);
+        for (var i = 1; i <= 25; i++) {
+          final item = seeds[i].item;
+          state.watchPreview(item);
+          await tester.pump();
+          state.releasePreview(item);
+        }
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Now complete the in-flight full picture load AFTER LRU eviction.
+        gate0.complete(MarketLoadedPicturesDto(dir: fullDir.path, changed: true));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Scroll back to target as a card -> MUST load pictures again!
+        core.loadPictureCalls.clear();
+        state.watchPreview(target);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          core.loadPictureCalls,
+          [(id: 't-lru-00', full: false)],
+          reason: 'Returning to an LRU-evicted item must reload its pictures',
+        );
+        state.releasePreview(target);
+      },
+    );
+
+    testWidgets(
+      'repair2 F01b: cache file removed and rewritten at same path is reloaded and decoded by Image',
+      (tester) async {
+        final previewDir =
+            Directory.systemTemp.createTempSync('keytao-r2-f01b-prev-');
+        addTearDown(() => previewDir.deleteSync(recursive: true));
+        final picId = 'custom-${'b' * 64}';
+        final picFile = File('${previewDir.path}/$picId.jpg');
+        final sampleBytes =
+            File('../crates/keytao-theme/backgrounds/ridge-day.jpg')
+                .readAsBytesSync();
+        picFile.writeAsBytesSync(sampleBytes);
+
+        final item = MarketItemDto(
+          id: 't-samepath',
+          kind: MarketKindDto.theme,
+          name: '同路径重载主题',
+          description: '',
+          author: const MarketAuthorDto(id: 'a1', name: '键友'),
+          formatVersion: 3,
+          contentHash: marketHash('r2-samepath'),
+          contentBytes: BigInt.from(512),
+          publishedAt: '2027-01-02T00:00:00Z',
+          pictures: [
+            MarketPictureDto(
+              id: picId,
+              url: 'https://dl.keytao.rea.ink/market/pictures/b.jpg',
+              previewUrl: 'https://dl.keytao.rea.ink/market/pictures/b-480.jpg',
+              bytes: BigInt.from(sampleBytes.length),
+              width: 320,
+              height: 240,
+            ),
+          ],
+        );
+
+        final core = MarketCore(
+          themeSeeds: [MarketSeedItem(item: item, backingThemeId: 'keytao.peach')],
+        );
+        core.onLoad = (loadedItem) async {
+          final backing = core.find('keytao.peach');
+          Map<String, dynamic> withBg(Map<String, dynamic> raw) {
+            final copy = jsonDecode(jsonEncode(raw)) as Map<String, dynamic>;
+            (copy['panel'] as Map)['backgroundImage'] = picId;
+            ((copy['mobile'] as Map)['keyboard'] as Map)['backgroundImage'] =
+                picId;
+            final font = copy['font'];
+            if (font is Map && font['effectiveFamily'] == null) {
+              font['effectiveFamily'] = 'packages/forui/Inter';
+            }
+            return copy;
+          }
+
+          return MarketLoadedItemDto(
+            kind: MarketKindDto.theme,
+            contentHash: loadedItem.contentHash,
+            fromCache: false,
+            lightPreviewJson: jsonEncode(withBg(backing.looks['light'])),
+            darkPreviewJson: jsonEncode(withBg(backing.looks['dark'])),
+            pictureCacheDir: previewDir.path,
+          );
+        };
+        resetThemeBackgroundImageCacheForTest();
+        addTearDown(resetThemeBackgroundImageCacheForTest);
+        Completer<MarketLoadedPicturesDto>? reloadGate;
+        core.onLoadPictures = (loadedItem, full) {
+          if (reloadGate case final gate?) return gate.future;
+          return Future.value(
+            MarketLoadedPicturesDto(dir: previewDir.path, changed: false),
+          );
+        };
+
+        late MarketController app;
+        await tester.runAsync(() async {
+          final pumped = await _pumpMarketApp(
+            tester,
+            platform: BridgePlatform.macOs,
+            size: const Size(1200, 840),
+            core: core,
+            openMarketDirectly: true,
+          );
+          app = pumped.app;
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        });
+        await tester.pump();
+        await tester.pump();
+
+        final cardFinder = find.byKey(const ValueKey('market-card-t-samepath'));
+        expect(
+          find.descendant(of: cardFinder, matching: find.byType(RawImage)),
+          findsAtLeastNWidgets(1),
+          reason: 'Initial cached preview image must decode into a RawImage',
+        );
+
+        // Simulate cache eviction on disk + memory eviction, then switch away and back.
+        picFile.deleteSync();
+        PaintingBinding.instance.imageCache.clear();
+        reloadGate = Completer<MarketLoadedPicturesDto>();
+
+        final state = MarketState.of(app);
+        await tester.runAsync(() async {
+          state.setKind(MarketKindDto.keyboard);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 50));
+          state.setKind(MarketKindDto.theme);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        });
+        await tester.pump();
+        await tester.pump();
+
+        // File is missing right now -> Image errored -> no RawImage decoded.
+        expect(
+          find.descendant(of: cardFinder, matching: find.byType(RawImage)),
+          findsNothing,
+        );
+
+        // Now Rust downloads the picture again to the exact same path!
+        final gate = reloadGate;
+        await tester.runAsync(() async {
+          picFile.writeAsBytesSync(sampleBytes);
+          gate.complete(
+            MarketLoadedPicturesDto(dir: previewDir.path, changed: true),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        });
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.descendant(of: cardFinder, matching: find.byType(RawImage)),
+          findsAtLeastNWidgets(1),
+          reason: 'Re-downloaded file at the same path must resolve and show a RawImage',
+        );
+      },
+    );
+
+    testWidgets(
+      'repair2 F01c: scrolling back with unchanged picture cache does not notify or rebuild',
+      (tester) async {
+        final previewDir =
+            Directory.systemTemp.createTempSync('keytao-r2-f01c-prev-');
+        addTearDown(() => previewDir.deleteSync(recursive: true));
+        final picId = 'custom-${'c' * 64}';
+        final item = MarketItemDto(
+          id: 't-norebuild',
+          kind: MarketKindDto.theme,
+          name: '不重建主题',
+          description: '',
+          author: const MarketAuthorDto(id: 'a1', name: '键友'),
+          formatVersion: 3,
+          contentHash: marketHash('r2-norebuild'),
+          contentBytes: BigInt.from(512),
+          publishedAt: '2027-01-02T00:00:00Z',
+          pictures: [
+            MarketPictureDto(
+              id: picId,
+              url: 'https://dl.keytao.rea.ink/market/pictures/c.jpg',
+              previewUrl: 'https://dl.keytao.rea.ink/market/pictures/c-480.jpg',
+              bytes: BigInt.from(1024),
+              width: 64,
+              height: 64,
+            ),
+          ],
+        );
+        final core = MarketCore(
+          themeSeeds: [MarketSeedItem(item: item, backingThemeId: 'keytao.peach')],
+        );
+        core.onLoadPictures = (loadedItem, full) async =>
+            MarketLoadedPicturesDto(dir: previewDir.path, changed: false);
+
+        RustLib.dispose();
+        RustLib.initMock(api: core);
+        final app = MarketController(BridgePlatform.macOs, core);
+        addTearDown(app.dispose);
+        final state = MarketState.of(app);
+
+        final notifier = state.watchPreview(item);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(notifier.value.previewPictureDir, previewDir.path);
+        final revAfterInitial = notifier.value.pictureRevision;
+
+        var notifications = 0;
+        notifier.addListener(() => notifications++);
+
+        // Scroll off and back: directory is unchanged and no file was written -> must NOT notify or bump revision.
+        state.releasePreview(item);
+        state.watchPreview(item);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          notifications,
+          0,
+          reason: 'Scrolling back when no picture file changed must not rebuild',
+        );
+        expect(notifier.value.pictureRevision, revAfterInitial);
+        state.releasePreview(item);
+      },
+    );
+
+    testWidgets(
+      'repair2 F02: opening and closing detail before load finishes still loads card small pictures',
+      (tester) async {
+        final previewDir =
+            Directory.systemTemp.createTempSync('keytao-r2-f02-prev-');
+        addTearDown(() => previewDir.deleteSync(recursive: true));
+        final item = MarketItemDto(
+          id: 't-quick-detail',
+          kind: MarketKindDto.theme,
+          name: '快开详情主题',
+          description: '',
+          author: const MarketAuthorDto(id: 'a1', name: '键友'),
+          formatVersion: 3,
+          contentHash: marketHash('r2-f02'),
+          contentBytes: BigInt.from(512),
+          publishedAt: '2027-01-02T00:00:00Z',
+          pictures: [
+            MarketPictureDto(
+              id: 'custom-${'d' * 64}',
+              url: 'https://dl.keytao.rea.ink/market/pictures/d.jpg',
+              previewUrl: 'https://dl.keytao.rea.ink/market/pictures/d-480.jpg',
+              bytes: BigInt.from(1024),
+              width: 64,
+              height: 64,
+            ),
+          ],
+        );
+
+        final loadGate = Completer<MarketLoadedItemDto>();
+        final core = MarketCore(
+          themeSeeds: [MarketSeedItem(item: item, backingThemeId: 'keytao.peach')],
+        );
+        final backing = core.find('keytao.peach');
+        core.onLoad = (_) => loadGate.future;
+        core.onLoadPictures = (_, full) async =>
+            MarketLoadedPicturesDto(dir: previewDir.path, changed: true);
+
+        RustLib.dispose();
+        RustLib.initMock(api: core);
+        final app = MarketController(BridgePlatform.macOs, core);
+        addTearDown(app.dispose);
+        final state = MarketState.of(app);
+
+        // Card mounts -> starts marketLoad.
+        state.watchPreview(item);
+        await tester.pump();
+
+        // Detail opens then closes BEFORE marketLoad completes.
+        state.requestDetailPreview(item);
+        state.watchPreview(item, full: true);
+        state.releasePreview(item, full: true);
+
+        // Now marketLoad completes -> still-mounted card must get its small pictures!
+        loadGate.complete(
+          MarketLoadedItemDto(
+            kind: MarketKindDto.theme,
+            contentHash: item.contentHash,
+            fromCache: false,
+            lightPreviewJson: jsonEncode(backing.looks['light']),
+            darkPreviewJson: jsonEncode(backing.looks['dark']),
+            pictureCacheDir: previewDir.path,
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(
+          core.loadPictureCalls,
+          [(id: 't-quick-detail', full: false)],
+          reason: 'Still-mounted card must get small pictures after detail closes',
+        );
+
+        // Also when JSON is already cached and detail opens + closes while still mounted,
+        // the card must get its small pictures after detail closes.
+        core.loadPictureCalls.clear();
+        state.requestDetailPreview(item);
+        state.watchPreview(item, full: true);
+        state.releasePreview(item, full: true);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          core.loadPictureCalls,
+          [(id: 't-quick-detail', full: false)],
+          reason: 'Closing detail on a cached item must still load small pictures for the mounted card',
+        );
+        state.releasePreview(item);
+      },
+    );
+
+    testWidgets(
+      'repair2 F03: retry and refresh load pictures for cached mounted cards after offline without double-loading initially',
+      (tester) async {
+        final previewDir =
+            Directory.systemTemp.createTempSync('keytao-r2-f03-prev-');
+        addTearDown(() => previewDir.deleteSync(recursive: true));
+        final item = MarketItemDto(
+          id: 't-offline-pic',
+          kind: MarketKindDto.theme,
+          name: '离线恢复图片主题',
+          description: '',
+          author: const MarketAuthorDto(id: 'a1', name: '键友'),
+          formatVersion: 3,
+          contentHash: marketHash('r2-f03'),
+          contentBytes: BigInt.from(512),
+          publishedAt: '2027-01-02T00:00:00Z',
+          pictures: [
+            MarketPictureDto(
+              id: 'custom-${'f' * 64}',
+              url: 'https://dl.keytao.rea.ink/market/pictures/f.jpg',
+              previewUrl: 'https://dl.keytao.rea.ink/market/pictures/f-480.jpg',
+              bytes: BigInt.from(1024),
+              width: 64,
+              height: 64,
+            ),
+          ],
+        );
+
+        final core = MarketCore(
+          themeSeeds: [MarketSeedItem(item: item, backingThemeId: 'keytao.peach')],
+        );
+        core.onLoadPictures = (_, full) async =>
+            MarketLoadedPicturesDto(dir: previewDir.path, changed: true);
+
+        final (:app, core: _) = await _pumpMarketApp(
+          tester,
+          platform: BridgePlatform.macOs,
+          size: const Size(1200, 840),
+          core: core,
+          openMarketDirectly: true,
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        // Normal initial first-page load must not double-load preview or pictures.
+        expect(core.loadPictureCalls, [(id: 't-offline-pic', full: false)]);
+
+        // Go offline -> refresh fails -> offline = true, card stays mounted with cached JSON.
+        final state = MarketState.of(app);
+        core.offline = true;
+        await state.refresh();
+        await tester.pump();
+        expect(state.offline, isTrue);
+
+        // Network returns -> retry() must re-ask mounted cached card for its pictures.
+        core.offline = false;
+        core.loadPictureCalls.clear();
+        await state.retry();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          core.loadPictureCalls,
+          [(id: 't-offline-pic', full: false)],
+          reason: 'retry() after offline must re-load pictures for cached mounted cards',
+        );
+
+        // Go offline again -> recover via refresh() (pull-to-refresh) -> must also re-ask pictures.
+        core.offline = true;
+        await state.refresh();
+        await tester.pump();
+        expect(state.offline, isTrue);
+
+        core.offline = false;
+        core.loadPictureCalls.clear();
+        await state.refresh();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          core.loadPictureCalls,
+          [(id: 't-offline-pic', full: false)],
+          reason: 'refresh() after offline must re-load pictures for cached mounted cards',
+        );
+      },
+    );
+
+    test(
+      'repair2 F09: 429 rate-limited message cuts trailing 请稍后再试 before waiting time',
+      () {
+        expect(
+          classifyMarketError(
+            const MarketErrorDto(
+              code: MarketErrorCodeDto.rateLimited,
+              message: '上传过于频繁，请稍后再试',
+              retryAfterSecs: 35 * 60 + 8,
+            ),
+          ).message,
+          '上传过于频繁，请等待 35 分 8 秒后重试',
+        );
+        expect(
+          classifyMarketError(
+            const MarketErrorDto(
+              code: MarketErrorCodeDto.rateLimited,
+              message: '上传过于频繁，请稍后再试。',
+              retryAfterSecs: 35 * 60 + 8,
+            ),
+          ).message,
+          '上传过于频繁，请等待 35 分 8 秒后重试',
+        );
+        expect(
+          classifyMarketError(
+            const MarketErrorDto(
+              code: MarketErrorCodeDto.rateLimited,
+              message: '上传过于频繁，请稍后再试',
+            ),
+          ).message,
+          '上传过于频繁，请稍后再试',
+        );
+        expect(
+          classifyMarketError(
+            const MarketErrorDto(
+              code: MarketErrorCodeDto.rateLimited,
+              message: '上传过于频繁',
+              retryAfterSecs: 90,
+            ),
+          ).message,
+          '上传过于频繁，请等待 1 分 30 秒后重试',
+        );
       },
     );
   });

@@ -170,22 +170,23 @@ fn retry_after_delay(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
     if let Ok(secs) = raw.parse::<u64>() {
-        return Some(if secs == 0 {
-            MIN_RETRY_AFTER
-        } else {
-            Duration::from_secs(secs).min(MAX_RETRY_AFTER)
-        });
+        if secs == 0 {
+            return Some(MIN_RETRY_AFTER);
+        }
+        let delay = Duration::from_secs(secs);
+        return (delay <= MAX_RETRY_AFTER).then_some(delay);
     }
     if let Ok(target) = time::OffsetDateTime::parse(
         raw,
         &time::format_description::well_known::Rfc2822,
     ) {
         let delta = target - time::OffsetDateTime::now_utc();
-        let ms = delta.whole_milliseconds().clamp(
-            MIN_RETRY_AFTER.as_millis() as i128,
-            MAX_RETRY_AFTER.as_millis() as i128,
-        ) as u64;
-        return Some(Duration::from_millis(ms));
+        let ms = delta.whole_milliseconds();
+        if ms > MAX_RETRY_AFTER.as_millis() as i128 {
+            return None;
+        }
+        let clamped = ms.max(MIN_RETRY_AFTER.as_millis() as i128) as u64;
+        return Some(Duration::from_millis(clamped));
     }
     None
 }

@@ -773,6 +773,7 @@ class MarketCore extends SkinCore {
   >
   listCalls = [];
   final List<String> loadCalls = [];
+  final List<({String id, bool full})> loadPictureCalls = [];
   final List<String> schemeInfoCalls = [];
   final List<String> downloadReportCalls = [];
   final List<({String id, bool liked, bool reportDownloadFirst})> likeCalls =
@@ -833,6 +834,8 @@ class MarketCore extends SkinCore {
   )?
   onSetLike;
   Future<MarketLoadedItemDto> Function(MarketItemDto item)? onLoad;
+  Future<MarketLoadedPicturesDto> Function(MarketItemDto item, bool full)?
+      onLoadPictures;
   Future<MarketSchemeInfoDto> Function(MarketItemDto item)? onSchemeInfo;
   Future<MarketInstallResultDto> Function(MarketItemDto item)? onInstall;
   Future<List<KeyboardSummaryDto>> Function()? onGetKeyboardLibrary;
@@ -1007,6 +1010,7 @@ class MarketCore extends SkinCore {
         fileUrl: item.fileUrl,
         source: item.source,
         scheme: item.scheme,
+        pictures: item.pictures,
       );
     }
     final c = _countsFor(item);
@@ -1030,6 +1034,7 @@ class MarketCore extends SkinCore {
       fileUrl: item.fileUrl,
       source: item.source,
       scheme: item.scheme,
+      pictures: item.pictures,
     );
   }
 
@@ -1557,6 +1562,13 @@ class MarketCore extends SkinCore {
         if (activeLoads > peakActiveLoads) peakActiveLoads = activeLoads;
         final future = onLoad != null ? onLoad!(item) : _defaultLoad(item);
         return future.whenComplete(() => activeLoads--);
+      case #crateApiMarketMarketLoadPictures:
+        final item = args[#item] as MarketItemDto;
+        final full = args[#full] as bool;
+        loadPictureCalls.add((id: item.id, full: full));
+        return onLoadPictures != null
+            ? onLoadPictures!(item, full)
+            : Future.value(const MarketLoadedPicturesDto(dir: '', changed: false));
       case #crateApiMarketMarketSchemeInfo:
         final item = args[#item] as MarketItemDto;
         schemeInfoCalls.add(item.id);
@@ -2009,7 +2021,7 @@ class MarketShareCore extends SkinCore {
           args[#source] as String,
           args[#expectedSha256] as String,
         );
-      case #crateApiMarketMarketCancelSchemeShare:
+      case #crateApiMarketMarketCancelShare:
         cancelSchemeShareCalls++;
         _schemeShareCancelled = true;
         if (shareHold case final hold? when !hold.isCompleted) {
@@ -2041,9 +2053,18 @@ class MarketShareCore extends SkinCore {
         return _handleWithdraw(args[#id] as String);
       case #crateApiMarketMarketLoad:
         return _handleLoad(args[#item] as MarketItemDto);
+      case #crateApiMarketMarketLoadPictures:
+        final item = args[#item] as MarketItemDto;
+        final full = args[#full] as bool;
+        return onLoadPictures != null
+            ? onLoadPictures!(item, full)
+            : Future.value(const MarketLoadedPicturesDto(dir: '', changed: false));
     }
     return super.noSuchMethod(invocation);
   }
+
+  Future<MarketLoadedPicturesDto> Function(MarketItemDto item, bool full)?
+      onLoadPictures;
 
   Future<MarketSharePreviewDto> _handleSharePreview(
     MarketKindDto kind,
@@ -2054,19 +2075,15 @@ class MarketShareCore extends SkinCore {
     if (previewError case final error?) throw error;
     if (kind == MarketKindDto.theme) {
       final theme = this.find(localId);
-      final light = _stripBackground(
-        resolve(theme.source, false),
-        ownPictureThemeIds.contains(localId),
-      );
-      final dark = _stripBackground(
-        resolve(theme.source, true),
-        ownPictureThemeIds.contains(localId),
-      );
+      final hasOwnPics = ownPictureThemeIds.contains(localId);
+      final light = resolve(theme.source, false);
+      final dark = resolve(theme.source, true);
       return MarketSharePreviewDto(
         kind: kind,
         localId: localId,
         defaultName: theme.name,
-        removedOwnPictures: ownPictureThemeIds.contains(localId),
+        removedOwnPictures: false,
+        hasOwnPictures: hasOwnPics,
         contentBytes: BigInt.from(themeContentBytesOverride ?? 1800),
         maxBytes: BigInt.from(64 * 1024),
         lightPreviewJson: jsonEncode(light),
@@ -2104,17 +2121,6 @@ class MarketShareCore extends SkinCore {
       font['effectiveFamily'] ??= '.AppleSystemUIFont';
     }
     return look;
-  }
-
-  Map<String, dynamic> _stripBackground(
-    Map<String, dynamic> look,
-    bool strip,
-  ) {
-    if (!strip) return look;
-    final copy = jsonDecode(jsonEncode(look)) as Map<String, dynamic>;
-    (copy['panel'] as Map?)?.remove('backgroundImage');
-    ((copy['mobile'] as Map?)?['keyboard'] as Map?)?.remove('backgroundImage');
-    return copy;
   }
 
   Future<MarketItemDto> _handleShare(

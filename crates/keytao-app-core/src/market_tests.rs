@@ -85,6 +85,7 @@ fn sample_item(id: &str, kind: MarketKind, content: &str) -> MarketItem {
         file_url: None,
         source: None,
         scheme: None,
+        pictures: Vec::new(),
     }
 }
 
@@ -428,6 +429,7 @@ async fn share_strips_own_pictures_in_all_four_places_keeps_bundled_and_cleans_e
             file_url: None,
             source: None,
             scheme: None,
+            pictures: Vec::new(),
         };
         FakeAction::json("201 Created", json!({ "item": item }))
     })
@@ -613,6 +615,7 @@ async fn retry_upload_returns_existing_item_on_200_without_duplicate() {
             file_url: None,
             source: None,
             scheme: None,
+            pictures: Vec::new(),
         };
         map.insert(hash, item.clone());
         FakeAction::json("201 Created", json!({ "item": item }))
@@ -2655,8 +2658,11 @@ fn share_scheme_candidates_filters_ineligible_packages_and_sanitizes_git_source(
     }
 }
 
+static SHARE_CANCEL_TEST_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 #[tokio::test]
 async fn share_scheme_deterministic_zip_progress_sha_guard_and_account_guard() {
+    let _share_guard = SHARE_CANCEL_TEST_LOCK.read().await;
     let dir = tempfile::tempdir().unwrap();
     let sink = Arc::new(RecordingSink::new());
     let core = open_core_with_sink(dir.path(), sink.clone());
@@ -2899,6 +2905,7 @@ async fn share_scheme_deterministic_zip_progress_sha_guard_and_account_guard() {
 
 #[tokio::test]
 async fn share_scheme_over_30mb_preview_reports_size_and_share_refuses_before_upload() {
+    let _share_guard = SHARE_CANCEL_TEST_LOCK.read().await;
     let dir = tempfile::tempdir().unwrap();
     let core = open_core(dir.path());
     core.import_legacy_state(Some("tok-big".into()), Some(json!({"id": 7})), false)
@@ -3100,6 +3107,7 @@ async fn install_scheme_single_package_no_overwrite_dedup_deletion_origin_and_ho
                 entry_count: 1,
                 has_scripts: hs,
             }),
+            pictures: Vec::new(),
         }
     };
 
@@ -3252,6 +3260,7 @@ async fn proof_m1_polyglot_7z_zip_refused_and_never_installs_lua() {
             entry_count: 0,
             has_scripts: false,
         }),
+        pictures: Vec::new(),
     };
     assert!(
         install_at(&core, &url, &paths, &item).await.is_err(),
@@ -3589,6 +3598,7 @@ async fn s5_and_s6_nullable_description_unknown_status_lossy_marks_declared_cap_
         file_url: Some(format!("{url}/market/schemes/oversize.zip")),
         source: Some("https://github.com/org/repo".into()),
         scheme: None,
+        pictures: Vec::new(),
     };
     let dl_err = download_verified_scheme_zip(&core, &url, &small_declared, &"a".repeat(64))
         .await
@@ -3645,6 +3655,7 @@ fn sm3_mixed_case_default_custom_yaml_does_not_collide_on_import() {
 
 #[tokio::test]
 async fn r7_cancel_scheme_share_stops_before_publishing_request() {
+    let _cancel_guard = SHARE_CANCEL_TEST_LOCK.write().await;
     let dir = tempfile::tempdir().unwrap();
     let core = open_core(dir.path());
     core.import_legacy_state(Some("tok-cancel".into()), Some(json!({"id": 7})), false)
@@ -3687,7 +3698,7 @@ async fn r7_cancel_scheme_share_stops_before_publishing_request() {
             }
             ("PUT", "/upload/pkg-cancel-1") => {
                 // User taps 停止 while upload is finishing -> cancel flag flipped before POST /items!
-                cancel_scheme_share();
+                cancel_share();
                 FakeAction::Response {
                     status: "200 OK",
                     headers: vec![],
@@ -3695,7 +3706,7 @@ async fn r7_cancel_scheme_share_stops_before_publishing_request() {
                 }
             }
             ("POST", "/api/market/items") => {
-                panic!("R7 VIOLATION: POST /api/market/items must NEVER be sent after cancel_scheme_share()");
+                panic!("R7 VIOLATION: POST /api/market/items must NEVER be sent after cancel_share()");
             }
             _ => FakeAction::json("404 Not Found", json!({ "error": "not found", "code": "not_found" })),
         }
@@ -3725,4 +3736,1887 @@ async fn r7_cancel_scheme_share_stops_before_publishing_request() {
         "R7: nothing may be published after stopping; requests were {log:?}"
     );
     server.abort();
+}
+
+// --- Own pictures in market themes tests ---
+
+fn encode_test_png(img: &image::DynamicImage) -> Vec<u8> {
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+fn encode_test_jpeg(rgb: &image::RgbImage, quality: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+    enc.encode_image(rgb).unwrap();
+    out
+}
+
+fn write_local_bg_file(theme_path: &Path, ext: &str, bytes: &[u8]) -> String {
+    let id = format!("custom-{}", sha256_hex(bytes));
+    let bg_dir = theme_path.with_file_name("theme-backgrounds");
+    fs::create_dir_all(&bg_dir).unwrap();
+    fs::write(bg_dir.join(format!("{id}.{ext}")), bytes).unwrap();
+    id
+}
+
+fn make_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+    encode_test_png(&image::DynamicImage::ImageRgba8(img))
+}
+
+/// Photo-like smooth RGB PNG over 3 MiB that compresses to a JPEG well below 1 MiB.
+fn make_over_3mb_photo_like_png() -> Vec<u8> {
+    let (w, h) = (1920u32, 1280u32);
+    let mut rgb = image::RgbImage::new(w, h);
+    let mut state: u32 = 0x1234_5678;
+    for y in 0..h {
+        for x in 0..w {
+            // Smooth photo-like sky/landscape gradient + subtle high-frequency sensor grain
+            // so lossless PNG exceeds 3 MiB while JPEG stays well under 1 MiB.
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let grain = ((state >> 24) & 7) as i32 - 3;
+            let r = ((x * 255 / w) as i32 + ((y % 64) as i32 / 4) + grain).clamp(0, 255) as u8;
+            let g = ((y * 255 / h) as i32 + ((x % 48) as i32 / 4) + grain).clamp(0, 255) as u8;
+            let b = ((((x + y) * 180 / (w + h)) as i32) + 40 + grain).clamp(0, 255) as u8;
+            rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+        }
+    }
+    let bytes = encode_test_png(&image::DynamicImage::ImageRgb8(rgb));
+    assert!(
+        bytes.len() > 3 * 1024 * 1024,
+        "photo-like PNG fixture must exceed 3 MiB, got {} bytes",
+        bytes.len()
+    );
+    bytes
+}
+
+/// High-entropy 1600x1600 noise PNG whose JPEG at quality 85/75/65 exceeds 1 MiB,
+/// forcing the x0.85 dimension step-down loop until it fits under 1 MiB.
+fn make_noise_png(w: u32, h: u32) -> Vec<u8> {
+    let mut rgb = image::RgbImage::new(w, h);
+    let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+    for pixel in rgb.pixels_mut() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let r = (s & 0xFF) as u8;
+        let g = ((s >> 8) & 0xFF) as u8;
+        let b = ((s >> 16) & 0xFF) as u8;
+        *pixel = image::Rgb([r, g, b]);
+    }
+    encode_test_png(&image::DynamicImage::ImageRgb8(rgb))
+}
+
+#[tokio::test]
+async fn market_picture_share_png_as_is_and_leaves_local_theme_untouched() {
+    let _share_guard = SHARE_CANCEL_TEST_LOCK.read().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    core.import_legacy_state(Some("tok-pic1".into()), Some(json!({"id": 7})), false)
+        .unwrap();
+
+    let png_bytes = make_solid_png(128, 96, [40, 120, 200, 255]);
+    let pic_id = write_local_bg_file(&paths.theme_path, "png", &png_bytes);
+    let theme_json = json!({
+        "version": 3,
+        "meta": { "id": "my.pngasis", "name": "PNG As Is" },
+        "light": {
+            "pc": { "panel": { "background": "#FFFFFF", "backgroundImage": pic_id } }
+        }
+    })
+    .to_string();
+    theme_store::import_theme(&paths.theme_path, &theme_json, false).unwrap();
+
+    let preview = share_preview_in(&paths, MarketKind::Theme, "my.pngasis").unwrap();
+    assert!(preview.has_own_pictures);
+    assert!(!preview.removed_own_pictures);
+    let preview_light: Value =
+        serde_json::from_str(preview.light_preview_json.as_deref().unwrap()).unwrap();
+    assert_eq!(preview_light["panel"]["backgroundImage"], json!(pic_id));
+
+    let uploaded_pics = Arc::new(StdMutex::new(Vec::<(String, Vec<u8>)>::new()));
+    let uploaded_items = Arc::new(StdMutex::new(Vec::<Value>::new()));
+    let pics_ref = uploaded_pics.clone();
+    let items_ref = uploaded_items.clone();
+    let (url, server) = start_fake_server(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/api/market/pictures") => {
+            let ct = req.headers.get("content-type").cloned().unwrap_or_default();
+            let id = format!("custom-{}", sha256_hex(&req.body));
+            pics_ref.lock().unwrap().push((ct, req.body.clone()));
+            FakeAction::json(
+                "201 Created",
+                json!({
+                    "picture": {
+                        "id": id,
+                        "url": "https://dl.keytao.rea.ink/market/pictures/p1.png",
+                        "previewUrl": "https://dl.keytao.rea.ink/market/pictures/p1-480.jpg",
+                        "bytes": req.body.len(),
+                        "width": 128,
+                        "height": 96
+                    }
+                }),
+            )
+        }
+        ("POST", "/api/market/items") => {
+            let payload: Value = serde_json::from_slice(&req.body).unwrap();
+            items_ref.lock().unwrap().push(payload.clone());
+            let content = payload["content"].as_str().unwrap().to_owned();
+            let item = sample_item("mk-png-1", MarketKind::Theme, &content);
+            FakeAction::json("201 Created", json!({ "item": item }))
+        }
+        _ => FakeAction::json("404 Not Found", json!({ "error": "not found" })),
+    })
+    .await;
+
+    let shared = share_at(
+        &core,
+        &url,
+        &paths,
+        MarketKind::Theme,
+        "my.pngasis",
+        "PNG As Is",
+        "",
+    )
+    .await
+    .unwrap();
+    assert_eq!(shared.id, "mk-png-1");
+
+    let pics = uploaded_pics.lock().unwrap();
+    assert_eq!(pics.len(), 1);
+    assert_eq!(pics[0].0, "image/png");
+    assert_eq!(pics[0].1, png_bytes, "small clean PNG must be uploaded byte-for-byte as-is");
+
+    let sent_content: Value = serde_json::from_str(
+        uploaded_items.lock().unwrap()[0]["content"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        sent_content.pointer("/light/pc/panel/backgroundImage"),
+        Some(&json!(pic_id))
+    );
+    server.abort();
+}
+
+#[test]
+fn market_picture_prepare_3mb_photo_becomes_jpeg_noise_fits_and_transparency_flattens_over_slot() {
+    // 1. 3 MB photo-like PNG becomes JPEG <= 1 MiB and <= 1600 px.
+    let big_png = make_over_3mb_photo_like_png();
+    let prepared = market_pictures::prepare_picture_for_upload("png", &big_png, [255, 255, 255])
+        .unwrap();
+    assert_eq!(prepared.content_type, "image/jpeg");
+    assert!(
+        prepared.bytes.len() <= market_pictures::MAX_MARKET_PICTURE_BYTES,
+        "compressed photo JPEG must be <= 1 MiB, got {}",
+        prepared.bytes.len()
+    );
+    assert_eq!(prepared.id, format!("custom-{}", sha256_hex(&prepared.bytes)));
+    let decoded = image::load_from_memory_with_format(&prepared.bytes, image::ImageFormat::Jpeg)
+        .unwrap();
+    assert!(decoded.width().max(decoded.height()) <= 1600);
+    assert!(decoded.width().min(decoded.height()) >= 16);
+
+    // 2. High-entropy noise picture steps down and ends below 1 MiB.
+    let noise_png = make_noise_png(1600, 1600);
+    let prepared_noise =
+        market_pictures::prepare_picture_for_upload("png", &noise_png, [0, 0, 0]).unwrap();
+    assert_eq!(prepared_noise.content_type, "image/jpeg");
+    assert!(
+        prepared_noise.bytes.len() <= market_pictures::MAX_MARKET_PICTURE_BYTES,
+        "noise picture must end <= 1 MiB, got {}",
+        prepared_noise.bytes.len()
+    );
+    let decoded_noise =
+        image::load_from_memory_with_format(&prepared_noise.bytes, image::ImageFormat::Jpeg)
+            .unwrap();
+    assert!(decoded_noise.width().max(decoded_noise.height()) <= 1600);
+    assert!(decoded_noise.width().min(decoded_noise.height()) >= 16);
+
+    // 3. Transparency flattened over the slot colour (triggers Step 2 via > 1600 width).
+    let mut transparent = image::RgbaImage::from_pixel(1700, 64, image::Rgba([0, 0, 0, 0]));
+    // Right half opaque red so the image has both transparent and opaque areas.
+    for y in 0..64 {
+        for x in 850..1700 {
+            transparent.put_pixel(x, y, image::Rgba([220, 40, 40, 255]));
+        }
+    }
+    let transparent_png = encode_test_png(&image::DynamicImage::ImageRgba8(transparent));
+    let slot_bg = [32u8, 64, 128];
+    let prepared_flat =
+        market_pictures::prepare_picture_for_upload("png", &transparent_png, slot_bg).unwrap();
+    assert_eq!(prepared_flat.content_type, "image/jpeg");
+    let decoded_flat =
+        image::load_from_memory_with_format(&prepared_flat.bytes, image::ImageFormat::Jpeg)
+            .unwrap()
+            .to_rgb8();
+    let sample = decoded_flat.get_pixel(50, 32);
+    for ch in 0..3 {
+        assert!(
+            (i32::from(sample[ch]) - i32::from(slot_bg[ch])).abs() <= 6,
+            "transparent pixel channel {ch} expected ~{}, got {}",
+            slot_bg[ch],
+            sample[ch]
+        );
+    }
+}
+
+#[tokio::test]
+async fn market_picture_share_rewrites_root_light_dark_dedups_same_picture_and_strips_missing() {
+    let _share_guard = SHARE_CANCEL_TEST_LOCK.read().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    core.import_legacy_state(Some("tok-rw".into()), Some(json!({"id": 7})), false)
+        .unwrap();
+
+    // Oversized (> 1600 px) PNG forces re-encoding so its custom-<sha256> id changes.
+    let wide_png = make_solid_png(1700, 100, [50, 90, 140, 255]);
+    let old_a = write_local_bg_file(&paths.theme_path, "png", &wide_png);
+
+    // Second transparent > 1600 px PNG in dark slot so its id also changes and flattens over dark bg.
+    let wide_dark_png = make_solid_png(1700, 100, [0, 0, 0, 0]);
+    let old_b = write_local_bg_file(&paths.theme_path, "png", &wide_dark_png);
+
+    // Missing picture file (not on disk -> must be stripped).
+    let missing_id = format!("custom-{}", "9".repeat(64));
+
+    let theme_json = json!({
+        "version": 3,
+        "meta": { "id": "my.rewrite", "name": "Rewrite Theme" },
+        "pc": { "panel": { "background": "#F0F2F5", "backgroundImage": old_a } },
+        "light": {
+            "mobile": { "keyboard": { "background": "#E8ECF0", "backgroundImage": old_a } }
+        },
+        "dark": {
+            "pc": { "panel": { "background": "#182838", "backgroundImage": old_b } },
+            "mobile": { "keyboard": { "background": "#101820", "backgroundImage": missing_id } }
+        }
+    })
+    .to_string();
+    theme_store::import_theme(&paths.theme_path, &theme_json, false).unwrap();
+    let before_local_yaml = fs::read_to_string(
+        paths.theme_path.with_file_name("themes").join("my.rewrite.yaml"),
+    )
+    .unwrap();
+
+    let preview = share_preview_in(&paths, MarketKind::Theme, "my.rewrite").unwrap();
+    assert!(preview.has_own_pictures);
+    assert!(preview.removed_own_pictures, "missing picture id must be stripped");
+
+    let uploaded_ids = Arc::new(StdMutex::new(Vec::<(String, Vec<u8>)>::new()));
+    let sent_docs = Arc::new(StdMutex::new(Vec::<Value>::new()));
+    let up_ref = uploaded_ids.clone();
+    let doc_ref = sent_docs.clone();
+    let (url, server) = start_fake_server(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/api/market/pictures") => {
+            let id = format!("custom-{}", sha256_hex(&req.body));
+            up_ref.lock().unwrap().push((id.clone(), req.body.clone()));
+            FakeAction::json(
+                "201 Created",
+                json!({
+                    "picture": {
+                        "id": id,
+                        "url": "https://dl.keytao.rea.ink/market/pictures/u.jpg",
+                        "previewUrl": "https://dl.keytao.rea.ink/market/pictures/u-480.jpg",
+                        "bytes": req.body.len(),
+                        "width": 1600,
+                        "height": 94
+                    }
+                }),
+            )
+        }
+        ("POST", "/api/market/items") => {
+            let payload: Value = serde_json::from_slice(&req.body).unwrap();
+            let content = payload["content"].as_str().unwrap().to_owned();
+            let doc: Value = serde_json::from_str(&content).unwrap();
+            doc_ref.lock().unwrap().push(doc);
+            let item = sample_item("mk-rw-1", MarketKind::Theme, &content);
+            FakeAction::json("201 Created", json!({ "item": item }))
+        }
+        _ => FakeAction::json("404 Not Found", json!({ "error": "not found" })),
+    })
+    .await;
+
+    share_at(
+        &core,
+        &url,
+        &paths,
+        MarketKind::Theme,
+        "my.rewrite",
+        "Rewrite Theme",
+        "",
+    )
+    .await
+    .unwrap();
+
+    // old_a appeared in TWO slots (root pc.panel + light mobile.keyboard) -> uploaded ONCE!
+    // old_b appeared in dark pc.panel -> uploaded ONCE! Total = 2 uploads.
+    let uploads = uploaded_ids.lock().unwrap();
+    assert_eq!(uploads.len(), 2, "same picture in two slots must be uploaded once");
+    let upload_by_id: HashMap<&str, &[u8]> = uploads
+        .iter()
+        .map(|(id, bytes)| (id.as_str(), bytes.as_slice()))
+        .collect();
+
+    let doc = &sent_docs.lock().unwrap()[0];
+    let root_id = doc.pointer("/pc/panel/backgroundImage").and_then(Value::as_str).unwrap();
+    let light_kb_id = doc
+        .pointer("/light/mobile/keyboard/backgroundImage")
+        .and_then(Value::as_str)
+        .unwrap();
+    let dark_panel_id = doc
+        .pointer("/dark/pc/panel/backgroundImage")
+        .and_then(Value::as_str)
+        .unwrap();
+    assert_eq!(root_id, light_kb_id);
+    assert_ne!(root_id, old_a);
+    assert_ne!(dark_panel_id, old_b);
+    assert_ne!(root_id, dark_panel_id);
+    assert!(upload_by_id.contains_key(root_id));
+    assert!(upload_by_id.contains_key(dark_panel_id));
+    assert!(
+        doc.pointer("/dark/mobile/keyboard/backgroundImage").is_none(),
+        "missing file must be stripped"
+    );
+
+    // Check dark transparent slot flattened over dark panel background (#182838).
+    let dark_jpeg =
+        image::load_from_memory_with_format(upload_by_id[dark_panel_id], image::ImageFormat::Jpeg)
+            .unwrap()
+            .to_rgb8();
+    let px = dark_jpeg.get_pixel(10, 10);
+    assert!((i32::from(px[0]) - 0x18).abs() <= 6);
+    assert!((i32::from(px[1]) - 0x28).abs() <= 6);
+    assert!((i32::from(px[2]) - 0x38).abs() <= 6);
+
+    // User's own theme file and original PNG files remain completely untouched!
+    let after_local_yaml = fs::read_to_string(
+        paths.theme_path.with_file_name("themes").join("my.rewrite.yaml"),
+    )
+    .unwrap();
+    assert_eq!(before_local_yaml, after_local_yaml);
+    assert!(
+        paths
+            .theme_path
+            .with_file_name("theme-backgrounds")
+            .join(format!("{old_a}.png"))
+            .is_file()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn market_picture_share_five_different_pictures_fails_before_any_upload() {
+    let _share_guard = SHARE_CANCEL_TEST_LOCK.read().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    core.import_legacy_state(Some("tok-five".into()), Some(json!({"id": 7})), false)
+        .unwrap();
+
+    let mut ids = Vec::new();
+    for i in 0..5u8 {
+        let png = make_solid_png(32, 32, [i * 40, 80, 120, 255]);
+        ids.push(write_local_bg_file(&paths.theme_path, "png", &png));
+    }
+    let theme_json = json!({
+        "version": 3,
+        "meta": { "id": "my.fivepics", "name": "Five Pics" },
+        "pc": { "panel": { "backgroundImage": ids[0] } },
+        "light": {
+            "pc": { "panel": { "backgroundImage": ids[1] } },
+            "mobile": { "keyboard": { "backgroundImage": ids[2] } }
+        },
+        "dark": {
+            "pc": { "panel": { "backgroundImage": ids[3] } },
+            "mobile": { "keyboard": { "backgroundImage": ids[4] } }
+        }
+    })
+    .to_string();
+    theme_store::import_theme(&paths.theme_path, &theme_json, false).unwrap();
+
+    let hits = Arc::new(StdMutex::new(0usize));
+    let hits_ref = hits.clone();
+    let (url, server) = start_fake_server(move |_| {
+        *hits_ref.lock().unwrap() += 1;
+        FakeAction::json("500 Internal Server Error", json!({ "error": "should not run" }))
+    })
+    .await;
+
+    let err = share_at(
+        &core,
+        &url,
+        &paths,
+        MarketKind::Theme,
+        "my.fivepics",
+        "Five Pics",
+        "",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, MarketErrorCode::Invalid);
+    assert!(err.message.contains("4"), "expected clear limit message, got: {}", err.message);
+    assert_eq!(*hits.lock().unwrap(), 0, "must fail before any upload");
+    server.abort();
+}
+
+#[tokio::test]
+async fn market_picture_share_retries_once_on_picture_missing_then_gives_up_with_server_text() {
+    let _share_guard = SHARE_CANCEL_TEST_LOCK.read().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    core.import_legacy_state(Some("tok-pm".into()), Some(json!({"id": 7})), false)
+        .unwrap();
+
+    let png = make_solid_png(48, 48, [10, 120, 90, 255]);
+    let pic_id = write_local_bg_file(&paths.theme_path, "png", &png);
+    let theme_json = json!({
+        "version": 3,
+        "meta": { "id": "my.retrypm", "name": "Retry PM" },
+        "light": { "pc": { "panel": { "backgroundImage": pic_id } } }
+    })
+    .to_string();
+    theme_store::import_theme(&paths.theme_path, &theme_json, false).unwrap();
+
+    // Case A: First POST /items returns picture_missing -> re-uploads pictures once -> second POST succeeds.
+    let log_a = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let log_a_ref = log_a.clone();
+    let item_attempts_a = Arc::new(StdMutex::new(0usize));
+    let attempts_a_ref = item_attempts_a.clone();
+    let (url_a, server_a) = start_fake_server(move |req| {
+        log_a_ref.lock().unwrap().push(req.path.clone());
+        match req.path.as_str() {
+            "/api/market/pictures" => {
+                let id = format!("custom-{}", sha256_hex(&req.body));
+                FakeAction::json("201 Created", json!({ "picture": { "id": id } }))
+            }
+            "/api/market/items" => {
+                let mut n = attempts_a_ref.lock().unwrap();
+                *n += 1;
+                if *n == 1 {
+                    FakeAction::json(
+                        "409 Conflict",
+                        json!({ "code": "picture_missing", "error": "图片已失效，请重新上传" }),
+                    )
+                } else {
+                    let payload: Value = serde_json::from_slice(&req.body).unwrap();
+                    let content = payload["content"].as_str().unwrap().to_owned();
+                    let item = sample_item("mk-pm-ok", MarketKind::Theme, &content);
+                    FakeAction::json("201 Created", json!({ "item": item }))
+                }
+            }
+            _ => FakeAction::json("404 Not Found", json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let ok_item = share_at(
+        &core,
+        &url_a,
+        &paths,
+        MarketKind::Theme,
+        "my.retrypm",
+        "Retry PM",
+        "",
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_item.id, "mk-pm-ok");
+    assert_eq!(
+        *log_a.lock().unwrap(),
+        vec![
+            "/api/market/pictures",
+            "/api/market/items",
+            "/api/market/pictures",
+            "/api/market/items",
+        ]
+    );
+    server_a.abort();
+
+    // Case B: Always returns picture_missing -> retries ONCE then gives up with server's exact text.
+    let log_b = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let log_b_ref = log_b.clone();
+    let (url_b, server_b) = start_fake_server(move |req| {
+        log_b_ref.lock().unwrap().push(req.path.clone());
+        match req.path.as_str() {
+            "/api/market/pictures" => {
+                let id = format!("custom-{}", sha256_hex(&req.body));
+                FakeAction::json("201 Created", json!({ "picture": { "id": id } }))
+            }
+            "/api/market/items" => FakeAction::json(
+                "409 Conflict",
+                json!({ "code": "picture_missing", "error": "服务端明确提示：图片缺失" }),
+            ),
+            _ => FakeAction::json("404 Not Found", json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let err = share_at(
+        &core,
+        &url_b,
+        &paths,
+        MarketKind::Theme,
+        "my.retrypm",
+        "Retry PM",
+        "",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, MarketErrorCode::PictureMissing);
+    assert_eq!(err.message, "服务端明确提示：图片缺失");
+    assert_eq!(
+        *log_b.lock().unwrap(),
+        vec![
+            "/api/market/pictures",
+            "/api/market/items",
+            "/api/market/pictures",
+            "/api/market/items",
+        ]
+    );
+    server_b.abort();
+}
+
+#[tokio::test]
+async fn market_picture_install_rejects_bad_hash_too_large_wrong_host_and_cutoff_installing_nothing() {
+    let good_rgb = image::RgbImage::from_pixel(64, 64, image::Rgb([30, 80, 120]));
+    let good_jpg = encode_test_jpeg(&good_rgb, 85);
+    let good_id = format!("custom-{}", sha256_hex(&good_jpg));
+
+    let other_rgb = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 30, 30]));
+    let other_jpg = encode_test_jpeg(&other_rgb, 85);
+    let other_id = format!("custom-{}", sha256_hex(&other_jpg));
+
+    // Theme referencing TWO pictures: pic 1 succeeds, pic 2 triggers each failure mode -> NOTHING installed!
+    let theme_json = json!({
+        "version": 3,
+        "meta": { "id": "my.picfail", "name": "Pic Fail" },
+        "light": {
+            "pc": { "panel": { "background": "#FFFFFF", "backgroundImage": good_id } },
+            "mobile": { "keyboard": { "background": "#EEEEEE", "backgroundImage": other_id } }
+        }
+    })
+    .to_string();
+
+    for case in ["wrong_hash", "too_large", "wrong_host", "cut_off"] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open_core(dir.path());
+        let paths = test_paths(dir.path());
+
+        let t_body = theme_json.clone();
+        let g_bytes = good_jpg.clone();
+        let o_bytes = other_jpg.clone();
+        let case_owned = case.to_owned();
+        let (url, server) = start_fake_server(move |req| match req.path.as_str() {
+            "/market/themes/mk-fail.json" => FakeAction::text("200 OK", t_body.clone()),
+            "/market/pictures/good.jpg" => FakeAction::Response {
+                status: "200 OK",
+                headers: vec![("Content-Type", "image/jpeg".into())],
+                body: g_bytes.clone(),
+            },
+            "/market/pictures/bad.jpg" => match case_owned.as_str() {
+                "wrong_hash" => FakeAction::Response {
+                    status: "200 OK",
+                    headers: vec![("Content-Type", "image/jpeg".into())],
+                    body: g_bytes.clone(), // valid JPEG but hash != other_id
+                },
+                "too_large" => FakeAction::Response {
+                    status: "200 OK",
+                    headers: vec![("Content-Type", "image/jpeg".into())],
+                    body: vec![0xFF; market_pictures::MAX_MARKET_PICTURE_BYTES + 1024],
+                },
+                "cut_off" => FakeAction::CutOff {
+                    declared_length: o_bytes.len(),
+                    partial_body: o_bytes[..o_bytes.len() / 2].to_vec(),
+                },
+                _ => FakeAction::json("404 Not Found", json!({ "error": "nope" })),
+            },
+            _ => FakeAction::json("404 Not Found", json!({ "error": "not found" })),
+        })
+        .await;
+
+        let mut item = with_cdn_url(sample_item("mk-fail", MarketKind::Theme, &theme_json), &url);
+        let second_url = if case == "wrong_host" {
+            "https://evil.example.invalid/market/pictures/bad.jpg".to_owned()
+        } else {
+            format!("{url}/market/pictures/bad.jpg")
+        };
+        item.pictures = vec![
+            MarketPicture {
+                id: good_id.clone(),
+                url: Some(format!("{url}/market/pictures/good.jpg")),
+                preview_url: Some(format!("{url}/market/pictures/good-480.jpg")),
+                bytes: good_jpg.len() as u64,
+                width: 64,
+                height: 64,
+            },
+            MarketPicture {
+                id: other_id.clone(),
+                url: Some(second_url),
+                preview_url: Some(format!("{url}/market/pictures/bad-480.jpg")),
+                bytes: other_jpg.len() as u64,
+                width: 64,
+                height: 64,
+            },
+        ];
+
+        let err = install_at(&core, &url, &paths, &item).await.unwrap_err();
+        assert!(!err.message.is_empty(), "{case}: expected Chinese error");
+        let bg_dir = paths.theme_path.with_file_name("theme-backgrounds");
+        assert!(
+            !bg_dir.join(format!("{good_id}.jpg")).exists()
+                && !bg_dir.join(format!("{other_id}.jpg")).exists(),
+            "{case}: no picture may be written when any picture fails"
+        );
+        let themes_dir = paths.theme_path.with_file_name("themes");
+        let own_themes = theme_store::list_own_theme_ids(&paths.theme_path).unwrap_or_default();
+        assert!(
+            own_themes.is_empty() && !themes_dir.join("my.picfail.yaml").exists(),
+            "{case}: theme must not be imported when picture verification fails"
+        );
+        assert!(
+            installed_items_in(&core, &paths).unwrap().is_empty(),
+            "{case}: market-state must remain empty"
+        );
+        server.abort();
+    }
+
+    // Happy path: valid install writes picture atomically and preserves existing matching file.
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    // Pre-seed good_id locally so it stays untouched without downloading.
+    write_local_bg_file(&paths.theme_path, "jpg", &good_jpg);
+    let hits = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let hits_ref = hits.clone();
+    let t_body = theme_json.clone();
+    let o_bytes = other_jpg.clone();
+    let (url, server) = start_fake_server(move |req| {
+        hits_ref.lock().unwrap().push(req.path.clone());
+        match req.path.as_str() {
+            "/market/themes/mk-ok.json" => FakeAction::text("200 OK", t_body.clone()),
+            "/market/pictures/other.jpg" => FakeAction::Response {
+                status: "200 OK",
+                headers: vec![("Content-Type", "image/jpeg".into())],
+                body: o_bytes.clone(),
+            },
+            _ => FakeAction::json("404 Not Found", json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let mut ok_item = with_cdn_url(sample_item("mk-ok", MarketKind::Theme, &theme_json), &url);
+    ok_item.pictures = vec![
+        MarketPicture {
+            id: good_id.clone(),
+            url: Some(format!("{url}/market/pictures/good.jpg")),
+            preview_url: Some(format!("{url}/market/pictures/good-480.jpg")),
+            bytes: good_jpg.len() as u64,
+            width: 64,
+            height: 64,
+        },
+        MarketPicture {
+            id: other_id.clone(),
+            url: Some(format!("{url}/market/pictures/other.jpg")),
+            preview_url: Some(format!("{url}/market/pictures/other-480.jpg")),
+            bytes: other_jpg.len() as u64,
+            width: 64,
+            height: 64,
+        },
+    ];
+    let installed = install_at(&core, &url, &paths, &ok_item).await.unwrap();
+    assert_eq!(installed.disposition, "installed");
+    let bg_dir = paths.theme_path.with_file_name("theme-backgrounds");
+    assert_eq!(fs::read(bg_dir.join(format!("{good_id}.jpg"))).unwrap(), good_jpg);
+    assert_eq!(fs::read(bg_dir.join(format!("{other_id}.jpg"))).unwrap(), other_jpg);
+    assert!(
+        !hits.lock().unwrap().iter().any(|p| p.ends_with("good.jpg")),
+        "existing local file with matching hash must stay without re-downloading"
+    );
+    let exported = theme_store::export_theme(&paths.theme_path, &installed.local_id).unwrap();
+    let exported_val: Value = serde_json::from_str(&exported.json).unwrap();
+    assert_eq!(
+        exported_val.pointer("/light/pc/panel/backgroundImage"),
+        Some(&json!(good_id))
+    );
+    assert_eq!(
+        exported_val.pointer("/light/mobile/keyboard/backgroundImage"),
+        Some(&json!(other_id))
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn market_picture_old_server_without_pictures_strips_and_old_apps_compat_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    let pic_id = format!("custom-{}", "c".repeat(64));
+    let theme_json = json!({
+        "version": 3,
+        "meta": { "id": "my.oldsrv", "name": "Old Server" },
+        "common": { "accentColor": "#2266AA" },
+        "light": {
+            "pc": { "panel": { "background": "#F7F8FA", "backgroundImage": pic_id } }
+        }
+    })
+    .to_string();
+
+    // 1. Old server omits `pictures` entirely -> deserializes cleanly, load & install strip custom id.
+    let raw_item_json = json!({
+        "id": "mk-old",
+        "kind": "theme",
+        "name": "Old Server",
+        "description": "",
+        "author": { "id": "a1", "name": "键友" },
+        "formatVersion": 3,
+        "contentHash": sha256_hex(theme_json.as_bytes()),
+        "contentBytes": theme_json.len(),
+        "publishedAt": "2027-01-02T00:00:00Z",
+        "status": "PUBLISHED"
+    });
+    let item: MarketItem = serde_json::from_value(raw_item_json).unwrap();
+    assert!(item.pictures.is_empty());
+
+    let t_body = theme_json.clone();
+    let (url, server) = start_fake_server(move |_| FakeAction::text("200 OK", t_body.clone())).await;
+    let item = with_cdn_url(item, &url);
+
+    let loaded = load_at(&core, &url, &paths, &item).await.unwrap();
+    match loaded {
+        MarketLoadedItem::Theme(t) => {
+            assert!(t.picture_cache_dir.is_none());
+            let light: Value = serde_json::from_str(&t.light_preview_json).unwrap();
+            assert!(light["panel"]["backgroundImage"].is_null());
+            assert_eq!(light["panel"]["background"]["red"], json!(0xF7));
+        }
+        _ => panic!("expected theme"),
+    }
+    let installed = install_at(&core, &url, &paths, &item).await.unwrap();
+    let exported = theme_store::export_theme(&paths.theme_path, &installed.local_id).unwrap();
+    let exported_val: Value = serde_json::from_str(&exported.json).unwrap();
+    assert!(exported_val.pointer("/light/pc/panel/backgroundImage").is_none());
+    assert_eq!(exported_val.pointer("/common/accentColor"), Some(&json!("#2266AAFF")));
+    server.abort();
+
+    // 2. Old Apps (3.x / alpha.5 / alpha.6) ignore `pictures`, check `contentHash` of theme JSON,
+    //    strip `custom-...`, and keep the theme's colours.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OldAppMarketItem {
+        id: String,
+        content_hash: String,
+        content_bytes: u64,
+    }
+    let new_server_json = json!({
+        "id": "mk-new",
+        "kind": "theme",
+        "name": "New Server Theme",
+        "description": "",
+        "author": { "id": "a1", "name": "键友" },
+        "formatVersion": 3,
+        "contentHash": sha256_hex(theme_json.as_bytes()),
+        "contentBytes": theme_json.len(),
+        "publishedAt": "2027-01-02T00:00:00Z",
+        "pictures": [{
+            "id": pic_id,
+            "url": "https://dl.keytao.rea.ink/market/pictures/u.jpg",
+            "previewUrl": "https://dl.keytao.rea.ink/market/pictures/u-480.jpg",
+            "bytes": 12345,
+            "width": 800,
+            "height": 600
+        }]
+    });
+    let old_app_item: OldAppMarketItem = serde_json::from_value(new_server_json).unwrap();
+    assert_eq!(old_app_item.id, "mk-new");
+    assert_eq!(old_app_item.content_hash, sha256_hex(theme_json.as_bytes()));
+    assert_eq!(old_app_item.content_bytes, theme_json.len() as u64);
+    let empty = HashSet::new();
+    let (old_sanitized, _, _) =
+        prepare_incoming_theme_json_with_pictures(&theme_json, Some("New Server Theme"), &empty)
+            .unwrap();
+    let old_light: Value =
+        serde_json::from_str(&resolve_theme_editor_preview(&old_sanitized, false).unwrap())
+            .unwrap();
+    assert!(old_light["panel"]["backgroundImage"].is_null());
+    assert_eq!(old_light["panel"]["background"]["red"], json!(0xF7));
+}
+
+#[tokio::test]
+async fn market_picture_cache_loads_preview_only_and_prunes_oldest_above_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+
+    let preview_rgb = image::RgbImage::from_pixel(64, 48, image::Rgb([40, 120, 180]));
+    let preview_jpg = encode_test_jpeg(&preview_rgb, 72);
+    let full_rgb = image::RgbImage::from_pixel(320, 240, image::Rgb([40, 120, 180]));
+    let full_jpg = encode_test_jpeg(&full_rgb, 85);
+    let pic_id = format!("custom-{}", sha256_hex(&full_jpg));
+
+    let theme_json = json!({
+        "version": 3,
+        "meta": { "id": "my.cachedpic", "name": "Cached Pic" },
+        "light": { "pc": { "panel": { "background": "#FFFFFF", "backgroundImage": pic_id } } }
+    })
+    .to_string();
+
+    let requested = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let req_ref = requested.clone();
+    let t_body = theme_json.clone();
+    let p_bytes = preview_jpg.clone();
+    let f_bytes = full_jpg.clone();
+    let (url, server) = start_fake_server(move |req| {
+        req_ref.lock().unwrap().push(req.path.clone());
+        match req.path.as_str() {
+            "/market/themes/mk-cache.json" => FakeAction::text("200 OK", t_body.clone()),
+            "/market/pictures/u-480.jpg" => FakeAction::Response {
+                status: "200 OK",
+                headers: vec![("Content-Type", "image/jpeg".into())],
+                body: p_bytes.clone(),
+            },
+            "/market/pictures/u.jpg" => FakeAction::Response {
+                status: "200 OK",
+                headers: vec![("Content-Type", "image/jpeg".into())],
+                body: f_bytes.clone(),
+            },
+            _ => FakeAction::json("404 Not Found", json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let mut item = with_cdn_url(sample_item("mk-cache", MarketKind::Theme, &theme_json), &url);
+    item.pictures = vec![MarketPicture {
+        id: pic_id.clone(),
+        url: Some(format!("{url}/market/pictures/u.jpg")),
+        preview_url: Some(format!("{url}/market/pictures/u-480.jpg")),
+        bytes: full_jpg.len() as u64,
+        width: 320,
+        height: 240,
+    }];
+
+    // Load theme JSON keeps pic_id and returns preview picture cache dir.
+    let loaded = load_at(&core, &url, &paths, &item).await.unwrap();
+    match loaded {
+        MarketLoadedItem::Theme(t) => {
+            assert!(t.picture_cache_dir.is_some());
+            let light: Value = serde_json::from_str(&t.light_preview_json).unwrap();
+            assert_eq!(light["panel"]["backgroundImage"], json!(pic_id));
+        }
+        _ => panic!("expected theme"),
+    }
+
+    // Card loads previewUrl ONLY (not full url); first write reports changed = true,
+    // second call hits cache and reports changed = false.
+    let preview_res = load_pictures_at_with_cdn(&core, &url, &item, false).await.unwrap();
+    assert!(preview_res.changed);
+    assert!(Path::new(&preview_res.dir).join(format!("{pic_id}.jpg")).is_file());
+    assert!(requested.lock().unwrap().iter().any(|p| p == "/market/pictures/u-480.jpg"));
+    assert!(!requested.lock().unwrap().iter().any(|p| p == "/market/pictures/u.jpg"));
+    let preview_hit = load_pictures_at_with_cdn(&core, &url, &item, false).await.unwrap();
+    assert!(!preview_hit.changed, "cache hit must report changed = false");
+
+    // Detail loads full url into full/ subdir.
+    let full_res = load_pictures_at_with_cdn(&core, &url, &item, true).await.unwrap();
+    assert!(full_res.changed);
+    assert!(Path::new(&full_res.dir).join(format!("{pic_id}.jpg")).is_file());
+    assert!(requested.lock().unwrap().iter().any(|p| p == "/market/pictures/u.jpg"));
+    let full_hit = load_pictures_at_with_cdn(&core, &url, &item, true).await.unwrap();
+    assert!(!full_hit.changed, "full cache hit must report changed = false");
+    server.abort();
+
+    // Cache eviction: own folder `market-pictures`, oldest removed first, separate from `market-content`.
+    let cache_root = market_pictures::picture_cache_dir_for(&core);
+    let preview_sub = cache_root.join("preview");
+    fs::create_dir_all(&preview_sub).unwrap();
+    let old_file = preview_sub.join(format!("custom-{}.jpg", "1".repeat(64)));
+    let mid_file = preview_sub.join(format!("custom-{}.jpg", "2".repeat(64)));
+    let new_file = preview_sub.join(format!("custom-{}.jpg", "3".repeat(64)));
+    fs::write(&old_file, vec![1u8; 4000]).unwrap();
+    fs::write(&mid_file, vec![2u8; 4000]).unwrap();
+    fs::write(&new_file, vec![3u8; 4000]).unwrap();
+    let now = SystemTime::now();
+    crate::set_test_mtime(&old_file, now - Duration::from_secs(300));
+    crate::set_test_mtime(&mid_file, now - Duration::from_secs(200));
+    crate::set_test_mtime(&new_file, now - Duration::from_secs(100));
+
+    market_pictures::prune_picture_dir_to(&preview_sub, 8500, Some(&new_file));
+    assert!(!old_file.exists(), "oldest cached picture must be evicted first");
+    assert!(new_file.exists(), "newest cached picture must stay");
+    assert!(
+        core.env().cache_dir.join(MARKET_CACHE_DIR).join(format!("{}.json", item.content_hash)).is_file(),
+        "picture cache pruning must never touch market-content cache"
+    );
+}
+
+fn exif_tiff_orientation_le(orientation: u16) -> Vec<u8> {
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II"); // little-endian
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+    tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
+    tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
+    tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+    tiff.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+    tiff.extend_from_slice(&orientation.to_le_bytes());
+    tiff.extend_from_slice(&0u16.to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+    tiff
+}
+
+fn inject_jpeg_app1_exif(jpeg: &[u8], orientation: u16) -> Vec<u8> {
+    let mut payload = b"Exif\0\0".to_vec();
+    payload.extend_from_slice(&exif_tiff_orientation_le(orientation));
+    let seg_len = (payload.len() + 2) as u16;
+    let mut out = Vec::with_capacity(jpeg.len() + payload.len() + 4);
+    out.extend_from_slice(&jpeg[..2]);
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&seg_len.to_be_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+fn inject_png_exif(png: &[u8], orientation: u16) -> Vec<u8> {
+    let tiff = exif_tiff_orientation_le(orientation);
+    let mut chunk = Vec::with_capacity(12 + tiff.len());
+    chunk.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
+    chunk.extend_from_slice(b"eXIf");
+    chunk.extend_from_slice(&tiff);
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(b"eXIf");
+    hasher.update(&tiff);
+    chunk.extend_from_slice(&hasher.finalize().to_be_bytes());
+    // Insert right after 8-byte signature + 25-byte IHDR chunk (offset 33).
+    let mut out = Vec::with_capacity(png.len() + chunk.len());
+    out.extend_from_slice(&png[..33]);
+    out.extend_from_slice(&chunk);
+    out.extend_from_slice(&png[33..]);
+    out
+}
+
+fn rewrite_jpeg_component_ids(jpeg: &[u8], new_ids: [u8; 3]) -> Vec<u8> {
+    let mut out = jpeg.to_vec();
+    let mut pos = 2usize;
+    while pos + 4 <= out.len() {
+        if out[pos] != 0xFF {
+            break;
+        }
+        while pos < out.len() && out[pos] == 0xFF {
+            pos += 1;
+        }
+        let marker = out[pos];
+        pos += 1;
+        if marker == 0xD9 {
+            break;
+        }
+        if matches!(marker, 0xD0..=0xD7 | 0x01) {
+            continue;
+        }
+        let seg_len = u16::from_be_bytes([out[pos], out[pos + 1]]) as usize;
+        if marker == 0xC0 {
+            for (c, &id) in new_ids.iter().enumerate() {
+                out[pos + 8 + 3 * c] = id;
+            }
+        } else if marker == 0xDA {
+            for (c, &id) in new_ids.iter().enumerate() {
+                out[pos + 3 + 2 * c] = id;
+            }
+            break;
+        }
+        pos += seg_len;
+    }
+    out
+}
+
+fn inject_jpeg_dri_before_sos(jpeg: &[u8], interval: u16) -> Vec<u8> {
+    let mut pos = 2usize;
+    while pos + 4 <= jpeg.len() {
+        if jpeg[pos] != 0xFF {
+            break;
+        }
+        let marker_start = pos;
+        while pos < jpeg.len() && jpeg[pos] == 0xFF {
+            pos += 1;
+        }
+        let marker = jpeg[pos];
+        pos += 1;
+        if marker == 0xDA {
+            let mut out = Vec::with_capacity(jpeg.len() + 6);
+            out.extend_from_slice(&jpeg[..marker_start]);
+            out.extend_from_slice(&[0xFF, 0xDD, 0x00, 0x04]);
+            out.extend_from_slice(&interval.to_be_bytes());
+            out.extend_from_slice(&jpeg[marker_start..]);
+            return out;
+        }
+        if matches!(marker, 0xD0..=0xD7 | 0x01 | 0xD9) {
+            continue;
+        }
+        let seg_len = u16::from_be_bytes([jpeg[pos], jpeg[pos + 1]]) as usize;
+        pos += seg_len;
+    }
+    panic!("SOS not found");
+}
+
+#[tokio::test]
+async fn repair_f01_account_switch_during_picture_theme_share_does_not_publish_under_other_account() {
+    let _share_guard = SHARE_CANCEL_TEST_LOCK.read().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    core.import_legacy_state(Some("tok-acct-a".into()), Some(json!({"id": 10})), false)
+        .unwrap();
+
+    let png_bytes = make_solid_png(64, 64, [30, 90, 150, 255]);
+    let pic_id = write_local_bg_file(&paths.theme_path, "png", &png_bytes);
+    let theme_json = json!({
+        "version": 3,
+        "meta": { "id": "my.acctswitch", "name": "Acct Switch" },
+        "light": { "pc": { "panel": { "background": "#FFFFFF", "backgroundImage": pic_id } } }
+    })
+    .to_string();
+    theme_store::import_theme(&paths.theme_path, &theme_json, false).unwrap();
+
+    let core_for_srv = core.clone();
+    let published_auths = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let pub_ref = published_auths.clone();
+    let pic_uploads = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let up_ref = pic_uploads.clone();
+    let (url, server) = start_fake_server(move |req| {
+        let auth = req.headers.get("authorization").cloned().unwrap_or_default();
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/market/pictures") => {
+                up_ref.lock().unwrap().push(auth.clone());
+                if auth == "Bearer tok-acct-a" {
+                    // Simulate account switch to Account B right after Account A's picture upload.
+                    core_for_srv
+                        .update_state(|state| {
+                            state.auth_token = Some("tok-acct-b".into());
+                            state.user = Some(json!({"id": 20}));
+                        })
+                        .unwrap();
+                }
+                let id = format!("custom-{}", sha256_hex(&req.body));
+                FakeAction::json("201 Created", json!({ "picture": { "id": id } }))
+            }
+            ("POST", "/api/market/items") => {
+                if auth == "Bearer tok-acct-b" && !up_ref.lock().unwrap().iter().any(|a| a == "Bearer tok-acct-b") {
+                    return FakeAction::json(
+                        "409 Conflict",
+                        json!({ "code": "picture_missing", "error": "图片不存在" }),
+                    );
+                }
+                pub_ref.lock().unwrap().push(auth);
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                let item = sample_item("mk-wrong-acct", MarketKind::Theme, body["content"].as_str().unwrap());
+                FakeAction::json("201 Created", json!({ "item": item }))
+            }
+            _ => FakeAction::json("404 Not Found", json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let err = share_at(
+        &core,
+        &url,
+        &paths,
+        MarketKind::Theme,
+        "my.acctswitch",
+        "Acct Switch",
+        "",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, MarketErrorCode::Unauthorized);
+    assert!(
+        published_auths.lock().unwrap().is_empty(),
+        "switching accounts mid-share must never publish under the other account"
+    );
+    assert!(
+        !pic_uploads.lock().unwrap().iter().any(|a| a == "Bearer tok-acct-b"),
+        "switching accounts mid-share must never upload pictures under the other account"
+    );
+    server.abort();
+}
+
+#[test]
+fn repair_f02_exif_orientation_applied_for_jpeg_and_png_with_decode_limits() {
+    // 1. JPEG with EXIF Orientation 6 (90° CW): 40x20 -> 20x40.
+    let base_jpg = encode_test_jpeg(&image::RgbImage::from_pixel(40, 20, image::Rgb([10, 120, 210])), 85);
+    let oriented_jpg = inject_jpeg_app1_exif(&base_jpg, 6);
+    let out_jpg = prepare_picture_for_upload("jpg", &oriented_jpg, [255, 255, 255]).unwrap();
+    let decoded_jpg = image::load_from_memory(&out_jpg.bytes).unwrap();
+    assert_eq!(
+        (decoded_jpg.width(), decoded_jpg.height()),
+        (20, 40),
+        "JPEG EXIF orientation 6 must rotate 40x20 to 20x40"
+    );
+
+    // 2. PNG with eXIf Orientation 6 (90° CW): 40x20 -> 20x40.
+    let base_png = make_solid_png(40, 20, [10, 120, 210, 255]);
+    let oriented_png = inject_png_exif(&base_png, 6);
+    let out_png = prepare_picture_for_upload("png", &oriented_png, [255, 255, 255]).unwrap();
+    let decoded_png = image::load_from_memory(&out_png.bytes).unwrap();
+    assert_eq!(
+        (decoded_png.width(), decoded_png.height()),
+        (20, 40),
+        "PNG eXIf orientation 6 must rotate 40x20 to 20x40"
+    );
+
+    // 3. Limits must still hold with into_decoder(): 4097x16 exceeds MAX_LOCAL_DECODE_EDGE (4096).
+    let oversized_png = make_solid_png(4097, 16, [50, 50, 50, 255]);
+    assert!(
+        prepare_picture_for_upload("png", &oversized_png, [255, 255, 255]).is_err(),
+        "oversized 4097x16 image must be rejected by decode limits"
+    );
+}
+
+#[test]
+fn repair_f03_non_panel_compatible_baseline_jpegs_are_reencoded() {
+    let base_jpg = encode_test_jpeg(&image::RgbImage::from_pixel(32, 32, image::Rgb([30, 160, 80])), 85);
+
+    // 1. 3-component JPEG with RGB component IDs ('R', 'G', 'B') must NOT pass through as-is.
+    let rgb_id_jpg = rewrite_jpeg_component_ids(&base_jpg, *b"RGB");
+    let prep_rgb = prepare_picture_for_upload("jpg", &rgb_id_jpg, [255, 255, 255]).unwrap();
+    assert_ne!(
+        prep_rgb.bytes, rgb_id_jpg,
+        "JPEG with non-1,2,3 component IDs must be re-encoded for panel decoder"
+    );
+
+    // 2. Baseline JPEG with DRI restart interval marker must NOT pass through as-is.
+    let dri_jpg = inject_jpeg_dri_before_sos(&base_jpg, 10);
+    let prep_dri = prepare_picture_for_upload("jpg", &dri_jpg, [255, 255, 255]).unwrap();
+    assert_ne!(
+        prep_dri.bytes, dri_jpg,
+        "JPEG with DRI restart marker must be re-encoded for panel decoder"
+    );
+
+    // 3. Multi-scan (non-interleaved) SOF0 JPEG (Ns=1 across 3 scans) must NOT be treated as panel baseline.
+    let mut non_interleaved = vec![0xFF, 0xD8];
+    // DQT table 0 + DHT DC 0 + DHT AC 0 (minimal headers)
+    non_interleaved.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+    non_interleaved.extend_from_slice(&[1u8; 64]);
+    non_interleaved.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    non_interleaved.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // SOF0 16x16, 3 comps (1,2,3) 1x1 sampling, q=0
+    non_interleaved.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 8, 0, 16, 0, 16, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+    // 3 separate single-component scans (Ns=1)
+    for comp_id in [1u8, 2, 3] {
+        non_interleaved.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, comp_id, 0x00, 0, 63, 0]);
+        non_interleaved.extend_from_slice(&[0x00, 0x00]);
+    }
+    non_interleaved.extend_from_slice(&[0xFF, 0xD9]);
+    let (_, _, is_panel_multi) = market_pictures::inspect_jpeg_strict(&non_interleaved, true).unwrap();
+    assert!(
+        !is_panel_multi,
+        "non-interleaved multi-scan baseline JPEG must not pass panel baseline check"
+    );
+
+    // 4. SOF0 with >10 blocks per MCU (h=4,v=4 on comp 1 = 16+1+1=18 blocks) must NOT be panel baseline.
+    let mut big_mcu = vec![0xFF, 0xD8];
+    big_mcu.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+    big_mcu.extend_from_slice(&[1u8; 64]);
+    big_mcu.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    big_mcu.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    big_mcu.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 8, 0, 32, 0, 32, 3, 1, 0x44, 0, 2, 0x11, 0, 3, 0x11, 0]);
+    big_mcu.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x0C, 3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 63, 0]);
+    big_mcu.extend_from_slice(&[0x00, 0x00]);
+    big_mcu.extend_from_slice(&[0xFF, 0xD9]);
+    let (_, _, is_panel_mcu) = market_pictures::inspect_jpeg_strict(&big_mcu, true).unwrap();
+    assert!(
+        !is_panel_mcu,
+        "JPEG with >10 blocks per MCU must not pass panel baseline check"
+    );
+}
+
+#[tokio::test]
+async fn repair_f04_missing_url_and_malformed_pictures_entry_keep_item_in_list_and_fail_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+
+    let pic_id = format!("custom-{}", "a".repeat(64));
+    let theme_json = json!({
+        "version": 3,
+        "meta": { "id": "my.nourl", "name": "No URL Theme" },
+        "light": { "pc": { "panel": { "background": "#FFFFFF", "backgroundImage": pic_id } } }
+    })
+    .to_string();
+    let t_body = theme_json.clone();
+    let (url, server) = start_fake_server(move |req| match req.path.as_str() {
+        "/market/themes/mk-nourl.json" | "/market/themes/mk-malformed.json" => {
+            FakeAction::text("200 OK", t_body.clone())
+        }
+        _ => FakeAction::json("404 Not Found", json!({ "error": "not found" })),
+    })
+    .await;
+
+    // Case 1: declared picture without url must FAIL install, never strip.
+    let mut item_no_url = with_cdn_url(sample_item("mk-nourl", MarketKind::Theme, &theme_json), &url);
+    item_no_url.pictures = vec![MarketPicture {
+        id: pic_id.clone(),
+        url: None,
+        preview_url: Some(format!("{url}/market/pictures/u-480.jpg")),
+        bytes: 1024,
+        width: 64,
+        height: 64,
+    }];
+    let err = install_at(&core, &url, &paths, &item_no_url).await.unwrap_err();
+    assert!(!err.message.is_empty());
+    assert!(
+        theme_store::list_own_theme_ids(&paths.theme_path)
+            .unwrap_or_default()
+            .is_empty(),
+        "declared picture without usable url must not strip and install"
+    );
+
+    // Case 2: malformed entry in `pictures` (missing id / wrong type) must NOT drop the item from list,
+    // and installing such an item must fail with Chinese text without installing anything.
+    let raw_malformed = json!({
+        "id": "mk-malformed",
+        "kind": "theme",
+        "name": "Malformed Pics",
+        "description": "",
+        "author": { "id": "a1", "name": "键友" },
+        "formatVersion": 3,
+        "contentHash": sha256_hex(theme_json.as_bytes()),
+        "contentBytes": theme_json.len(),
+        "publishedAt": "2027-01-02T00:00:00Z",
+        "fileUrl": format!("{url}/market/themes/mk-malformed.json"),
+        "pictures": [
+            { "url": format!("{url}/market/pictures/missing-id.jpg") },
+            "not-an-object"
+        ]
+    });
+    let parsed_list = parse_market_items_skipping_unknown(vec![raw_malformed]);
+    assert_eq!(
+        parsed_list.len(),
+        1,
+        "malformed picture entry must not drop the whole market item from the list"
+    );
+    let err2 = install_at(&core, &url, &paths, &parsed_list[0]).await.unwrap_err();
+    assert!(!err2.message.is_empty());
+    assert!(
+        theme_store::list_own_theme_ids(&paths.theme_path)
+            .unwrap_or_default()
+            .is_empty(),
+        "installing item with malformed pictures entry must fail and install nothing"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn repair_f05_install_rolls_back_new_pictures_and_removes_corrupt_sibling_keeping_existing() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    let bg_dir = paths.theme_path.with_file_name("theme-backgrounds");
+
+    let existing_png = make_solid_png(32, 32, [10, 20, 30, 255]);
+    let existing_id = write_local_bg_file(&paths.theme_path, "png", &existing_png);
+    let new_png = make_solid_png(32, 32, [200, 100, 50, 255]);
+    let new_id = format!("custom-{}", sha256_hex(&new_png));
+
+    // Part A: Corrupt sibling <new_id>.jpg shadows valid <new_id>.png -> must be removed on install.
+    fs::write(bg_dir.join(format!("{new_id}.jpg")), b"corrupt-not-matching").unwrap();
+    let theme_ok = json!({
+        "version": 3,
+        "meta": { "id": "my.siblingok", "name": "Sibling OK" },
+        "light": {
+            "pc": { "panel": { "background": "#FFFFFF", "backgroundImage": existing_id } },
+            "mobile": { "keyboard": { "background": "#FFFFFF", "backgroundImage": new_id } }
+        }
+    })
+    .to_string();
+    let t_ok = theme_ok.clone();
+    let n_bytes = new_png.clone();
+    let (url, server) = start_fake_server(move |req| match req.path.as_str() {
+        "/market/themes/mk-sib.json" => FakeAction::text("200 OK", t_ok.clone()),
+        "/market/pictures/new.png" => FakeAction::Response {
+            status: "200 OK",
+            headers: vec![("Content-Type", "image/png".into())],
+            body: n_bytes.clone(),
+        },
+        _ => FakeAction::json("404 Not Found", json!({ "error": "not found" })),
+    })
+    .await;
+    let mut item_ok = with_cdn_url(sample_item("mk-sib", MarketKind::Theme, &theme_ok), &url);
+    item_ok.pictures = vec![
+        MarketPicture {
+            id: existing_id.clone(),
+            url: Some(format!("{url}/market/pictures/existing.png")),
+            preview_url: None,
+            bytes: existing_png.len() as u64,
+            width: 32,
+            height: 32,
+        },
+        MarketPicture {
+            id: new_id.clone(),
+            url: Some(format!("{url}/market/pictures/new.png")),
+            preview_url: None,
+            bytes: new_png.len() as u64,
+            width: 32,
+            height: 32,
+        },
+    ];
+    install_at(&core, &url, &paths, &item_ok).await.unwrap();
+    assert!(bg_dir.join(format!("{new_id}.png")).is_file());
+    assert!(
+        !bg_dir.join(format!("{new_id}.jpg")).exists(),
+        "mismatched sibling .jpg must be removed when valid .png is written"
+    );
+    server.abort();
+
+    // Part B: When a later step (update_local_state) fails, newly created picture is removed,
+    // while pre-existing valid picture stays untouched!
+    let dir2 = tempfile::tempdir().unwrap();
+    let core2 = open_core(dir2.path());
+    let paths2 = test_paths(dir2.path());
+    let bg_dir2 = paths2.theme_path.with_file_name("theme-backgrounds");
+    write_local_bg_file(&paths2.theme_path, "png", &existing_png);
+    // Make market-state.json a directory so update_local_state fails after import_theme!
+    fs::create_dir_all(core2.env().data_dir.join(MARKET_STATE_FILE)).unwrap();
+
+    let t_fail = theme_ok.clone();
+    let n_bytes2 = new_png.clone();
+    let (url2, server2) = start_fake_server(move |req| match req.path.as_str() {
+        "/market/themes/mk-rb.json" => FakeAction::text("200 OK", t_fail.clone()),
+        "/market/pictures/new.png" => FakeAction::Response {
+            status: "200 OK",
+            headers: vec![("Content-Type", "image/png".into())],
+            body: n_bytes2.clone(),
+        },
+        _ => FakeAction::json("404 Not Found", json!({ "error": "not found" })),
+    })
+    .await;
+    let mut item_rb = with_cdn_url(sample_item("mk-rb", MarketKind::Theme, &theme_ok), &url2);
+    item_rb.pictures = vec![
+        MarketPicture {
+            id: existing_id.clone(),
+            url: Some(format!("{url2}/market/pictures/existing.png")),
+            preview_url: None,
+            bytes: existing_png.len() as u64,
+            width: 32,
+            height: 32,
+        },
+        MarketPicture {
+            id: new_id.clone(),
+            url: Some(format!("{url2}/market/pictures/new.png")),
+            preview_url: None,
+            bytes: new_png.len() as u64,
+            width: 32,
+            height: 32,
+        },
+    ];
+    assert!(install_at(&core2, &url2, &paths2, &item_rb).await.is_err());
+    assert!(
+        !bg_dir2.join(format!("{new_id}.png")).exists(),
+        "newly created picture file must be removed when a later install step fails"
+    );
+    assert!(
+        bg_dir2.join(format!("{existing_id}.png")).is_file(),
+        "pre-existing valid picture file must never be removed on rollback"
+    );
+    server2.abort();
+}
+
+#[tokio::test]
+async fn repair_f06_cancel_stops_theme_with_pictures_before_publish() {
+    let _cancel_guard = SHARE_CANCEL_TEST_LOCK.write().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    core.import_legacy_state(Some("tok-cancel".into()), Some(json!({"id": 7})), false)
+        .unwrap();
+
+    let png1 = make_solid_png(32, 32, [10, 20, 30, 255]);
+    let png2 = make_solid_png(32, 32, [40, 50, 60, 255]);
+    let id1 = write_local_bg_file(&paths.theme_path, "png", &png1);
+    let id2 = write_local_bg_file(&paths.theme_path, "png", &png2);
+    let theme_json = json!({
+        "version": 3,
+        "meta": { "id": "my.cancelpic", "name": "Cancel Pic" },
+        "light": {
+            "pc": { "panel": { "background": "#FFFFFF", "backgroundImage": id1 } },
+            "mobile": { "keyboard": { "background": "#FFFFFF", "backgroundImage": id2 } }
+        }
+    })
+    .to_string();
+    theme_store::import_theme(&paths.theme_path, &theme_json, false).unwrap();
+
+    let calls = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let calls_ref = calls.clone();
+    let (url, server) = start_fake_server(move |req| {
+        calls_ref.lock().unwrap().push(req.path.clone());
+        match req.path.as_str() {
+            "/api/market/pictures" => {
+                // Cancel after first picture upload so neither second picture nor item publish runs.
+                cancel_share();
+                let id = format!("custom-{}", sha256_hex(&req.body));
+                FakeAction::json("201 Created", json!({ "picture": { "id": id } }))
+            }
+            "/api/market/items" => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                let item = sample_item("mk-cancelled", MarketKind::Theme, body["content"].as_str().unwrap());
+                FakeAction::json("201 Created", json!({ "item": item }))
+            }
+            _ => FakeAction::json("404 Not Found", json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let err = share_at(
+        &core,
+        &url,
+        &paths,
+        MarketKind::Theme,
+        "my.cancelpic",
+        "Cancel Pic",
+        "",
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("已停止分享"), "got: {}", err.message);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec!["/api/market/pictures"],
+        "must stop before second picture upload and before POST /api/market/items"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn repair_f07_picture_upload_limit_reached_returns_hourly_message_without_locking_limit_code() {
+    let _share_guard = SHARE_CANCEL_TEST_LOCK.read().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    core.import_legacy_state(Some("tok-lim".into()), Some(json!({"id": 7})), false)
+        .unwrap();
+
+    let png = make_solid_png(32, 32, [10, 20, 30, 255]);
+    let pic_id = write_local_bg_file(&paths.theme_path, "png", &png);
+    let theme_json = json!({
+        "version": 3,
+        "meta": { "id": "my.piclim", "name": "Pic Limit" },
+        "light": { "pc": { "panel": { "background": "#FFFFFF", "backgroundImage": pic_id } } }
+    })
+    .to_string();
+    theme_store::import_theme(&paths.theme_path, &theme_json, false).unwrap();
+
+    let (url, server) = start_fake_server(move |req| match req.path.as_str() {
+        "/api/market/pictures" => FakeAction::json(
+            "409 Conflict",
+            json!({ "code": "limit_reached", "error": "" }),
+        ),
+        _ => FakeAction::json("404 Not Found", json!({ "error": "not found" })),
+    })
+    .await;
+
+    let err = share_at(
+        &core,
+        &url,
+        &paths,
+        MarketKind::Theme,
+        "my.piclim",
+        "Pic Limit",
+        "",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.message, "上传的图片太多了，请一小时后再试");
+    assert_ne!(
+        err.code,
+        MarketErrorCode::LimitReached,
+        "picture upload 409 limit_reached must not return LimitReached that locks the share page"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn repair_f09_separate_preview_full_cache_caps_and_inflight_dedup() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let cache_root = market_pictures::picture_cache_dir_for(&core);
+
+    // Part A: Pruning full/ must NEVER evict files in preview/!
+    let preview_dir = cache_root.join("preview");
+    let full_dir = cache_root.join("full");
+    fs::create_dir_all(&preview_dir).unwrap();
+    fs::create_dir_all(&full_dir).unwrap();
+    let preview_file = preview_dir.join(format!("custom-{}.jpg", "1".repeat(64)));
+    fs::write(&preview_file, vec![1u8; 4096]).unwrap();
+    let now = SystemTime::now();
+    crate::set_test_mtime(&preview_file, now - Duration::from_secs(600));
+
+    // Write 25 MiB of files into full/ -> triggers full/ pruning (24 MiB cap), preview/ must survive!
+    let chunk = vec![0xABu8; 1024 * 1024]; // 1 MiB
+    for i in 0..25usize {
+        let p = full_dir.join(format!("custom-{:064x}.jpg", i + 10));
+        fs::write(&p, &chunk).unwrap();
+        crate::set_test_mtime(&p, now - Duration::from_secs((300 - i) as u64));
+    }
+    let last_jpg = encode_test_jpeg(&image::RgbImage::from_pixel(32, 32, image::Rgb([10, 20, 30])), 85);
+    let last_id = format!("custom-{}", sha256_hex(&last_jpg));
+    market_pictures::write_cached_picture(&cache_root, "full", &last_id, "jpg", &last_jpg);
+    assert!(
+        preview_file.exists(),
+        "writing/pruning full/ cache must never evict preview/ cache files"
+    );
+
+    // Part B: Two concurrent downloads of the same picture ID must hit the CDN only ONCE!
+    let full_jpg = encode_test_jpeg(&image::RgbImage::from_pixel(64, 64, image::Rgb([70, 140, 210])), 85);
+    let pic_id = format!("custom-{}", sha256_hex(&full_jpg));
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_ref = hits.clone();
+    let bytes_ref = full_jpg.clone();
+    let (url, server) = start_fake_server(move |req| {
+        if req.path == "/market/pictures/dedup.jpg" {
+            hits_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(80));
+            FakeAction::Response {
+                status: "200 OK",
+                headers: vec![("Content-Type", "image/jpeg".into())],
+                body: bytes_ref.clone(),
+            }
+        } else {
+            FakeAction::json("404 Not Found", json!({ "error": "not found" }))
+        }
+    })
+    .await;
+
+    let pic = MarketPicture {
+        id: pic_id.clone(),
+        url: Some(format!("{url}/market/pictures/dedup.jpg")),
+        preview_url: None,
+        bytes: full_jpg.len() as u64,
+        width: 64,
+        height: 64,
+    };
+    let (r1, r2) = tokio::join!(
+        fetch_verified_full_picture(&core, &url, None, &pic),
+        fetch_verified_full_picture(&core, &url, None, &pic),
+    );
+    r1.unwrap();
+    r2.unwrap();
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "concurrent downloads for the same picture ID must deduplicate to 1 HTTP request"
+    );
+    server.abort();
+}
+
+#[test]
+fn repair_f13_downloaded_picture_dimension_limits() {
+    // Full picture > 1600 px (e.g. 1601x32 PNG) must be rejected even if < 1 MiB.
+    let too_wide_png = make_solid_png(1601, 32, [10, 20, 30, 255]);
+    let too_wide_id = format!("custom-{}", sha256_hex(&too_wide_png));
+    assert!(
+        market_pictures::verify_full_picture_bytes(&too_wide_id, Some("png"), &too_wide_png).is_err(),
+        "full PNG wider than 1600 px must be rejected"
+    );
+
+    // Full picture < 16 px (e.g. 15x32 PNG) must be rejected.
+    let too_small_png = make_solid_png(15, 32, [10, 20, 30, 255]);
+    let too_small_id = format!("custom-{}", sha256_hex(&too_small_png));
+    assert!(
+        market_pictures::verify_full_picture_bytes(&too_small_id, Some("png"), &too_small_png).is_err(),
+        "full PNG narrower than 16 px must be rejected"
+    );
+
+    // Preview JPEG > 480 px (e.g. 481x64 JPEG) must be rejected even if < 256 KiB.
+    let big_preview = encode_test_jpeg(&image::RgbImage::from_pixel(481, 64, image::Rgb([10, 20, 30])), 72);
+    assert!(
+        market_pictures::verify_preview_picture_bytes("jpg", &big_preview).is_err(),
+        "preview JPEG wider than 480 px must be rejected"
+    );
+}
+
+fn make_png_chunk(ctype: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut chunk = Vec::with_capacity(12 + data.len());
+    chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    chunk.extend_from_slice(ctype);
+    chunk.extend_from_slice(data);
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(ctype);
+    hasher.update(data);
+    chunk.extend_from_slice(&hasher.finalize().to_be_bytes());
+    chunk
+}
+
+fn png_chunk_types(bytes: &[u8]) -> Vec<[u8; 4]> {
+    let mut out = Vec::new();
+    let mut pos = 8usize;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let ctype: [u8; 4] = bytes[pos + 4..pos + 8].try_into().unwrap();
+        out.push(ctype);
+        pos += 12 + len;
+    }
+    out
+}
+
+#[test]
+fn contract_update_png_chunk_whitelist_strips_mac_screenshot_chunks_losslessly_keeping_transparency() {
+    // Transparent RGBA PNG (like a Mac screenshot carrying iCCP, eXIf(1), iTXt, pHYs, tIME + allowed sRGB/gAMA).
+    let base_png = make_solid_png(64, 48, [40, 120, 200, 128]);
+    let mut mac_png = Vec::new();
+    mac_png.extend_from_slice(&base_png[..33]); // signature + IHDR
+    mac_png.extend_from_slice(&make_png_chunk(b"sRGB", &[0]));
+    mac_png.extend_from_slice(&make_png_chunk(b"gAMA", &45455u32.to_be_bytes()));
+    mac_png.extend_from_slice(&make_png_chunk(b"iCCP", b"Display P3\0\0fake-icc"));
+    mac_png.extend_from_slice(&make_png_chunk(b"eXIf", &exif_tiff_orientation_le(1)));
+    mac_png.extend_from_slice(&make_png_chunk(b"iTXt", b"Comment\0\0\0\0\0screenshot"));
+    mac_png.extend_from_slice(&make_png_chunk(b"pHYs", &[0, 0, 0x16, 0x25, 0, 0, 0x16, 0x25, 1]));
+    mac_png.extend_from_slice(&make_png_chunk(b"tIME", &[0x07, 0xEB, 1, 2, 6, 0, 0]));
+    mac_png.extend_from_slice(&base_png[33..]); // IDAT + IEND
+
+    let prepared = prepare_picture_for_upload("png", &mac_png, [255, 255, 255]).unwrap();
+    assert_eq!(prepared.content_type, "image/png");
+    assert_eq!(prepared.id, format!("custom-{}", sha256_hex(&prepared.bytes)));
+    assert_ne!(prepared.bytes, mac_png, "disallowed chunks must be stripped");
+
+    let chunks = png_chunk_types(&prepared.bytes);
+    for ctype in &chunks {
+        assert!(
+            matches!(
+                ctype,
+                b"IHDR" | b"PLTE" | b"tRNS" | b"sRGB" | b"gAMA" | b"cHRM" | b"IDAT" | b"IEND"
+            ),
+            "unexpected PNG chunk left after stripping: {:?}",
+            std::str::from_utf8(ctype)
+        );
+    }
+    assert!(chunks.contains(b"sRGB"));
+    assert!(chunks.contains(b"gAMA"));
+
+    // Transparency must remain intact (not flattened to JPEG).
+    let decoded = image::load_from_memory(&prepared.bytes).unwrap().to_rgba8();
+    assert_eq!(decoded.dimensions(), (64, 48));
+    assert_eq!(decoded.get_pixel(0, 0)[3], 128);
+}
+
+#[tokio::test]
+async fn contract_update_png_preview_accepted_and_format_mismatch_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+
+    let preview_png = make_solid_png(120, 80, [40, 120, 200, 128]);
+    let preview_jpg = encode_test_jpeg(&image::RgbImage::from_pixel(120, 80, image::Rgb([40, 120, 200])), 72);
+    let big_preview_png = make_solid_png(481, 64, [40, 120, 200, 128]);
+
+    // Real format must match URL ending; > 480 px PNG preview rejected.
+    assert!(market_pictures::verify_preview_picture_bytes("png", &preview_png).is_ok());
+    assert!(market_pictures::verify_preview_picture_bytes("jpg", &preview_png).is_err());
+    assert!(market_pictures::verify_preview_picture_bytes("png", &preview_jpg).is_err());
+    assert!(market_pictures::verify_preview_picture_bytes("png", &big_preview_png).is_err());
+
+    let pic_id = format!("custom-{}", sha256_hex(&preview_png));
+    let p_png = preview_png.clone();
+    let p_jpg = preview_jpg.clone();
+    let (url, server) = start_fake_server(move |req| match req.path.as_str() {
+        "/market/pictures/alpha-480.png" => FakeAction::Response {
+            status: "200 OK",
+            headers: vec![("Content-Type", "image/png".into())],
+            body: p_png.clone(),
+        },
+        "/market/pictures/mismatch-480.png" => FakeAction::Response {
+            status: "200 OK",
+            headers: vec![("Content-Type", "image/png".into())],
+            body: p_jpg.clone(), // JPEG bytes served under .png URL -> must reject!
+        },
+        _ => FakeAction::json("404 Not Found", json!({ "error": "not found" })),
+    })
+    .await;
+
+    let mut item_ok = sample_item("mk-png-prev", MarketKind::Theme, "{}");
+    item_ok.pictures = vec![MarketPicture {
+        id: pic_id.clone(),
+        url: Some(format!("{url}/market/pictures/alpha.png")),
+        preview_url: Some(format!("{url}/market/pictures/alpha-480.png")),
+        bytes: preview_png.len() as u64,
+        width: 120,
+        height: 80,
+    }];
+    let res = load_pictures_at_with_cdn(&core, &url, &item_ok, false).await.unwrap();
+    assert!(res.changed);
+    assert!(Path::new(&res.dir).join(format!("{pic_id}.png")).is_file());
+
+    let bad_id = format!("custom-{}", "d".repeat(64));
+    let mut item_bad = sample_item("mk-png-mismatch", MarketKind::Theme, "{}");
+    item_bad.pictures = vec![MarketPicture {
+        id: bad_id.clone(),
+        url: Some(format!("{url}/market/pictures/mismatch.png")),
+        preview_url: Some(format!("{url}/market/pictures/mismatch-480.png")),
+        bytes: preview_jpg.len() as u64,
+        width: 120,
+        height: 80,
+    }];
+    let bad_res = load_pictures_at_with_cdn(&core, &url, &item_bad, false).await.unwrap();
+    assert!(!bad_res.changed, "format mismatch preview must fail verification without writing");
+    assert!(!Path::new(&bad_res.dir).join(format!("{bad_id}.png")).exists());
+    server.abort();
+}
+
+#[test]
+fn contract_update_jpeg_com_and_app_metadata_segments_never_pass_through() {
+    let base_jpg = encode_test_jpeg(&image::RgbImage::from_pixel(32, 32, image::Rgb([80, 120, 160])), 85);
+
+    // Inject COM (0xFE) after SOI.
+    let mut with_com = Vec::new();
+    with_com.extend_from_slice(&base_jpg[..2]);
+    with_com.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x07, b'h', b'e', b'l', b'l', b'o']);
+    with_com.extend_from_slice(&base_jpg[2..]);
+    let prep_com = prepare_picture_for_upload("jpg", &with_com, [255, 255, 255]).unwrap();
+    assert_ne!(prep_com.bytes, with_com, "JPEG with COM must be re-encoded");
+    assert!(market_pictures::inspect_jpeg_strict(&prep_com.bytes, true).is_some());
+
+    // Inject APP2 ICC_PROFILE (0xE2) after SOI.
+    let mut with_icc = Vec::new();
+    with_icc.extend_from_slice(&base_jpg[..2]);
+    with_icc.extend_from_slice(&[0xFF, 0xE2, 0x00, 0x06, b'I', b'C', b'C', 0]);
+    with_icc.extend_from_slice(&base_jpg[2..]);
+    let prep_icc = prepare_picture_for_upload("jpg", &with_icc, [255, 255, 255]).unwrap();
+    assert_ne!(prep_icc.bytes, with_icc, "JPEG with APP2 ICC must be re-encoded");
+    assert!(market_pictures::inspect_jpeg_strict(&prep_icc.bytes, true).is_some());
+}
+
+#[tokio::test]
+async fn repair_f10_install_theme_with_pictures_notifies_mobile_reload_stamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+
+    let png = make_solid_png(32, 32, [10, 120, 200, 255]);
+    let pic_id = format!("custom-{}", sha256_hex(&png));
+    let theme_with_pic = json!({
+        "version": 3,
+        "meta": { "id": "my.mobstamp", "name": "Mobile Stamp" },
+        "light": { "pc": { "panel": { "background": "#FFFFFF", "backgroundImage": pic_id } } }
+    })
+    .to_string();
+    let plain_theme = json!({
+        "version": 3,
+        "meta": { "id": "my.plainstamp", "name": "Plain Stamp" },
+        "light": { "pc": { "panel": { "background": "#FFFFFF" } } }
+    })
+    .to_string();
+
+    let t1 = theme_with_pic.clone();
+    let t2 = plain_theme.clone();
+    let p_bytes = png.clone();
+    let (url, server) = start_fake_server(move |req| match req.path.as_str() {
+        "/market/themes/mk-pic.json" => FakeAction::text("200 OK", t1.clone()),
+        "/market/themes/mk-plain.json" => FakeAction::text("200 OK", t2.clone()),
+        "/market/pictures/p.png" => FakeAction::Response {
+            status: "200 OK",
+            headers: vec![("Content-Type", "image/png".into())],
+            body: p_bytes.clone(),
+        },
+        _ => FakeAction::json("404 Not Found", json!({ "error": "not found" })),
+    })
+    .await;
+
+    let mut pic_item = with_cdn_url(sample_item("mk-pic", MarketKind::Theme, &theme_with_pic), &url);
+    pic_item.pictures = vec![MarketPicture {
+        id: pic_id.clone(),
+        url: Some(format!("{url}/market/pictures/p.png")),
+        preview_url: None,
+        bytes: png.len() as u64,
+        width: 32,
+        height: 32,
+    }];
+    let notified = Arc::new(StdMutex::new(Vec::<PathBuf>::new()));
+    let n1 = notified.clone();
+    install_at_with_notifier(&core, &url, &paths, &pic_item, |p| {
+        n1.lock().unwrap().push(p.to_path_buf());
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *notified.lock().unwrap(),
+        vec![paths.theme_path.clone()],
+        "installing a theme with pictures must trigger mobile reload notification"
+    );
+
+    let plain_item = with_cdn_url(sample_item("mk-plain", MarketKind::Theme, &plain_theme), &url);
+    notified.lock().unwrap().clear();
+    let n2 = notified.clone();
+    install_at_with_notifier(&core, &url, &paths, &plain_item, |p| {
+        n2.lock().unwrap().push(p.to_path_buf());
+    })
+    .await
+    .unwrap();
+    assert!(
+        notified.lock().unwrap().is_empty(),
+        "installing a plain theme without pictures need not trigger picture reload stamp"
+    );
+    server.abort();
+}
+
+#[test]
+fn repair2_f07_jpeg_tem_and_sos_component_order_are_not_panel_baseline() {
+    let base_jpg = encode_test_jpeg(
+        &image::RgbImage::from_pixel(32, 32, image::Rgb([40, 120, 200])),
+        85,
+    );
+    let (_, _, base_ok) = market_pictures::inspect_jpeg_strict(&base_jpg, true).unwrap();
+    assert!(base_ok, "baseline test JPEG must initially be panel_ok");
+
+    // 1. Inject TEM (0xFF 0x01) right after SOI: contract forbids TEM, so panel_ok must be false.
+    let mut with_tem = Vec::with_capacity(base_jpg.len() + 2);
+    with_tem.extend_from_slice(&base_jpg[..2]);
+    with_tem.extend_from_slice(&[0xFF, 0x01]);
+    with_tem.extend_from_slice(&base_jpg[2..]);
+    let (_, _, tem_ok) = market_pictures::inspect_jpeg_strict(&with_tem, true).unwrap();
+    assert!(
+        !tem_ok,
+        "JPEG containing TEM (0xFF 0x01) must set panel_ok = false"
+    );
+    if let Ok(prep_tem) = prepare_picture_for_upload("jpg", &with_tem, [255, 255, 255]) {
+        assert_ne!(
+            prep_tem.bytes, with_tem,
+            "JPEG containing TEM must never be passed through"
+        );
+    }
+
+    // 2. Permute SOS component selectors from [1, 2, 3] to [1, 3, 2] while SOF0 stays [1, 2, 3].
+    let mut reordered_sos = base_jpg.clone();
+    let mut pos = 2usize;
+    let mut patched = false;
+    while pos + 4 <= reordered_sos.len() {
+        assert_eq!(reordered_sos[pos], 0xFF);
+        while pos < reordered_sos.len() && reordered_sos[pos] == 0xFF {
+            pos += 1;
+        }
+        let marker = reordered_sos[pos];
+        pos += 1;
+        if marker == 0xD9 {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([reordered_sos[pos], reordered_sos[pos + 1]]) as usize;
+        if marker == 0xDA {
+            // SOS payload: Ns (1 byte), then (Cs_i, TdTa_i) pairs.
+            assert_eq!(reordered_sos[pos + 2], 3);
+            assert_eq!(reordered_sos[pos + 3], 1);
+            assert_eq!(reordered_sos[pos + 5], 2);
+            assert_eq!(reordered_sos[pos + 7], 3);
+            reordered_sos[pos + 5] = 3;
+            reordered_sos[pos + 7] = 2;
+            patched = true;
+            break;
+        }
+        pos += seg_len;
+    }
+    assert!(patched, "must locate SOS segment in baseline JPEG");
+    let (_, _, reordered_ok) = market_pictures::inspect_jpeg_strict(&reordered_sos, true).unwrap();
+    assert!(
+        !reordered_ok,
+        "JPEG whose SOS component order [1,3,2] differs from SOF0 [1,2,3] must set panel_ok = false"
+    );
 }

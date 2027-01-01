@@ -492,6 +492,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<MarketMarkDto> dco_decode_list_market_mark_dto(dynamic raw);
 
   @protected
+  List<MarketPictureDto> dco_decode_list_market_picture_dto(dynamic raw);
+
+  @protected
   List<MarketSchemeFileInfoDto> dco_decode_list_market_scheme_file_info_dto(
     dynamic raw,
   );
@@ -645,10 +648,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MarketLoadedItemDto dco_decode_market_loaded_item_dto(dynamic raw);
 
   @protected
+  MarketLoadedPicturesDto dco_decode_market_loaded_pictures_dto(dynamic raw);
+
+  @protected
   MarketMarkDto dco_decode_market_mark_dto(dynamic raw);
 
   @protected
   MarketMineResultDto dco_decode_market_mine_result_dto(dynamic raw);
+
+  @protected
+  MarketPictureDto dco_decode_market_picture_dto(dynamic raw);
 
   @protected
   MarketReportReasonDto dco_decode_market_report_reason_dto(dynamic raw);
@@ -1592,6 +1601,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<MarketPictureDto> sse_decode_list_market_picture_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<MarketSchemeFileInfoDto> sse_decode_list_market_scheme_file_info_dto(
     SseDeserializer deserializer,
   );
@@ -1789,12 +1803,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  MarketLoadedPicturesDto sse_decode_market_loaded_pictures_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   MarketMarkDto sse_decode_market_mark_dto(SseDeserializer deserializer);
 
   @protected
   MarketMineResultDto sse_decode_market_mine_result_dto(
     SseDeserializer deserializer,
   );
+
+  @protected
+  MarketPictureDto sse_decode_market_picture_dto(SseDeserializer deserializer);
 
   @protected
   MarketReportReasonDto sse_decode_market_report_reason_dto(
@@ -2979,6 +3001,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_market_picture_dto(
+    List<MarketPictureDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_market_scheme_file_info_dto(
     List<MarketSchemeFileInfoDto> self,
     SseSerializer serializer,
@@ -3223,11 +3251,23 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_market_loaded_pictures_dto(
+    MarketLoadedPicturesDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_market_mark_dto(MarketMarkDto self, SseSerializer serializer);
 
   @protected
   void sse_encode_market_mine_result_dto(
     MarketMineResultDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_market_picture_dto(
+    MarketPictureDto self,
     SseSerializer serializer,
   );
 

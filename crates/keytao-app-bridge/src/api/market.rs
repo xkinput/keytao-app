@@ -6,9 +6,9 @@ use keytao_app_core::{
     market::{
         self, InstalledMarketItem, MarketAuthor, MarketError, MarketErrorCode, MarketInstallResult,
         MarketItem, MarketItemStats, MarketItemStatus, MarketKind, MarketListPage,
-        MarketLoadedItem, MarketLoadedKeyboard, MarketLoadedScheme, MarketLoadedTheme, MarketMark,
-        MarketMineResult, MarketReportReason, MarketSchemeSharePreview, MarketShareCandidate,
-        MarketSharePreview, MarketSort,
+        MarketLoadedItem, MarketLoadedKeyboard, MarketLoadedPictures, MarketLoadedScheme,
+        MarketLoadedTheme, MarketMark, MarketMineResult, MarketPicture, MarketReportReason,
+        MarketSchemeSharePreview, MarketShareCandidate, MarketSharePreview, MarketSort,
     },
     scheme_info::{MarketSchemeSummary, SchemeFileInfo, SchemeInfo, SchemeSchemaInfo},
 };
@@ -58,6 +58,7 @@ pub enum MarketErrorCodeDto {
     NeedsAppUpdate,
     NotDownloaded,
     OwnItem,
+    PictureMissing,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +148,19 @@ pub struct MarketSchemeSharePreviewDto {
 
 #[flutter_rust_bridge::frb]
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketPictureDto {
+    pub id: String,
+    pub url: Option<String>,
+    pub preview_url: Option<String>,
+    pub bytes: u64,
+    #[frb(default = 0)]
+    pub width: u32,
+    #[frb(default = 0)]
+    pub height: u32,
+}
+
+#[flutter_rust_bridge::frb]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarketItemDto {
     pub id: String,
     pub kind: MarketKindDto,
@@ -166,6 +180,8 @@ pub struct MarketItemDto {
     pub file_url: Option<String>,
     pub source: Option<String>,
     pub scheme: Option<MarketSchemeSummaryDto>,
+    #[frb(default = "const []")]
+    pub pictures: Vec<MarketPictureDto>,
 }
 
 #[flutter_rust_bridge::frb]
@@ -196,6 +212,14 @@ pub struct MarketMineResultDto {
     pub limit: u32,
 }
 
+#[flutter_rust_bridge::frb]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketLoadedPicturesDto {
+    pub dir: String,
+    pub changed: bool,
+}
+
+#[flutter_rust_bridge::frb]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarketLoadedItemDto {
     pub kind: MarketKindDto,
@@ -205,14 +229,18 @@ pub struct MarketLoadedItemDto {
     pub dark_preview_json: Option<String>,
     pub keyboard_preview: Option<KeyboardImportPreviewDto>,
     pub scheme_info: Option<MarketSchemeInfoDto>,
+    pub picture_cache_dir: Option<String>,
 }
 
+#[flutter_rust_bridge::frb]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarketSharePreviewDto {
     pub kind: MarketKindDto,
     pub local_id: String,
     pub default_name: String,
     pub removed_own_pictures: bool,
+    #[frb(default = false)]
+    pub has_own_pictures: bool,
     pub content_bytes: u64,
     pub max_bytes: u64,
     pub light_preview_json: Option<String>,
@@ -332,6 +360,7 @@ impl From<MarketErrorCode> for MarketErrorCodeDto {
             MarketErrorCode::NeedsAppUpdate => Self::NeedsAppUpdate,
             MarketErrorCode::NotDownloaded => Self::NotDownloaded,
             MarketErrorCode::OwnItem => Self::OwnItem,
+            MarketErrorCode::PictureMissing => Self::PictureMissing,
         }
     }
 }
@@ -455,6 +484,32 @@ impl From<MarketSchemeSharePreview> for MarketSchemeSharePreviewDto {
     }
 }
 
+impl From<MarketPicture> for MarketPictureDto {
+    fn from(value: MarketPicture) -> Self {
+        Self {
+            id: value.id,
+            url: value.url,
+            preview_url: value.preview_url,
+            bytes: value.bytes,
+            width: value.width,
+            height: value.height,
+        }
+    }
+}
+
+impl From<MarketPictureDto> for MarketPicture {
+    fn from(value: MarketPictureDto) -> Self {
+        Self {
+            id: value.id,
+            url: value.url,
+            preview_url: value.preview_url,
+            bytes: value.bytes,
+            width: value.width,
+            height: value.height,
+        }
+    }
+}
+
 impl From<MarketItem> for MarketItemDto {
     fn from(value: MarketItem) -> Self {
         Self {
@@ -474,6 +529,7 @@ impl From<MarketItem> for MarketItemDto {
             file_url: value.file_url,
             source: value.source,
             scheme: value.scheme.map(Into::into),
+            pictures: value.pictures.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -497,6 +553,7 @@ impl From<MarketItemDto> for MarketItem {
             file_url: value.file_url,
             source: value.source,
             scheme: value.scheme.map(Into::into),
+            pictures: value.pictures.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -539,6 +596,15 @@ impl From<MarketMineResult> for MarketMineResultDto {
     }
 }
 
+impl From<MarketLoadedPictures> for MarketLoadedPicturesDto {
+    fn from(value: MarketLoadedPictures) -> Self {
+        Self {
+            dir: value.dir,
+            changed: value.changed,
+        }
+    }
+}
+
 impl From<MarketInstallResult> for MarketInstallResultDto {
     fn from(value: MarketInstallResult) -> Self {
         Self {
@@ -570,6 +636,7 @@ fn loaded_item_to_dto(item: MarketLoadedItem) -> Result<MarketLoadedItemDto, Mar
             dark_preview_json,
             content_hash,
             from_cache,
+            picture_cache_dir,
         }) => Ok(MarketLoadedItemDto {
             kind: MarketKindDto::Theme,
             content_hash,
@@ -578,6 +645,7 @@ fn loaded_item_to_dto(item: MarketLoadedItem) -> Result<MarketLoadedItemDto, Mar
             dark_preview_json: Some(dark_preview_json),
             keyboard_preview: None,
             scheme_info: None,
+            picture_cache_dir,
         }),
         MarketLoadedItem::Scheme(MarketLoadedScheme {
             info,
@@ -591,6 +659,7 @@ fn loaded_item_to_dto(item: MarketLoadedItem) -> Result<MarketLoadedItemDto, Mar
             dark_preview_json: None,
             keyboard_preview: None,
             scheme_info: Some(info.into()),
+            picture_cache_dir: None,
         }),
         MarketLoadedItem::Keyboard(MarketLoadedKeyboard {
             preview,
@@ -604,6 +673,7 @@ fn loaded_item_to_dto(item: MarketLoadedItem) -> Result<MarketLoadedItemDto, Mar
             dark_preview_json: None,
             keyboard_preview: Some(runtime::dto(preview).map_err(runtime_err)?),
             scheme_info: None,
+            picture_cache_dir: None,
         }),
     }
 }
@@ -616,6 +686,7 @@ fn share_preview_to_dto(
         local_id: preview.local_id,
         default_name: preview.default_name,
         removed_own_pictures: preview.removed_own_pictures,
+        has_own_pictures: preview.has_own_pictures,
         content_bytes: preview.content_bytes,
         max_bytes: preview.max_bytes,
         light_preview_json: preview.light_preview_json,
@@ -735,6 +806,17 @@ pub async fn market_load(item: MarketItemDto) -> Result<MarketLoadedItemDto, Mar
     loaded_item_to_dto(loaded)
 }
 
+pub async fn market_load_pictures(
+    item: MarketItemDto,
+    full: bool,
+) -> Result<MarketLoadedPicturesDto, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    market::load_pictures(&core, &item.into(), full)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
 pub async fn market_scheme_info(
     item: MarketItemDto,
 ) -> Result<MarketSchemeInfoDto, MarketErrorDto> {
@@ -784,8 +866,8 @@ pub async fn market_share_scheme(
     .map_err(Into::into)
 }
 
-pub fn market_cancel_scheme_share() {
-    market::cancel_scheme_share();
+pub fn market_cancel_share() {
+    market::cancel_share();
 }
 
 pub fn market_share_preview(
@@ -878,6 +960,14 @@ mod tests {
                 entry_count: 124_000,
                 has_scripts: true,
             }),
+            pictures: vec![MarketPicture {
+                id: format!("custom-{}", "1".repeat(64)),
+                url: Some("https://dl.keytao.rea.ink/market/pictures/abc.jpg".into()),
+                preview_url: Some("https://dl.keytao.rea.ink/market/pictures/abc-480.jpg".into()),
+                bytes: 20480,
+                width: 1200,
+                height: 800,
+            }],
         };
         let dto: MarketItemDto = item.clone().into();
         let back: MarketItem = dto.into();
@@ -935,6 +1025,7 @@ mod tests {
             (MarketErrorCode::NeedsAppUpdate, MarketErrorCodeDto::NeedsAppUpdate),
             (MarketErrorCode::NotDownloaded, MarketErrorCodeDto::NotDownloaded),
             (MarketErrorCode::OwnItem, MarketErrorCodeDto::OwnItem),
+            (MarketErrorCode::PictureMissing, MarketErrorCodeDto::PictureMissing),
         ] {
             let err = MarketError {
                 code: core_code,
