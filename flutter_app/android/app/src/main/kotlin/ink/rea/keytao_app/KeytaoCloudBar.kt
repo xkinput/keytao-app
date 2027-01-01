@@ -171,6 +171,8 @@ internal data class AiRowGeometry(
     var extraCandidateTrailingSpace: Float,
     var showShadow: Boolean,
     var opaqueBackdrop: Boolean,
+    var openWidth: Float = 0f,
+    var widestWidth: Float = 0f,
 ) {
     val width: Float get() = (areaRight - areaLeft).coerceAtLeast(0f)
     val visible: Boolean get() = mode != AiRowMode.HIDDEN && width > 0f
@@ -415,9 +417,13 @@ internal class AiCandidateRowModel {
         private set
     var userShrunk: Boolean = false
         private set
+    var userWidened: Boolean = false
+        private set
     var loading: Boolean = false
         private set
     var suggestions: List<KeytaoCandidate> = emptyList()
+        private set
+    var suggestionsCode: String = ""
         private set
     var isPostCommit: Boolean = false
         private set
@@ -436,6 +442,10 @@ internal class AiCandidateRowModel {
         private set
     var dragWidthPx: Float = 0f
         private set
+    var draggingArea: Boolean = false
+        private set
+    var areaDragWidthPx: Float = 0f
+        private set
 
     val usesHabitSparkleColor: Boolean
         get() = isPostCommit && predictionSource == "habit" && !loading
@@ -450,6 +460,14 @@ internal class AiCandidateRowModel {
     }
 
     private var dragGrabOffsetPx: Float = 0f
+    private var handleDragStartInFreeRoom: Boolean = false
+    private var areaDragStartX: Float = 0f
+    private var areaDragAnchorX: Float = 0f
+    private var areaDragDirRefX: Float = 0f
+    private var areaDragStartWidth: Float = 0f
+    private var areaDragStartScrollX: Float = 0f
+    private var areaDragMoved: Boolean = false
+    private var areaDragLastDeltaX: Float = 0f
     private var pendingUpdate: BufferedSuggestions? = null
     private var wasOverlayExpanded: Boolean = false
     private var needsOverlayGraceMeasurement: Boolean = false
@@ -500,6 +518,17 @@ internal class AiCandidateRowModel {
         clearVisible()
     }
 
+    fun onRowHidden() {
+        resetWidenedState()
+    }
+
+    private fun resetWidenedState() {
+        userWidened = false
+        draggingArea = false
+        areaDragMoved = false
+        aiScrollX = 0f
+    }
+
     fun onDismissPostCommit() {
         if (!isPostCommit) return
         pendingUpdate = null
@@ -526,14 +555,16 @@ internal class AiCandidateRowModel {
         val nextHighlight = state.highlightedCandidateIndex.takeIf { state.cloudFocused && !state.prediction }
         val nextSource = state.predictionSource
 
+        var codeChanged = false
         if (!nextComposing) {
             if (compositionActive) {
                 compositionActive = false
                 userShrunk = false
+                resetWidenedState()
             }
             currentCode = ""
         } else {
-            val codeChanged = nextCode != currentCode || !compositionActive
+            codeChanged = nextCode != currentCode || !compositionActive
             compositionActive = true
             if (codeChanged) {
                 currentCode = nextCode
@@ -573,12 +604,14 @@ internal class AiCandidateRowModel {
         }
         applySuggestions(
             nowMs = nowMs,
+            forCode = if (nextPostCommit) "" else currentCode,
             nextSuggestions = nextCloud,
             postCommit = nextPostCommit,
             nextHighlighted = nextHighlight,
             nextPredictionSource = nextSource,
             rowWidth = rowWidth,
             candidatesContentWidth = candidatesContentWidth,
+            forceResetWidened = codeChanged,
         )
     }
 
@@ -601,23 +634,27 @@ internal class AiCandidateRowModel {
 
     private fun applySuggestions(
         nowMs: Long,
+        forCode: String,
         nextSuggestions: List<KeytaoCandidate>,
         postCommit: Boolean,
         nextHighlighted: Int?,
         nextPredictionSource: String?,
         rowWidth: Float,
         candidatesContentWidth: Float,
+        forceResetWidened: Boolean = false,
     ) {
         val listChanged = nextSuggestions != suggestions ||
             postCommit != isPostCommit ||
-            nextPredictionSource != predictionSource
+            nextPredictionSource != predictionSource ||
+            (!postCommit && forCode != suggestionsCode)
         val becameVisible = suggestions.isEmpty() && nextSuggestions.isNotEmpty()
         suggestions = nextSuggestions
+        suggestionsCode = if (postCommit) "" else forCode
         isPostCommit = postCommit
         predictionSource = nextPredictionSource
         highlightedIndex = nextHighlighted
-        if (listChanged) {
-            aiScrollX = 0f
+        if (listChanged || forceResetWidened || postCommit) {
+            resetWidenedState()
         }
         if (postCommit) {
             wasOverlayExpanded = false
@@ -643,11 +680,13 @@ internal class AiCandidateRowModel {
 
     private fun clearVisible() {
         suggestions = emptyList()
+        suggestionsCode = ""
         isPostCommit = false
         predictionSource = null
         predictionInUse = false
         highlightedIndex = null
-        aiScrollX = 0f
+        pointerActive = false
+        resetWidenedState()
         overlayAppearedAtMs = null
         wasOverlayExpanded = false
         needsOverlayGraceMeasurement = false
@@ -677,6 +716,7 @@ internal class AiCandidateRowModel {
         } else {
             applySuggestions(
                 nowMs = nowMs,
+                forCode = buffered.forCode,
                 nextSuggestions = buffered.suggestions,
                 postCommit = buffered.isPostCommit,
                 nextHighlighted = buffered.highlightedIndex,
@@ -689,10 +729,16 @@ internal class AiCandidateRowModel {
 
     fun onCandidateScrollStarted(rowWidth: Float, candidatesContentWidth: Float): Boolean {
         if (!aiAllowed || isPostCommit || suggestions.isEmpty()) return false
-        if (hasFreeRoom(rowWidth, candidatesContentWidth)) return false
-        if (userShrunk && !draggingHandle) return false
+        if (hasFreeRoom(rowWidth, candidatesContentWidth)) {
+            if (!userWidened && !draggingArea) return false
+            resetWidenedState()
+            overlayAppearedAtMs = null
+            return true
+        }
+        if (userShrunk && !draggingHandle && !userWidened && !draggingArea) return false
         userShrunk = true
         draggingHandle = false
+        resetWidenedState()
         overlayAppearedAtMs = null
         wasOverlayExpanded = false
         return true
@@ -700,10 +746,23 @@ internal class AiCandidateRowModel {
 
     fun toggleHandle(rowWidth: Float, candidatesContentWidth: Float): Boolean {
         if (!aiAllowed || isPostCommit || suggestions.isEmpty()) return false
-        if (hasFreeRoom(rowWidth, candidatesContentWidth)) return false
-        userShrunk = !userShrunk
+        if (hasFreeRoom(rowWidth, candidatesContentWidth)) {
+            if (!userWidened && !draggingArea) return false
+            resetWidenedState()
+            draggingHandle = false
+            overlayAppearedAtMs = null
+            return true
+        }
+        val wasWidened = userWidened || draggingArea
+        resetWidenedState()
         draggingHandle = false
         overlayAppearedAtMs = null
+        if (wasWidened) {
+            userShrunk = true
+            wasOverlayExpanded = false
+            return true
+        }
+        userShrunk = !userShrunk
         wasOverlayExpanded = !userShrunk
         return true
     }
@@ -714,10 +773,34 @@ internal class AiCandidateRowModel {
         rowWidth: Float,
         candidatesContentWidth: Float,
         handleWidth: Float,
+        freeGapPx: Float = 0f,
+        firstCandidateExtentPx: Float = 0f,
+        answersNeededWidthPx: Float = 0f,
+        currentDisplayedWidth: Float? = null,
     ): Boolean {
         if (!aiAllowed || isPostCommit || suggestions.isEmpty()) return false
-        if (hasFreeRoom(rowWidth, candidatesContentWidth)) return false
-        val currentWidth = targetOverlayWidth(rowWidth, handleWidth)
+        val freeRoom = hasFreeRoom(rowWidth, candidatesContentWidth)
+        if (freeRoom && !userWidened && !draggingArea) return false
+        val openW = if (freeRoom) {
+            freeRoomOpenWidth(rowWidth, candidatesContentWidth, freeGapPx)
+        } else {
+            expandedOverlayWidth(rowWidth, handleWidth)
+        }
+        val minW = if (freeRoom) openW else minHandleWidth(rowWidth, handleWidth)
+        val maxW = widestWidth(rowWidth, openW, firstCandidateExtentPx, answersNeededWidthPx)
+        val currentWidth = (
+            currentDisplayedWidth ?: targetTypingWidth(
+                rowWidth = rowWidth,
+                candidatesContentWidth = candidatesContentWidth,
+                handleWidthPx = handleWidth,
+                freeGapPx = freeGapPx,
+                firstCandidateExtentPx = firstCandidateExtentPx,
+                answersNeededWidthPx = answersNeededWidthPx,
+            )
+            ).coerceIn(minW, maxW)
+        handleDragStartInFreeRoom = freeRoom
+        draggingArea = false
+        areaDragMoved = false
         dragGrabOffsetPx = currentWidth - (viewportRight - fingerX)
         dragWidthPx = currentWidth
         draggingHandle = true
@@ -730,10 +813,19 @@ internal class AiCandidateRowModel {
         viewportRight: Float,
         rowWidth: Float,
         handleWidth: Float,
+        candidatesContentWidth: Float = rowWidth,
+        freeGapPx: Float = 0f,
+        firstCandidateExtentPx: Float = 0f,
+        answersNeededWidthPx: Float = 0f,
     ): Float {
         if (!draggingHandle) return dragWidthPx
-        val minW = minHandleWidth(rowWidth, handleWidth)
-        val maxW = expandedOverlayWidth(rowWidth, handleWidth)
+        val openW = if (handleDragStartInFreeRoom) {
+            freeRoomOpenWidth(rowWidth, candidatesContentWidth, freeGapPx)
+        } else {
+            expandedOverlayWidth(rowWidth, handleWidth)
+        }
+        val minW = if (handleDragStartInFreeRoom) openW else minHandleWidth(rowWidth, handleWidth)
+        val maxW = widestWidth(rowWidth, openW, firstCandidateExtentPx, answersNeededWidthPx)
         dragWidthPx = (viewportRight - fingerX + dragGrabOffsetPx).coerceIn(minW, maxW)
         return dragWidthPx
     }
@@ -743,24 +835,230 @@ internal class AiCandidateRowModel {
         flickThresholdPxPerSec: Float,
         rowWidth: Float,
         handleWidth: Float,
+        candidatesContentWidth: Float = rowWidth,
+        freeGapPx: Float = 0f,
+        firstCandidateExtentPx: Float = 0f,
+        answersNeededWidthPx: Float = 0f,
     ): Boolean {
         if (!draggingHandle) return false
-        val minW = minHandleWidth(rowWidth, handleWidth)
-        val maxW = expandedOverlayWidth(rowWidth, handleWidth)
+        val freeRoom = handleDragStartInFreeRoom
+        val openW = if (freeRoom) {
+            freeRoomOpenWidth(rowWidth, candidatesContentWidth, freeGapPx)
+        } else {
+            expandedOverlayWidth(rowWidth, handleWidth)
+        }
+        val minW = if (freeRoom) openW else minHandleWidth(rowWidth, handleWidth)
+        val maxW = widestWidth(rowWidth, openW, firstCandidateExtentPx, answersNeededWidthPx)
+        draggingHandle = false
+        overlayAppearedAtMs = null
+        if (freeRoom) {
+            val shouldWiden = when {
+                maxW <= openW + 0.5f -> false
+                velocityXPxPerSec <= -flickThresholdPxPerSec -> true
+                velocityXPxPerSec >= flickThresholdPxPerSec -> false
+                else -> dragWidthPx >= (openW + maxW) * 0.5f
+            }
+            userWidened = shouldWiden
+            if (!shouldWiden) aiScrollX = 0f
+            return shouldWiden
+        }
+        if (dragWidthPx > openW + 0.5f && maxW > openW + 0.5f) {
+            when {
+                velocityXPxPerSec >= flickThresholdPxPerSec -> {
+                    userShrunk = true
+                    resetWidenedState()
+                    wasOverlayExpanded = false
+                    return false
+                }
+                velocityXPxPerSec <= -flickThresholdPxPerSec -> {
+                    userShrunk = false
+                    userWidened = true
+                    wasOverlayExpanded = true
+                    return true
+                }
+                else -> {
+                    userShrunk = false
+                    userWidened = dragWidthPx >= (openW + maxW) * 0.5f
+                    if (!userWidened) aiScrollX = 0f
+                    wasOverlayExpanded = true
+                    return true
+                }
+            }
+        }
+        resetWidenedState()
         val shouldExpand = when {
             velocityXPxPerSec <= -flickThresholdPxPerSec -> true
             velocityXPxPerSec >= flickThresholdPxPerSec -> false
-            else -> dragWidthPx >= (minW + maxW) * 0.5f
+            else -> dragWidthPx >= (minW + openW) * 0.5f
         }
-        draggingHandle = false
         userShrunk = !shouldExpand
-        overlayAppearedAtMs = null
         wasOverlayExpanded = shouldExpand
         return shouldExpand
     }
 
     fun cancelHandleDrag() {
         draggingHandle = false
+    }
+
+    /**
+     * Starts a swipe inside the AI chips area (typing mode only).
+     * Finger left widens 1:1 to [widestWidth] before scrolling; finger right scrolls back to 0
+     * before narrowing to [openWidth], never below [openWidth].
+     */
+    fun beginAreaDrag(
+        fingerX: Float,
+        currentDisplayedWidth: Float,
+        rowWidth: Float,
+        candidatesContentWidth: Float,
+        handleWidthPx: Float,
+        freeGapPx: Float,
+        firstCandidateExtentPx: Float,
+        answersNeededWidthPx: Float,
+    ): Boolean {
+        if (!aiAllowed || isPostCommit || suggestions.isEmpty() || rowWidth <= 0f) return false
+        val freeRoom = hasFreeRoom(rowWidth, candidatesContentWidth)
+        if (!freeRoom && userShrunk) return false
+        val openW = openWidth(rowWidth, candidatesContentWidth, handleWidthPx, freeGapPx)
+        val widestW = widestWidth(rowWidth, openW, firstCandidateExtentPx, answersNeededWidthPx)
+        val maxScroll = (answersNeededWidthPx - widestW).coerceAtLeast(0f)
+        val startW = currentDisplayedWidth.coerceIn(openW, widestW)
+        val startS = aiScrollX.coerceIn(0f, maxScroll)
+        draggingHandle = false
+        draggingArea = true
+        areaDragStartX = fingerX
+        areaDragAnchorX = fingerX
+        areaDragDirRefX = fingerX
+        areaDragStartWidth = startW
+        areaDragStartScrollX = startS
+        areaDragWidthPx = startW
+        aiScrollX = startS
+        areaDragMoved = false
+        areaDragLastDeltaX = 0f
+        return true
+    }
+
+    fun updateAreaDrag(
+        fingerX: Float,
+        touchSlopPx: Float,
+        rowWidth: Float,
+        candidatesContentWidth: Float,
+        handleWidthPx: Float,
+        freeGapPx: Float,
+        firstCandidateExtentPx: Float,
+        answersNeededWidthPx: Float,
+    ): Boolean {
+        if (!draggingArea) return false
+        val totalDeltaX = fingerX - areaDragStartX
+        val stepDeltaX = fingerX - areaDragDirRefX
+        if (abs(stepDeltaX) >= touchSlopPx * 0.5f) { // A finger that lifts trembles a little.
+            areaDragLastDeltaX = stepDeltaX
+            areaDragDirRefX = fingerX
+        }
+        if (!areaDragMoved && abs(totalDeltaX) > touchSlopPx) {
+            areaDragMoved = true
+            overlayAppearedAtMs = null
+        }
+        val openW = openWidth(rowWidth, candidatesContentWidth, handleWidthPx, freeGapPx)
+        val widestW = widestWidth(rowWidth, openW, firstCandidateExtentPx, answersNeededWidthPx)
+        val room = (widestW - openW).coerceAtLeast(0f)
+        val maxScroll = (answersNeededWidthPx - widestW).coerceAtLeast(0f)
+        if (!areaDragMoved) {
+            areaDragWidthPx = areaDragStartWidth.coerceIn(openW, widestW)
+            aiScrollX = areaDragStartScrollX.coerceIn(0f, maxScroll)
+            return false
+        }
+        val maxTotal = room + maxScroll
+        val deltaFromAnchor = fingerX - areaDragAnchorX
+        val rawT = (areaDragStartWidth - openW) + areaDragStartScrollX - deltaFromAnchor
+        val clampedT = rawT.coerceIn(0f, maxTotal)
+        val nextWidth = openW + minOf(room, clampedT)
+        val nextScroll = (clampedT - room).coerceAtLeast(0f)
+        areaDragWidthPx = nextWidth
+        aiScrollX = nextScroll
+        if (clampedT != rawT) {
+            areaDragAnchorX = fingerX
+            areaDragStartWidth = nextWidth
+            areaDragStartScrollX = nextScroll
+        }
+        return true
+    }
+
+    /**
+     * Finishes an area swipe: moved left or answers scrolled -> glide to widest;
+     * moved right at scroll 0 -> glide to open. Returns whether the area stays widened.
+     */
+    fun finishAreaDrag(
+        rowWidth: Float,
+        candidatesContentWidth: Float,
+        handleWidthPx: Float,
+        freeGapPx: Float,
+        firstCandidateExtentPx: Float,
+        answersNeededWidthPx: Float,
+    ): Boolean {
+        val openW = openWidth(rowWidth, candidatesContentWidth, handleWidthPx, freeGapPx)
+        val widestW = widestWidth(rowWidth, openW, firstCandidateExtentPx, answersNeededWidthPx)
+        val canWiden = widestW > openW + 0.5f
+        if (!draggingArea) return userWidened && canWiden
+        val moved = areaDragMoved
+        val maxScroll = (answersNeededWidthPx - widestW).coerceAtLeast(0f)
+        val currentScroll = aiScrollX.coerceIn(0f, maxScroll)
+        val totalDeltaX = areaDragLastDeltaX
+        draggingArea = false
+        areaDragMoved = false
+        if (!moved) {
+            return userWidened && canWiden
+        }
+        val shouldWiden = canWiden && (totalDeltaX < 0f || currentScroll > 0.5f)
+        userWidened = shouldWiden
+        aiScrollX = if (shouldWiden || !canWiden) currentScroll else 0f
+        return shouldWiden
+    }
+
+    fun cancelAreaDrag() {
+        if (!draggingArea) return
+        draggingArea = false
+        areaDragMoved = false
+        if (aiScrollX > 0.5f) {
+            userWidened = true
+        }
+    }
+
+    fun openWidth(
+        rowWidth: Float,
+        candidatesContentWidth: Float,
+        handleWidthPx: Float,
+        freeGapPx: Float = 0f,
+    ): Float {
+        val safeRow = rowWidth.coerceAtLeast(0f)
+        return if (hasFreeRoom(safeRow, candidatesContentWidth)) {
+            freeRoomOpenWidth(safeRow, candidatesContentWidth, freeGapPx)
+        } else {
+            expandedOverlayWidth(safeRow, handleWidthPx)
+        }
+    }
+
+    fun targetTypingWidth(
+        rowWidth: Float,
+        candidatesContentWidth: Float,
+        handleWidthPx: Float,
+        freeGapPx: Float = 0f,
+        firstCandidateExtentPx: Float = 0f,
+        answersNeededWidthPx: Float = 0f,
+    ): Float {
+        val safeRow = rowWidth.coerceAtLeast(0f)
+        val freeRoom = hasFreeRoom(safeRow, candidatesContentWidth)
+        val openW = openWidth(safeRow, candidatesContentWidth, handleWidthPx, freeGapPx)
+        val widestW = widestWidth(safeRow, openW, firstCandidateExtentPx, answersNeededWidthPx)
+        val minW = if (freeRoom) openW else minHandleWidth(safeRow, handleWidthPx)
+        val canWiden = widestW > openW + 0.5f
+        return when {
+            suggestions.isEmpty() -> minW
+            draggingHandle -> dragWidthPx.coerceIn(minW, widestW)
+            !freeRoom && userShrunk -> minW
+            draggingArea -> areaDragWidthPx.coerceIn(openW, widestW)
+            userWidened && canWiden -> widestW
+            else -> openW
+        }
     }
 
     fun shouldPulseSparkle(mode: AiRowMode): Boolean =
@@ -785,6 +1083,8 @@ internal class AiCandidateRowModel {
         closeWidthPx: Float,
         freeGapPx: Float,
         animatedOverlayWidthPx: Float? = null,
+        firstCandidateExtentPx: Float = 0f,
+        answersNeededWidthPx: Float = 0f,
     ): AiRowGeometry {
         val rowWidth = (viewportRight - viewportLeft).coerceAtLeast(0f)
         val mode = resolveMode(rowWidth, candidatesContentWidth)
@@ -801,6 +1101,8 @@ internal class AiCandidateRowModel {
             out.extraCandidateTrailingSpace = 0f
             out.showShadow = false
             out.opaqueBackdrop = false
+            out.openWidth = 0f
+            out.widestWidth = 0f
             return out
         }
         val safeHandleW = minHandleWidth(rowWidth, handleWidthPx)
@@ -822,9 +1124,30 @@ internal class AiCandidateRowModel {
                 out.extraCandidateTrailingSpace = 0f
                 out.showShadow = false
                 out.opaqueBackdrop = false
+                out.openWidth = rowWidth
+                out.widestWidth = rowWidth
             }
             AiRowMode.FREE_ROOM -> {
-                val areaLeft = (viewportLeft + candidatesContentWidth + freeGapPx).coerceAtMost(viewportRight)
+                val openW = freeRoomOpenWidth(rowWidth, candidatesContentWidth, freeGapPx)
+                val widestW = widestWidth(rowWidth, openW, firstCandidateExtentPx, answersNeededWidthPx)
+                val canWiden = widestW > openW + 0.5f
+                if (!canWiden && !draggingArea) {
+                    userWidened = false
+                }
+                val targetW = when {
+                    suggestions.isEmpty() -> openW
+                    draggingHandle -> dragWidthPx.coerceIn(openW, widestW)
+                    draggingArea -> areaDragWidthPx.coerceIn(openW, widestW)
+                    userWidened && canWiden -> widestW
+                    else -> openW
+                }
+                val displayedW = if (suggestions.isEmpty()) {
+                    openW
+                } else {
+                    (animatedOverlayWidthPx ?: targetW).coerceIn(openW, widestW)
+                }
+                val coveringCandidates = suggestions.isNotEmpty() && displayedW > openW + 0.5f
+                val areaLeft = (viewportRight - displayedW).coerceAtLeast(viewportLeft)
                 val areaRight = viewportRight
                 val handleRight = (areaLeft + safeHandleW).coerceAtMost(areaRight)
                 out.areaLeft = areaLeft
@@ -836,17 +1159,32 @@ internal class AiCandidateRowModel {
                 out.closeLeft = areaRight
                 out.closeRight = areaRight
                 out.extraCandidateTrailingSpace = 0f
-                out.showShadow = false
-                out.opaqueBackdrop = false
+                out.showShadow = coveringCandidates
+                out.opaqueBackdrop = coveringCandidates
+                out.openWidth = openW
+                out.widestWidth = widestW
             }
             AiRowMode.OVERLAY_EXPANDED, AiRowMode.OVERLAY_SHRUNK, AiRowMode.OVERLAY_DRAGGING -> {
-                val targetW = when (mode) {
-                    AiRowMode.OVERLAY_DRAGGING -> dragWidthPx
-                    AiRowMode.OVERLAY_SHRUNK -> safeHandleW
-                    else -> expandedOverlayWidth(rowWidth, handleWidthPx)
+                val openW = expandedOverlayWidth(rowWidth, handleWidthPx)
+                val widestW = widestWidth(rowWidth, openW, firstCandidateExtentPx, answersNeededWidthPx)
+                val canWiden = widestW > openW + 0.5f
+                if (!canWiden && !draggingArea) {
+                    userWidened = false
                 }
-                val displayedW = (animatedOverlayWidthPx ?: targetW)
-                    .coerceIn(safeHandleW, expandedOverlayWidth(rowWidth, handleWidthPx))
+                val targetW = when (mode) {
+                    AiRowMode.OVERLAY_DRAGGING -> dragWidthPx.coerceIn(safeHandleW, widestW)
+                    AiRowMode.OVERLAY_SHRUNK -> safeHandleW
+                    else -> when {
+                        draggingArea -> areaDragWidthPx.coerceIn(openW, widestW)
+                        userWidened && canWiden -> widestW
+                        else -> openW
+                    }
+                }
+                val displayedW = if (suggestions.isEmpty()) {
+                    safeHandleW
+                } else {
+                    (animatedOverlayWidthPx ?: targetW).coerceIn(safeHandleW, widestW)
+                }
                 val areaLeft = (viewportRight - displayedW).coerceAtLeast(viewportLeft)
                 val areaRight = viewportRight
                 val handleRight = (areaLeft + safeHandleW).coerceAtMost(areaRight)
@@ -859,9 +1197,12 @@ internal class AiCandidateRowModel {
                 out.chipsRight = areaRight
                 out.closeLeft = areaRight
                 out.closeRight = areaRight
-                out.extraCandidateTrailingSpace = if (suggestions.isNotEmpty()) displayedW else 0f
+                // Rule 5: candidates do not move when widening; trailing padding stays that of `open`.
+                out.extraCandidateTrailingSpace = if (suggestions.isNotEmpty()) minOf(displayedW, openW) else 0f
                 out.showShadow = true
                 out.opaqueBackdrop = true
+                out.openWidth = openW
+                out.widestWidth = widestW
             }
             AiRowMode.HIDDEN -> Unit
         }
@@ -876,6 +1217,8 @@ internal class AiCandidateRowModel {
         closeWidthPx: Float,
         freeGapPx: Float,
         animatedOverlayWidthPx: Float? = null,
+        firstCandidateExtentPx: Float = 0f,
+        answersNeededWidthPx: Float = 0f,
     ): AiRowGeometry = computeGeometryInto(
         out = AiRowGeometry(AiRowMode.HIDDEN, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, false, false),
         viewportLeft = viewportLeft,
@@ -885,17 +1228,9 @@ internal class AiCandidateRowModel {
         closeWidthPx = closeWidthPx,
         freeGapPx = freeGapPx,
         animatedOverlayWidthPx = animatedOverlayWidthPx,
+        firstCandidateExtentPx = firstCandidateExtentPx,
+        answersNeededWidthPx = answersNeededWidthPx,
     )
-
-    fun targetOverlayWidth(rowWidth: Float, handleWidthPx: Float): Float {
-        val minW = minHandleWidth(rowWidth, handleWidthPx)
-        val maxW = expandedOverlayWidth(rowWidth, handleWidthPx)
-        return when {
-            draggingHandle -> dragWidthPx.coerceIn(minW, maxW)
-            userShrunk -> minW
-            else -> maxW
-        }
-    }
 
     fun touchOwnerAt(
         x: Float,
@@ -953,6 +1288,7 @@ internal class AiCandidateRowModel {
             }
             AiRowMode.FREE_ROOM -> when {
                 x < geometry.areaLeft -> underlyingCandidateIndexAtX?.let { AiTapResult.CommitCandidate(it) } ?: AiTapResult.None
+                geometry.opaqueBackdrop && x >= geometry.handleLeft && x < geometry.handleRight -> AiTapResult.ToggleHandle
                 x >= geometry.chipsLeft && x <= geometry.chipsRight && aiChipAtX != null -> AiTapResult.CommitAi(aiChipAtX)
                 else -> AiTapResult.None
             }
@@ -976,7 +1312,7 @@ internal class AiCandidateRowModel {
     }
 
     fun isTapProtectedByGraceWindow(nowMs: Long, mode: AiRowMode): Boolean {
-        if (mode != AiRowMode.OVERLAY_EXPANDED) return false
+        if (mode != AiRowMode.OVERLAY_EXPANDED || userWidened || draggingArea) return false
         val appeared = overlayAppearedAtMs ?: return false
         return nowMs - appeared in 0L until GRACE_TAP_WINDOW_MS
     }
@@ -985,6 +1321,7 @@ internal class AiCandidateRowModel {
         /** Fixed soft cool grey (#8B93A1) for still own-word sparkle icons (matches keytao-theme HABIT_SPARKLE_COLOR). */
         const val HABIT_SPARKLE_COLOR_ARGB: Int = 0xFF8B93A1.toInt()
         const val FREE_ROOM_RATIO = 0.30f
+        const val FIRST_CANDIDATE_RESERVE_MAX_RATIO = 0.30f
         const val OVERLAY_WIDTH_RATIO = 0.50f
         const val MIN_HANDLE_WIDTH_DP = 40f
         const val GRACE_TAP_WINDOW_MS = 300L
@@ -1004,6 +1341,30 @@ internal class AiCandidateRowModel {
             val safeRow = rowWidth.coerceAtLeast(0f)
             val minW = minHandleWidth(safeRow, handleWidthPx)
             return maxOf(minW, safeRow * OVERLAY_WIDTH_RATIO).coerceAtMost(safeRow)
+        }
+
+        fun freeRoomOpenWidth(rowWidth: Float, candidatesContentWidth: Float, freeGapPx: Float): Float {
+            val safeRow = rowWidth.coerceAtLeast(0f)
+            return (safeRow - candidatesContentWidth.coerceAtLeast(0f) - freeGapPx.coerceAtLeast(0f)).coerceIn(0f, safeRow)
+        }
+
+        fun firstCandidateReserve(rowWidth: Float, firstCandidateExtentPx: Float): Float {
+            val safeRow = rowWidth.coerceAtLeast(0f)
+            return minOf(firstCandidateExtentPx.coerceAtLeast(0f), safeRow * FIRST_CANDIDATE_RESERVE_MAX_RATIO)
+        }
+
+        fun widestWidth(
+            rowWidth: Float,
+            openWidth: Float,
+            firstCandidateExtentPx: Float,
+            answersNeededWidthPx: Float,
+        ): Float {
+            val safeRow = rowWidth.coerceAtLeast(0f)
+            val safeOpen = openWidth.coerceIn(0f, safeRow)
+            val reserve = firstCandidateReserve(safeRow, firstCandidateExtentPx)
+            val maxByReserve = (safeRow - reserve).coerceAtLeast(0f)
+            val needed = answersNeededWidthPx.coerceAtLeast(0f)
+            return maxOf(safeOpen, minOf(maxByReserve, needed)).coerceAtMost(safeRow)
         }
     }
 }

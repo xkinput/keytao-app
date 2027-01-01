@@ -558,6 +558,474 @@ func testInputHabitsSourceTouchSwapAndForget() {
     expect(model.visibleSuggestions.map(\.text) == ["开会", "见"], "forget replaces visible suggestions immediately")
 }
 
+func testSwipeGrowRules1Through7() {
+    // Rule 1: open, reserve = min(firstCand + gap, 30%), widest = min(row - reserve, answersNeeded), never below open.
+    do {
+        var model = KeyTaoCandidateAiRowModel(delayMs: 0)
+        // Row 400, overlay open = 200. First candidate + gap = 70 (< 30% = 120) -> reserve = 70, maxByReserve = 330.
+        model.setGeometry(
+            rowWidth: 400,
+            candidatesNaturalWidth: 520,
+            firstCandidateExtent: 70,
+            answersNeededWidth: 460
+        )
+        model.onKeyPressed(newCode: "sj", nowMs: 100)
+        model.onSuggestionsArrived(makeSuggestions("时间还没定", count: 4), forCode: "sj", nowMs: 100)
+        var layout = model.currentLayout()
+        expectClose(layout.openWidth, 200, "R1: open width is 50% overlay")
+        expectClose(layout.widestWidth, 330, "R1: widest capped by rowWidth - firstCandidateExtent")
+        expectClose(layout.width, 200, "R1: initial resting width is open")
+
+        // Wide first candidate (160 > 30% = 120) -> reserve capped at 30% (120), maxByReserve = 280.
+        model.setGeometry(
+            rowWidth: 400,
+            candidatesNaturalWidth: 520,
+            firstCandidateExtent: 160,
+            answersNeededWidth: 460
+        )
+        layout = model.currentLayout()
+        expectClose(layout.widestWidth, 280, "R1: reserve caps at 30% of row")
+
+        // Medium answers (260 < 280) -> widest stops at answersNeededWidth (260), no empty extra room.
+        model.setAnswersNeededWidth(260)
+        layout = model.currentLayout()
+        expectClose(layout.widestWidth, 260, "R1: widest stops at room all answers need")
+
+        // Short answers fitting inside open (170 <= 200) -> widest == open, nothing grows.
+        model.setAnswersNeededWidth(170)
+        layout = model.currentLayout()
+        expectClose(layout.widestWidth, 200, "R1: widest == open when all answers fit")
+        expect(model.beginAreaDrag(atX: 350), "R1: beginAreaDrag allowed")
+        let (wShort, sShort) = model.updateAreaDrag(toX: 250)
+        expectClose(wShort, 200, "R1: dragging left does not grow when answers fit")
+        expectClose(sShort, 0, "R1: no scroll when answers fit")
+        let resShort = model.endAreaDrag(velocityX: -500)
+        expect(!resShort.targetWidened && abs(resShort.width - 200) < 0.01, "R1: release stays at open")
+    }
+
+    // Rule 2 & Rule 3: 1:1 left widen then scroll; right scroll back to 0 then narrow to open (never below);
+    // release moved left or scrolled -> widest; moved right at start -> open; fling keeps scroll speed.
+    do {
+        var model = KeyTaoCandidateAiRowModel(delayMs: 0)
+        // row = 400, open = 200, reserve = 80, widest = 320 (room = 120), needed = 460 (maxScroll = 140).
+        model.setGeometry(
+            rowWidth: 400,
+            candidatesNaturalWidth: 520,
+            firstCandidateExtent: 80,
+            answersNeededWidth: 460
+        )
+        model.onKeyPressed(newCode: "sj", nowMs: 100)
+        model.onSuggestionsArrived(makeSuggestions("时间", count: 4), forCode: "sj", nowMs: 100)
+
+        expect(model.beginAreaDrag(atX: 350), "R2: start drag")
+        // Below dragSlop (5 < 6) -> unchanged.
+        let (wSlop, sSlop) = model.updateAreaDrag(toX: 345)
+        expectClose(wSlop, 200, "R2: below dragSlop keeps open")
+        expectClose(sSlop, 0, "R2: below dragSlop keeps scroll 0")
+
+        // Drag left 50pt -> width widens 1:1 to 250, scroll stays 0.
+        let (w1, s1) = model.updateAreaDrag(toX: 300)
+        expectClose(w1, 250, "R2: 1:1 widening before widest")
+        expectClose(s1, 0, "R2: scroll stays 0 while widening")
+        expectClose(model.currentLayout().width, 250, "R2: layout width matches drag")
+
+        // Drag left another 100pt (total 150pt = 120 room + 30 scroll) -> width caps at 320, scroll = 30.
+        let (w2, s2) = model.updateAreaDrag(toX: 200)
+        expectClose(w2, 320, "R2: width caps at widest")
+        expectClose(s2, 30, "R2: overflow goes 1:1 into scroll")
+
+        // Drag right 20pt (total -130pt) -> scroll drops 30 -> 10 first, width stays at widest (320).
+        let (w3, s3) = model.updateAreaDrag(toX: 220)
+        expectClose(w3, 320, "R2: width stays widest while scrolling back")
+        expectClose(s3, 10, "R2: scroll decreases first on rightward drag")
+
+        // Drag right 50pt more (total -80pt) -> scroll reaches 0, width narrows by 40 to 280.
+        let (w4, s4) = model.updateAreaDrag(toX: 270)
+        expectClose(w4, 280, "R2: narrows after scroll hits 0")
+        expectClose(s4, 0, "R2: scroll clamped at 0 while narrowing")
+
+        // Drag far right past start (+60pt) -> clamps at open (200), never below.
+        let (w5, s5) = model.updateAreaDrag(toX: 410)
+        expectClose(w5, 200, "R2: never narrower than open")
+        expectClose(s5, 0, "R2: scroll stays 0")
+        let endRight = model.endAreaDrag(velocityX: 100)
+        expect(!endRight.targetWidened && abs(endRight.width - 200) < 0.01, "R3: release moved right at start -> open")
+        expect(!model.currentLayout().isDraggingArea, "R3: not stuck dragging after release")
+
+        // Release mid-widen after moving left (with fast leftward fling) -> glide to widest + carry fling speed!
+        expect(model.beginAreaDrag(atX: 350), "R3: begin left swipe")
+        _ = model.updateAreaDrag(toX: 270) // delta = -80 -> width = 280 (40 short of widest), scroll = 0
+        let endLeftFling = model.endAreaDrag(velocityX: -1000)
+        expect(endLeftFling.targetWidened, "R3: moved left glides to widest")
+        expectClose(endLeftFling.width, 320, "R3: target width is widest")
+        expect(endLeftFling.flingScrollVelocityX > 800, "R3: leftward fling carries scroll speed (\(endLeftFling.flingScrollVelocityX))")
+        expectClose(model.currentLayout().width, 320, "R3: resting width is widest")
+
+        // Release while scrolled (even after moving right) -> stays at widest!
+        expect(model.beginAreaDrag(atX: 200, currentScrollX: 80, currentDisplayedWidth: 320), "R3: begin scrolled drag")
+        _ = model.updateAreaDrag(toX: 230) // moved right 30 -> scroll 50 > 0
+        let endScrolledRight = model.endAreaDrag(velocityX: 400)
+        expect(endScrolledRight.targetWidened, "R3: scrolled release stays widest even when moving right")
+        expectClose(endScrolledRight.scrollX, 50, "R3: scroll preserved")
+        expect(endScrolledRight.flingScrollVelocityX < -300, "R3: rightward fling while scrolled coasts toward 0")
+
+        // Now drag right from scroll 20 by 60 -> hits scroll 0 and narrows -> release goes to open!
+        expect(model.beginAreaDrag(atX: 200, currentScrollX: 20, currentDisplayedWidth: 320), "R3: begin narrow drag")
+        let (wn, sn) = model.updateAreaDrag(toX: 260) // delta = +60 -> scroll 0, width 280
+        expectClose(wn, 280, "R3: narrowed to 280")
+        expectClose(sn, 0, "R3: scroll reached 0")
+        let endNarrow = model.endAreaDrag(velocityX: 200)
+        expect(!endNarrow.targetWidened && abs(endNarrow.width - 200) < 0.01, "R3: moved right at scroll 0 -> open")
+        expectClose(endNarrow.flingScrollVelocityX, 0, "R3: narrowing to open has no scroll fling")
+    }
+
+    // Rule 4: Back to open on next key, other code, commit, tap on ✦, candidate scroll, row hidden;
+    // refresh with same answers keeps width; new answers under finger follow interaction lock.
+    do {
+        var model = KeyTaoCandidateAiRowModel(delayMs: 0)
+        model.setGeometry(rowWidth: 400, candidatesNaturalWidth: 520, firstCandidateExtent: 80, answersNeededWidth: 440)
+        let batchA = makeSuggestions("时间A", count: 4)
+        model.onKeyPressed(newCode: "sj", nowMs: 100)
+        model.onSuggestionsArrived(batchA, forCode: "sj", nowMs: 100)
+
+        func widenNow() {
+            _ = model.beginAreaDrag(atX: 350)
+            _ = model.updateAreaDrag(toX: 200)
+            _ = model.endAreaDrag(velocityX: 0)
+            expect(model.currentLayout().isWidened, "helper: must be widened")
+        }
+
+        // Refresh with SAME answers (both via syncEngineState and direct onSuggestionsArrived) keeps width and scroll!
+        widenNow()
+        let scrollBeforeRefresh = model.areaScrollX
+        model.syncEngineState(composing: true, code: "sj", postCommit: false, suggestions: batchA, loading: false, nowMs: 150)
+        expect(model.currentLayout().isWidened && abs(model.currentLayout().width - 320) < 0.01, "R4: same-answers sync keeps width")
+        expectClose(model.areaScrollX, scrollBeforeRefresh, "R4: same-answers sync keeps scroll")
+        model.onSuggestionsArrived(batchA, forCode: "sj", nowMs: 160)
+        expect(model.currentLayout().isWidened && abs(model.currentLayout().width - 320) < 0.01, "R4: same-answers arrival keeps width")
+        expectClose(model.areaScrollX, scrollBeforeRefresh, "R4: same-answers arrival keeps scroll")
+
+        // New answers under finger -> interaction lock defers swap & keeps width until finger lifts.
+        model.beginSuggestionInteraction()
+        let batchB = makeSuggestions("时间B", count: 4)
+        model.syncEngineState(composing: true, code: "sj", postCommit: false, suggestions: batchB, loading: false, nowMs: 180)
+        expect(model.visibleSuggestions == batchA && model.currentLayout().isWidened, "R4: interaction lock holds answers and width")
+        model.endSuggestionInteraction(nowMs: 200)
+        expect(model.visibleSuggestions == batchB && !model.currentLayout().isWidened, "R4: after finger lifts, new answers reset to open")
+
+        // Tap on ✦ while widened in overlay -> shrinks straight to collapsed ✦; next tap opens to open (50%)!
+        widenNow()
+        expect(model.toggleHandle(), "R4: tap sparkle while widened in overlay")
+        expect(model.currentLayout().isCollapsed && abs(model.currentLayout().width - 40) < 0.01, "R4: overlay tap sparkle shrinks straight to collapsed")
+        expect(model.toggleHandle(), "R4: second tap opens")
+        expect(!model.currentLayout().isCollapsed && !model.currentLayout().isWidened && abs(model.currentLayout().width - 200) < 0.01,
+               "R4: next tap opens to open (50%), forgetting widened")
+
+        // Candidates scrolled while widened in overlay -> shrinks to ✦ and forgets widened.
+        widenNow()
+        expect(model.onCandidateScrollStarted(), "R4: candidate scroll shrinks widened overlay")
+        expect(model.currentLayout().isCollapsed && !model.userWidened, "R4: candidate scroll collapses and clears widened")
+        _ = model.toggleHandle()
+        expectClose(model.currentLayout().width, 200, "R4: reopened at open")
+
+        // Next key -> clears widened.
+        widenNow()
+        model.onKeyPressed(newCode: "sjd", nowMs: 300)
+        expect(!model.userWidened && model.areaScrollX == 0, "R4: next key clears widened")
+        model.onSuggestionsArrived(makeSuggestions("时间到", count: 4), forCode: "sjd", nowMs: 300)
+        expectClose(model.currentLayout().width, 200, "R4: new key arrives at open")
+
+        // Other code via syncEngineState -> clears widened.
+        widenNow()
+        model.syncEngineState(composing: true, code: "nh", postCommit: false, suggestions: makeSuggestions("你好", count: 4), loading: false, nowMs: 400)
+        expect(!model.currentLayout().isWidened && abs(model.currentLayout().width - 200) < 0.01, "R4: other code resets to open")
+
+        // Row hidden -> clears widened.
+        widenNow()
+        model.onRowHidden()
+        expect(!model.currentLayout().isWidened && abs(model.currentLayout().width - 200) < 0.01, "R4: row hidden resets to open")
+
+        // Commit -> clears widened.
+        widenNow()
+        model.showAfterCommit(suggestions: makeSuggestions("继续", count: 3), nowMs: 500)
+        expect(!model.userWidened && model.currentLayout().placement == .afterCommit, "R4/R7: commit resets widened and afterCommit fills row")
+        expectClose(model.currentLayout().width, 400, "R7: afterCommit unchanged")
+        expect(!model.beginAreaDrag(atX: 250), "R7: area drag does not activate in afterCommit")
+    }
+
+    // Rule 5: Free room widened gets overlay panel look (showsSoftEdge) & trailing padding stays that of open.
+    do {
+        var model = KeyTaoCandidateAiRowModel(delayMs: 0)
+        // Free room: row 400, 2 candidates taking 180 (firstCand = 80), free = 220 (> 30% = 120).
+        // widest = min(400 - 80, 420) = 320.
+        model.setGeometry(rowWidth: 400, candidatesNaturalWidth: 180, firstCandidateExtent: 80, answersNeededWidth: 420)
+        model.onKeyPressed(newCode: "sj", nowMs: 100)
+        model.onSuggestionsArrived(makeSuggestions("时间", count: 4), forCode: "sj", nowMs: 100)
+        let openFree = model.currentLayout()
+        expect(openFree.placement == .freeRoom && !openFree.showsSoftEdge && openFree.extraCandidateTrailingPadding == 0,
+               "R5: freeRoom at open has no soft edge and 0 trailing padding")
+        expectClose(openFree.width, 220, "R5: freeRoom open width = 220")
+        expectClose(openFree.widestWidth, 320, "R5: freeRoom widest = 320")
+
+        // Widen into candidate 2!
+        expect(model.beginAreaDrag(atX: 350), "R5: begin drag in freeRoom")
+        _ = model.updateAreaDrag(toX: 300) // +50 -> width 270 > 220
+        let midFree = model.currentLayout()
+        expect(midFree.placement == .freeRoom && midFree.showsSoftEdge && midFree.extraCandidateTrailingPadding == 0,
+               "R5: widened freeRoom shows overlay soft edge/backdrop and keeps 0 trailing padding")
+        _ = model.endAreaDrag(velocityX: 0)
+        let wideFree = model.currentLayout()
+        expectClose(wideFree.width, 320, "R5: freeRoom settled at widest")
+        expect(wideFree.showsSoftEdge && wideFree.extraCandidateTrailingPadding == 0, "R5: freeRoom widest panel look + 0 trailing padding")
+
+        // Tap on ✦ while widened in freeRoom -> returns to open (NOT collapsed)!
+        expect(model.toggleHandle(), "R4: tap sparkle while widened in freeRoom")
+        let backOpenFree = model.currentLayout()
+        expect(!backOpenFree.isCollapsed && !backOpenFree.isWidened && !backOpenFree.showsSoftEdge,
+               "R4/R5: freeRoom tap sparkle returns to open without soft edge")
+        expectClose(backOpenFree.width, 220, "R4: freeRoom returned to open width")
+
+        // Overlay widened: extraCandidateTrailingPadding stays that of open (200), NOT widest (320)!
+        model.setGeometry(rowWidth: 400, candidatesNaturalWidth: 520, firstCandidateExtent: 80, answersNeededWidth: 420)
+        _ = model.beginAreaDrag(atX: 350)
+        _ = model.updateAreaDrag(toX: 250)
+        _ = model.endAreaDrag(velocityX: 0)
+        let wideOverlay = model.currentLayout()
+        expectClose(wideOverlay.width, 320, "R5: overlay at widest")
+        expectClose(wideOverlay.extraCandidateTrailingPadding, 200, "R5: overlay trailing padding stays open width so candidates do not move")
+    }
+
+    // Rule 6: Widened part belongs to AI (chips / ✦); left of it belongs to candidates; 300ms grace stays as is.
+    do {
+        var model = KeyTaoCandidateAiRowModel(delayMs: 0)
+        model.setGeometry(rowWidth: 400, candidatesNaturalWidth: 520, firstCandidateExtent: 80, answersNeededWidth: 440)
+        let slots = [
+            KeyTaoCandidateSlot(index: 0, minX: 0, maxX: 74),
+            KeyTaoCandidateSlot(index: 1, minX: 80, maxX: 160),
+            KeyTaoCandidateSlot(index: 2, minX: 166, maxX: 250),
+        ]
+        model.onKeyPressed(newCode: "sj", nowMs: 1000)
+        model.onSuggestionsArrived(makeSuggestions("时间", count: 4), forCode: "sj", nowMs: 1000)
+
+        // Before widening, 300ms grace still protects underlying candidate 2 at x=220.
+        let graceTap = model.resolveTap(atX: 220, touchDownTimeMs: 1100, candidates: slots, tappedSuggestionIndex: 0)
+        expect(graceTap == .candidate(2), "R6: 300ms protection stays intact before widening")
+
+        // Widen to 320 (aiLeftX = 80). Now x in [80, 200) is the widened part!
+        _ = model.beginAreaDrag(atX: 350)
+        _ = model.updateAreaDrag(toX: 200)
+        _ = model.endAreaDrag(velocityX: 0)
+        // Tap at x=95 (handle in widened part) -> toggleHandle; x=140 (chip in widened part) -> suggestion; x=40 (left of AI) -> candidate 0!
+        expect(model.resolveTap(atX: 95, touchDownTimeMs: 1150, candidates: slots, tappedHandle: true) == .toggleHandle,
+               "R6: widened sparkle belongs to AI")
+        expect(model.resolveTap(atX: 140, touchDownTimeMs: 1150, candidates: slots, tappedSuggestionIndex: 0) == .suggestion(0),
+               "R6: widened chip belongs to AI")
+        expect(model.resolveTap(atX: 40, touchDownTimeMs: 1150, candidates: slots, tappedSuggestionIndex: 0) == .candidate(0),
+               "R6: left of widened area belongs to first candidate")
+    }
+
+    // Rule 7: Waiting ✦ without answers cannot be widened.
+    do {
+        var model = KeyTaoCandidateAiRowModel(delayMs: 0)
+        model.setGeometry(rowWidth: 400, candidatesNaturalWidth: 520, firstCandidateExtent: 80, answersNeededWidth: 0)
+        model.onKeyPressed(newCode: "sj", nowMs: 100)
+        model.setLoading(true)
+        expect(!model.beginAreaDrag(atX: 380), "R7: waiting sparkle without answers rejects area drag")
+        expectClose(model.currentLayout().width, 40, "R7: waiting sparkle width unchanged")
+    }
+}
+
+func testSwipeGrowRandom10000Sequences() {
+    var rng = SeededRng(state: 0x2027_0101_0359)
+    let rowWidths: [CGFloat] = [320, 360, 390, 411, 430]
+    let codes = ["s", "sj", "sjd", "nh", "zg", "wm"]
+
+    for seq in 0..<10_000 {
+        var model = KeyTaoCandidateAiRowModel(delayMs: 0)
+        var nowMs: Int64 = 1000
+        let rowWidth = rowWidths[rng.int(in: 0..<rowWidths.count)]
+        var firstCandExtent: CGFloat = 0
+        var candNatWidth: CGFloat = 0
+        var answersNeeded: CGFloat = 0
+        var code = codes[rng.int(in: 0..<codes.count)]
+
+        func setupTyping(composing: Bool) {
+            if !composing {
+                model.endComposition()
+                firstCandExtent = 0
+                candNatWidth = 0
+                return
+            }
+            let candCount = rng.int(in: 1..<10)
+            let c0 = rng.cgFloat(in: 42...110)
+            let gap: CGFloat = 6
+            firstCandExtent = c0 + gap
+            candNatWidth = firstCandExtent + CGFloat(candCount - 1) * rng.cgFloat(in: 42...72)
+            answersNeeded = rng.cgFloat(in: 100...620)
+            model.setGeometry(
+                rowWidth: rowWidth,
+                candidatesNaturalWidth: candNatWidth,
+                hasCandidateRow: true,
+                firstCandidateExtent: firstCandExtent,
+                answersNeededWidth: answersNeeded
+            )
+            model.onKeyPressed(newCode: code, nowMs: nowMs)
+            if rng.int(in: 0..<5) != 0 {
+                let count = rng.int(in: 1..<6)
+                model.onSuggestionsArrived(makeSuggestions(code, count: count), forCode: code, nowMs: nowMs)
+            } else {
+                model.setLoading(true)
+            }
+        }
+
+        setupTyping(composing: true)
+
+        for step in 0..<12 {
+            nowMs += Int64(rng.int(in: 15..<200))
+            let op = rng.int(in: 0..<10)
+            switch op {
+            case 0, 1, 2: // Full area swipe gesture (down -> move(s) -> up/cancel)
+                let startX = rng.cgFloat(in: (rowWidth * 0.3)...rowWidth)
+                if model.beginAreaDrag(atX: startX) {
+                    let moves = rng.int(in: 1..<5)
+                    for _ in 0..<moves {
+                        _ = model.updateAreaDrag(toX: rng.cgFloat(in: -80...(rowWidth + 80)))
+                        let mid = model.currentLayout()
+                        expect(mid.width >= mid.collapsedWidth - 0.01 && mid.width <= mid.widestWidth + 0.01,
+                               "seq \(seq) step \(step): mid-drag width out of bounds [\(mid.collapsedWidth), \(mid.widestWidth)]: \(mid.width)")
+                    }
+                    if rng.int(in: 0..<8) == 0 {
+                        model.cancelAreaDrag()
+                    } else {
+                        _ = model.endAreaDrag(velocityX: rng.cgFloat(in: -1400...1400))
+                    }
+                    expect(!model.isDraggingArea, "seq \(seq) step \(step): stuck in isDraggingArea after release")
+                }
+            case 3: // Handle drag
+                let startX = rng.cgFloat(in: (rowWidth * 0.3)...rowWidth)
+                if model.beginHandleDrag(atX: startX) {
+                    model.updateHandleDrag(toX: rng.cgFloat(in: 0...rowWidth))
+                    _ = model.endHandleDrag(velocityX: rng.cgFloat(in: -900...900))
+                    expect(!model.isDraggingHandle, "seq \(seq) step \(step): stuck in isDraggingHandle after release")
+                }
+            case 4: // Tap ✦
+                _ = model.toggleHandle()
+            case 5: // Candidate scroll
+                _ = model.onCandidateScrollStarted()
+            case 6: // New key / code
+                code = codes[rng.int(in: 0..<codes.count)]
+                setupTyping(composing: true)
+            case 7: // Refresh same or new answers
+                let same = rng.int(in: 0..<2) == 0
+                let items = same && !model.visibleSuggestions.isEmpty
+                    ? model.visibleSuggestions
+                    : makeSuggestions(code + "x", count: rng.int(in: 1..<5))
+                if !same {
+                    answersNeeded = rng.cgFloat(in: 100...620)
+                    model.setAnswersNeededWidth(answersNeeded)
+                }
+                model.syncEngineState(composing: true, code: code, postCommit: false, suggestions: items, loading: false, nowMs: nowMs)
+            case 8: // Row hidden or commit
+                if rng.int(in: 0..<2) == 0 {
+                    model.onRowHidden()
+                } else {
+                    model.showAfterCommit(suggestions: makeSuggestions("后", count: 3), nowMs: nowMs)
+                }
+            default: // Begin/end interaction
+                if model.isInteractingWithSuggestions {
+                    model.endSuggestionInteraction(nowMs: nowMs)
+                } else {
+                    model.beginSuggestionInteraction()
+                }
+            }
+
+            let layout = model.currentLayout()
+            if layout.isVisible {
+                expect(layout.width >= layout.collapsedWidth - 0.01 && layout.width <= layout.widestWidth + 0.01,
+                       "seq \(seq) step \(step): width \(layout.width) outside [\(layout.collapsedWidth), \(layout.widestWidth)]")
+                if layout.placement == .overlay || layout.placement == .freeRoom {
+                    let reserve = min(firstCandExtent, rowWidth * KeyTaoCandidateAiRowModel.firstCandidateReserveMaxRatio)
+                    let aiLeftX = rowWidth - layout.width
+                    // First candidate (up to 30% reserve) must never be covered when open <= rowWidth - reserve.
+                    if layout.openWidth <= rowWidth - reserve + 0.01 {
+                        expect(aiLeftX >= reserve - 0.05,
+                               "seq \(seq) step \(step): first candidate covered! aiLeftX=\(aiLeftX) < reserve=\(reserve) (row=\(rowWidth), w=\(layout.width), open=\(layout.openWidth), widest=\(layout.widestWidth))")
+                    }
+                }
+            }
+            expect(!model.isDraggingArea && !model.isDraggingHandle,
+                   "seq \(seq) step \(step): never stuck dragging at step boundary")
+        }
+    }
+}
+
+func testSwipeGrowReviewFindingsMF5AndSmall7() {
+    // MF5: Re-anchoring at a clamp edge must not snap the opposite direction on release.
+    do {
+        var model = KeyTaoCandidateAiRowModel(delayMs: 0)
+        // row = 400, open = 200, reserve = 80, widest = 320 (room = 120), needed = 460 (maxScroll = 140).
+        model.setGeometry(
+            rowWidth: 400,
+            candidatesNaturalWidth: 520,
+            firstCandidateExtent: 80,
+            answersNeededWidth: 460
+        )
+        model.onKeyPressed(newCode: "sj", nowMs: 100)
+        model.onSuggestionsArrived(makeSuggestions("时间", count: 4), forCode: "sj", nowMs: 100)
+
+        // Case A: Start at open, drag right +40 (clamped & re-anchored), then drag left -35 -> visibly widened to 235 -> must widen!
+        expect(model.beginAreaDrag(atX: 300), "MF5-A: begin drag")
+        _ = model.updateAreaDrag(toX: 340) // clamped at open, re-anchored at 340
+        let (midW, midS) = model.updateAreaDrag(toX: 305) // moved left -35 from anchor, still +5 right of startX
+        expectClose(midW, 235, "MF5-A: widened 35pt from anchor")
+        expectClose(midS, 0, "MF5-A: scroll stays 0")
+        _ = model.updateAreaDrag(toX: 307) // the finger trembles while it lifts
+        let resA = model.endAreaDrag(velocityX: 0)
+        expect(resA.targetWidened && abs(resA.width - 320) < 0.01,
+               "MF5-A: release after leftward movement from clamp must glide to widest (got widened=\(resA.targetWidened), w=\(resA.width))")
+
+        // Case B: Start at widest with scroll 100, drag left past maxScroll (clamped & re-anchored),
+        // then drag right back to scroll 0 and width 280 while still left of startX -> must close to open!
+        expect(model.beginAreaDrag(atX: 350, currentScrollX: 100, currentDisplayedWidth: 320), "MF5-B: begin drag")
+        _ = model.updateAreaDrag(toX: 150) // -200 left: past maxScroll (140), clamped & re-anchored at 150
+        let (midWB, midSB) = model.updateAreaDrag(toX: 330) // +180 right from anchor (140 scroll + 40 narrow -> width 280), still -20 left of startX!
+        expectClose(midWB, 280, "MF5-B: narrowed to 280")
+        expectClose(midSB, 0, "MF5-B: scroll back to 0")
+        let resB = model.endAreaDrag(velocityX: 0)
+        expect(!resB.targetWidened && abs(resB.width - 200) < 0.01,
+               "MF5-B: release after rightward movement from maxScroll clamp must glide to open (got widened=\(resB.targetWidened), w=\(resB.width))")
+    }
+
+    // Small 7: 300ms grace window rejects area/handle drag, and freeRoom handle never collapses to 40pt.
+    do {
+        var model = KeyTaoCandidateAiRowModel(delayMs: 0)
+        model.setGeometry(rowWidth: 400, candidatesNaturalWidth: 520, firstCandidateExtent: 80, answersNeededWidth: 460)
+        model.onKeyPressed(newCode: "sj", nowMs: 1000)
+        model.onSuggestionsArrived(makeSuggestions("时间", count: 4), forCode: "sj", nowMs: 1000)
+        expect(model.isInGraceWindow(nowMs: 1150), "S7: overlay is in 300ms grace window")
+        expect(!model.beginAreaDrag(atX: 320, nowMs: 1150), "S7: area drag rejected during 300ms grace window")
+        expect(!model.beginHandleDrag(atX: 210, nowMs: 1150), "S7: handle drag rejected during 300ms grace window")
+        expect(!model.isInGraceWindow(nowMs: 1300), "S7: grace window ends at 300ms")
+        expect(model.beginAreaDrag(atX: 320, nowMs: 1300), "S7: area drag allowed after 300ms")
+        model.cancelAreaDrag()
+
+        // Free room: unwidened handle cannot collapse to 40pt; widened handle clamps to [open, widest].
+        model.setGeometry(rowWidth: 400, candidatesNaturalWidth: 180, firstCandidateExtent: 80, answersNeededWidth: 420)
+        expect(!model.toggleHandle(), "S7: unwidened freeRoom toggleHandle returns false")
+        expect(!model.currentLayout().isCollapsed, "S7: unwidened freeRoom never collapses")
+        expect(!model.beginHandleDrag(atX: 190), "S7: unwidened freeRoom rejects handle drag")
+        expect(model.beginAreaDrag(atX: 350), "S7: widen freeRoom")
+        _ = model.updateAreaDrag(toX: 250)
+        _ = model.endAreaDrag(velocityX: 0)
+        expect(model.currentLayout().isWidened, "S7: freeRoom widened")
+        expect(model.beginHandleDrag(atX: 90), "S7: widened freeRoom allows handle drag")
+        model.updateHandleDrag(toX: 380) // far right -> clamps at open (220), never collapsed (40)!
+        expectClose(model.currentLayout().width, 220, "S7: freeRoom handle drag clamps at open, never collapses")
+        expect(model.endHandleDrag(velocityX: 600), "S7: freeRoom handle flick right stays open")
+        expect(!model.currentLayout().isCollapsed && !model.currentLayout().isWidened, "S7: freeRoom returns to open, not collapsed")
+    }
+}
+
 testFreeRoomPlacement()
 testOverlayPlacementAndScrollReachability()
 testShrinkPersistsUntilCompositionEnds()
@@ -567,6 +1035,9 @@ testDelayStaleAndFingerLock()
 testLoadingWaitingAndAfterCommitAndHeightInvariance()
 testInputHabitsSourceTouchSwapAndForget()
 testSeededRandomWalks()
+testSwipeGrowRules1Through7()
+testSwipeGrowRandom10000Sequences()
+testSwipeGrowReviewFindingsMF5AndSmall7()
 
 if failures == 0 {
     print("CandidateAiRowTests passed (including 250 seeded random walks)")

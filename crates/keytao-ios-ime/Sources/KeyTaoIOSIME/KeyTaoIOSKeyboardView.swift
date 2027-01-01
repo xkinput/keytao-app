@@ -1,7 +1,7 @@
 import CoreText
 import UIKit
 
-private final class WeakDisplayLinkProxy: NSObject {
+final class WeakDisplayLinkProxy: NSObject {
     private let handler: (CADisplayLink) -> Void
     init(_ handler: @escaping (CADisplayLink) -> Void) { self.handler = handler }
     @objc func tick(_ link: CADisplayLink) { handler(link) }
@@ -1400,6 +1400,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     var nextCandidatePageButtonFrameForTesting: CGRect? {
         toolbarRects.first(where: { $0.action.command.type == KeyTaoCommandType.nextCandidatePage })?.drawingRect
     }
+    var firstInlineCandidateFrameForTesting: CGRect? { inlineCandidateRects.first?.drawingRect }
     var lastInlineCandidateFrameForTesting: CGRect? { inlineCandidateRects.last?.drawingRect }
     var candidateContentWidthForTesting: CGFloat { candidateContentWidth }
     var candidateViewportWidthForTesting: CGFloat { candidateViewportWidth }
@@ -1407,6 +1408,7 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     func scrollInlineCandidatesForTesting(to offset: CGFloat) {
         let collapsed = aiRowModel.onCandidateScrollStarted()
+        if collapsed { candidateAiBar.resetScrollToStart() }
         let prevScrollX = candidateScrollX
         candidateScrollX = KeyTaoInlineCandidateBarLayout.offset(
             offset,
@@ -1433,6 +1435,19 @@ final class KeyTaoIOSKeyboardView: UIView {
         _ = aiRowModel.endHandleDrag(velocityX: velocityX)
         animateNextAiBarTransition = false
         refreshInlineCandidateBarForScrollOrDrag(aiStateChanged: true)
+    }
+
+    func beginAiAreaDragForTesting(atX x: CGFloat) {
+        candidateAiBar.simulateAreaDragBeganForTesting(atX: x)
+    }
+
+    func dragAiAreaForTesting(toX x: CGFloat) {
+        candidateAiBar.simulateAreaDragChangedForTesting(toX: x)
+    }
+
+    @discardableResult
+    func endAiAreaDragForTesting(velocityX: CGFloat = 0) -> KeyTaoCandidateAiAreaDragResult? {
+        candidateAiBar.simulateAreaDragEndedForTesting(velocityX: velocityX)
     }
 
     func resetPerfCountersForTesting() {
@@ -3292,6 +3307,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                 contentWidth: candidateContentWidth, viewportWidth: candidateViewportWidth)
             if offset != candidateScrollX {
                 if aiRowModel.onCandidateScrollStarted() {
+                    candidateAiBar.resetScrollToStart()
                     animateNextAiBarTransition = true
                 }
                 candidateScrollX = offset
@@ -3632,6 +3648,9 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func handleTouchBegan(identifier: ObjectIdentifier, point: CGPoint, timestamp: TimeInterval) {
+        if aiRowModel.isDraggingArea || aiRowModel.isDraggingHandle {
+            candidateAiBar.cancelActiveInteractions()
+        }
         beginTouch(identifier: identifier, point: point, timestamp: timestamp)
         if let keyTouch = activeTouches[identifier] {
             invalidateKeyTouchFeedback(keyTouch)
@@ -3873,6 +3892,50 @@ final class KeyTaoIOSKeyboardView: UIView {
             self.aiRowModel.cancelHandleDrag()
             self.animateNextAiBarTransition = true
             self.refreshInlineCandidateBarForScrollOrDrag(aiStateChanged: true)
+        }
+        candidateAiBar.onAreaDragBegan = { [weak self] x, scrollX in
+            guard let self else { return }
+            let displayedW = self.candidateAiBar.displayedPanelWidth
+            self.candidateAiBar.layer.removeAllAnimations()
+            _ = self.aiRowModel.beginAreaDrag(
+                atX: x,
+                currentScrollX: scrollX,
+                currentDisplayedWidth: displayedW
+            )
+        }
+        candidateAiBar.onAreaDragChanged = { [weak self] x in
+            guard let self else { return 0 }
+            let prevLayout = self.aiRowModel.currentLayout()
+            let (nextWidth, scrollX) = self.aiRowModel.updateAreaDrag(toX: x)
+            let nextLayout = self.aiRowModel.currentLayout()
+            if abs(nextWidth - prevLayout.width) > 0.1 || nextLayout.showsSoftEdge != prevLayout.showsSoftEdge {
+                self.animateNextAiBarTransition = false
+                self.updateAiBarForAreaDragWidthChange(nextLayout)
+            }
+            return scrollX
+        }
+        candidateAiBar.onAreaDragEnded = { [weak self] velocityX in
+            guard let self else {
+                return KeyTaoCandidateAiAreaDragResult(
+                    width: 0, scrollX: 0, moved: false, targetWidened: false, flingScrollVelocityX: 0
+                )
+            }
+            let result = self.aiRowModel.endAreaDrag(velocityX: velocityX)
+            self.animateNextAiBarTransition = result.moved
+            self.refreshInlineCandidateBarForScrollOrDrag(aiStateChanged: result.moved)
+            return result
+        }
+        candidateAiBar.onAreaDragCancelled = { [weak self] in
+            guard let self else { return }
+            self.aiRowModel.cancelAreaDrag()
+            self.animateNextAiBarTransition = true
+            self.refreshInlineCandidateBarForScrollOrDrag(aiStateChanged: true)
+        }
+        candidateAiBar.onScrollOffsetChanged = { [weak self] offsetX in
+            self?.aiRowModel.setAreaScrollX(offsetX)
+        }
+        candidateAiBar.shouldPassThroughTouch = { [weak self] nowMs in
+            self?.aiRowModel.isInGraceWindow(nowMs: nowMs) ?? false
         }
         addSubview(candidateAiBar)
         feedbackOverlayView.owner = self
@@ -4351,6 +4414,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                 candidateLongPressWorkItem?.cancel()
                 candidateLongPressWorkItem = nil
                 if aiRowModel.onCandidateScrollStarted() {
+                    candidateAiBar.resetScrollToStart()
                     animateNextAiBarTransition = true
                     aiCollapsedNow = true
                 }
@@ -5536,6 +5600,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         handwritingDownloadButtonTouchIdentifier = nil
         handwritingPointerIDs.removeAll()
         candidateGestureTouchIdentifier = nil
+        candidateAiBar.cancelActiveInteractions()
         keyboardScrollTouchIdentifier = nil
         expandedScrollWasAnimatingAtDown = false
         keyboardScrollWasAnimatingAtDown = false
@@ -11202,10 +11267,12 @@ final class KeyTaoIOSKeyboardView: UIView {
         if twoLine != nil, metrics.preeditWidth > 0 {
             occupiedWidth = max(occupiedWidth, min(layout.viewport.width * 0.65, metrics.preeditWidth))
         }
+        let firstCandidateExtent: CGFloat = metrics.widths.first.map { $0 + panelGap } ?? 0
         aiRowModel.setGeometry(
             rowWidth: layout.viewport.width,
             candidatesNaturalWidth: occupiedWidth,
-            hasCandidateRow: allowsCloudBar
+            hasCandidateRow: allowsCloudBar,
+            firstCandidateExtent: firstCandidateExtent
         )
         let aiLayout = aiRowModel.currentLayout()
 
@@ -11240,6 +11307,31 @@ final class KeyTaoIOSKeyboardView: UIView {
         layoutCandidateAiBar(frameOnly: frameOnlyAiBar)
     }
 
+    private func updateAiBarForAreaDragWidthChange(_ aiLayout: KeyTaoCandidateAiRowLayout) {
+        if hasInlineBarPreedit, !inlineCandidateViewport.isEmpty {
+            let prevPreeditRect = inlinePreeditRect
+            let twoLine = twoLineCandidateBarLayout()
+            let aiBadgeReserve: CGFloat = aiPanelLoading ? 28 : 0
+            let preeditLeft = inlineCandidateViewport.minX
+            let aiRightLimit = (aiLayout.isVisible && (aiLayout.placement == .overlay || aiLayout.placement == .freeRoom))
+                ? (inlineCandidateViewport.maxX - aiLayout.width - 4)
+                : (inlineCandidateViewport.maxX - aiBadgeReserve)
+            let preeditRight = max(preeditLeft, min(inlineCandidateViewport.maxX - aiBadgeReserve, aiRightLimit))
+            inlinePreeditRect = CGRect(
+                x: preeditLeft,
+                y: twoLine.preeditTop,
+                width: max(0, preeditRight - preeditLeft),
+                height: twoLine.preeditHeight
+            )
+            if inlinePreeditRect != prevPreeditRect
+                && (inlinePreeditRect.width < inlineCandidateMetricsCache.preeditWidth
+                    || prevPreeditRect.width < inlineCandidateMetricsCache.preeditWidth) {
+                setNeedsDisplay(candidateBarDrawingBounds)
+            }
+        }
+        layoutCandidateAiBar(frameOnly: true)
+    }
+
     private func layoutCandidateAiBar(frameOnly: Bool = false) {
         let aiLayout = aiRowModel.currentLayout()
         let isWaiting = aiRowModel.visibleSuggestions.isEmpty
@@ -11249,6 +11341,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             candidateAiBar.isHidden = true
             candidateAiBar.isUserInteractionEnabled = false
             candidateAiBar.releaseHiddenResources()
+            aiRowModel.onRowHidden()
             // A hidden row cannot be held by a finger; otherwise its old list would come back.
             if aiRowModel.isInteractingWithSuggestions {
                 aiRowModel.endSuggestionInteraction(nowMs: Int64(ProcessInfo.processInfo.systemUptime * 1000.0))
@@ -11279,10 +11372,10 @@ final class KeyTaoIOSKeyboardView: UIView {
         candidateAiBar.isUserInteractionEnabled = !isWaiting
         candidateAiBar.accessibilityElementsHidden = isWaiting
         if frameOnly && !wasHidden {
-            candidateAiBar.updateLayoutFrameOnly(aiLayout)
             if candidateAiBar.frame != targetFrame {
                 candidateAiBar.frame = targetFrame
             }
+            candidateAiBar.updateLayoutFrameOnly(aiLayout, scrollX: aiRowModel.areaScrollX)
             return
         }
         let freeRoomOffset: CGFloat = if aiLayout.placement == .freeRoom, hasInlineBarPreedit {
@@ -11300,9 +11393,15 @@ final class KeyTaoIOSKeyboardView: UIView {
             freeRoomCenterYOffset: freeRoomOffset,
             hasBackdrop: hasBackdrop
         )
+        candidateAiBar.syncTypingScrollOffset(aiRowModel.areaScrollX)
+        let neededW = candidateAiBar.answersNeededWidth(handleWidth: KeyTaoCandidateAiRowModel.minHandleWidth)
+        if abs(neededW - aiRowModel.answersNeededWidth) > 0.25 {
+            aiRowModel.setAnswersNeededWidth(neededW)
+        }
         candidateAiBar.setSparkleLoadingPhase(aiLayout.shouldPulseSparkle ? aiSparklePhase() : nil)
         let shouldAnimate = animateNextAiBarTransition
             && !aiLayout.isDraggingHandle
+            && !aiLayout.isDraggingArea
             && !UIAccessibility.isReduceMotionEnabled
             && window != nil
         animateNextAiBarTransition = false
@@ -11391,6 +11490,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
         case .toggleHandle:
             if aiRowModel.toggleHandle() {
+                candidateAiBar.resetScrollToStart()
                 performSelectionFeedback(playSound: false)
                 animateNextAiBarTransition = true
                 invalidateLayoutAndDisplay()

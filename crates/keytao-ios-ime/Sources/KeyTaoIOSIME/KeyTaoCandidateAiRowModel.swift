@@ -53,7 +53,10 @@ public struct KeyTaoCandidateAiRowLayout: Equatable {
     public let isDraggingHandle: Bool
     public let width: CGFloat
     public let openWidth: CGFloat
+    public let widestWidth: CGFloat
     public let collapsedWidth: CGFloat
+    public let isDraggingArea: Bool
+    public let isWidened: Bool
     public let showsSoftEdge: Bool
     public let showsCloseButton: Bool
     public let showsChips: Bool
@@ -77,7 +80,10 @@ public struct KeyTaoCandidateAiRowLayout: Equatable {
         isDraggingHandle: Bool,
         width: CGFloat,
         openWidth: CGFloat,
+        widestWidth: CGFloat? = nil,
         collapsedWidth: CGFloat,
+        isDraggingArea: Bool = false,
+        isWidened: Bool = false,
         showsSoftEdge: Bool,
         showsCloseButton: Bool,
         showsChips: Bool,
@@ -92,7 +98,10 @@ public struct KeyTaoCandidateAiRowLayout: Equatable {
         self.isDraggingHandle = isDraggingHandle
         self.width = width
         self.openWidth = openWidth
+        self.widestWidth = widestWidth ?? openWidth
         self.collapsedWidth = collapsedWidth
+        self.isDraggingArea = isDraggingArea
+        self.isWidened = isWidened
         self.showsSoftEdge = showsSoftEdge
         self.showsCloseButton = showsCloseButton
         self.showsChips = showsChips
@@ -109,7 +118,10 @@ public struct KeyTaoCandidateAiRowLayout: Equatable {
         isDraggingHandle: false,
         width: 0,
         openWidth: 0,
+        widestWidth: 0,
         collapsedWidth: 0,
+        isDraggingArea: false,
+        isWidened: false,
         showsSoftEdge: false,
         showsCloseButton: false,
         showsChips: false,
@@ -126,6 +138,28 @@ public enum KeyTaoCandidateAiTapResult: Equatable {
     case suggestion(Int)
     case toggleHandle
     case dismiss
+}
+
+public struct KeyTaoCandidateAiAreaDragResult: Equatable {
+    public let width: CGFloat
+    public let scrollX: CGFloat
+    public let moved: Bool
+    public let targetWidened: Bool
+    public let flingScrollVelocityX: CGFloat
+
+    public init(
+        width: CGFloat,
+        scrollX: CGFloat,
+        moved: Bool,
+        targetWidened: Bool,
+        flingScrollVelocityX: CGFloat
+    ) {
+        self.width = width
+        self.scrollX = scrollX
+        self.moved = moved
+        self.targetWidened = targetWidened
+        self.flingScrollVelocityX = flingScrollVelocityX
+    }
 }
 
 public enum KeyTaoKeyboardTopBarInset {
@@ -145,12 +179,16 @@ public enum KeyTaoKeyboardTopBarInset {
 
 public struct KeyTaoCandidateAiRowModel {
     public static let freeRoomRatioThreshold: CGFloat = 0.30
+    public static let firstCandidateReserveMaxRatio: CGFloat = 0.30
     public static let overlayWidthRatio: CGFloat = 0.50
     public static let minHandleWidth: CGFloat = 40
     public static let graceWindowMs: Int64 = 300
     public static let flickVelocityThreshold: CGFloat = 280
     public static let dragSlop: CGFloat = 6
     public static let motionDurationSeconds: Double = 0.16
+    /// UIScrollView.DecelerationRate.normal = 0.998 / ms -> decay constant -1000 * ln(0.998).
+    public static let scrollFlingDecayPerSecond: CGFloat = 2.002003
+    public static let minFlingScrollVelocity: CGFloat = 60
 
     public enum Mode: Equatable {
         case none
@@ -178,11 +216,16 @@ public struct KeyTaoCandidateAiRowModel {
     public private(set) var predictionSource: String? = nil
     public private(set) var predictionInUse: Bool = false
     public private(set) var userCollapsed: Bool = false
+    public private(set) var userWidened: Bool = false
     public private(set) var isInteractingWithSuggestions: Bool = false
     public private(set) var isDraggingHandle: Bool = false
+    public private(set) var isDraggingArea: Bool = false
+    public private(set) var areaScrollX: CGFloat = 0
     public private(set) var isLoading: Bool = false
     public private(set) var rowWidth: CGFloat = 0
     public private(set) var candidatesNaturalWidth: CGFloat = 0
+    public private(set) var firstCandidateExtent: CGFloat = 0
+    public private(set) var answersNeededWidth: CGFloat = 0
     public private(set) var hasCandidateRow: Bool = true
     public private(set) var appearedAtMs: Int64?
     public private(set) var previousUncoveredRightX: CGFloat = 0
@@ -191,6 +234,14 @@ public struct KeyTaoCandidateAiRowModel {
     private var handleDragCurrentWidth: CGFloat = 0
     private var handleDragStartX: CGFloat = 0
     private var handleDragMoved: Bool = false
+    private var areaDragStartX: CGFloat = 0
+    private var areaDragAnchorX: CGFloat = 0
+    private var areaDragDirRefX: CGFloat = 0
+    private var areaDragStartWidth: CGFloat = 0
+    private var areaDragStartScrollX: CGFloat = 0
+    private var areaDragCurrentWidth: CGFloat = 0
+    private var areaDragMoved: Bool = false
+    private var areaDragLastDeltaX: CGFloat = 0
     private var pendingDelayed: PendingArrival?
     private var deferredWhileInteracting: PendingArrival?
 
@@ -209,11 +260,56 @@ public struct KeyTaoCandidateAiRowModel {
     public mutating func setGeometry(
         rowWidth: CGFloat,
         candidatesNaturalWidth: CGFloat,
-        hasCandidateRow: Bool = true
+        hasCandidateRow: Bool = true,
+        firstCandidateExtent: CGFloat? = nil,
+        answersNeededWidth: CGFloat? = nil
     ) {
         self.rowWidth = max(0, rowWidth)
         self.candidatesNaturalWidth = max(0, candidatesNaturalWidth)
         self.hasCandidateRow = hasCandidateRow
+        if let firstCandidateExtent {
+            self.firstCandidateExtent = max(0, firstCandidateExtent)
+        }
+        if let answersNeededWidth {
+            self.answersNeededWidth = max(0, answersNeededWidth)
+        }
+        if !hasCandidateRow || self.rowWidth < Self.minHandleWidth {
+            resetWidenedState()
+        } else {
+            clampWidenedState()
+        }
+    }
+
+    public mutating func setAnswersNeededWidth(_ width: CGFloat) {
+        self.answersNeededWidth = max(0, width)
+        clampWidenedState()
+    }
+
+    public mutating func setAreaScrollX(_ scrollX: CGFloat) {
+        let maxScroll = typingWidthBounds().maxScrollAtWidest
+        areaScrollX = max(0, min(maxScroll, scrollX))
+    }
+
+    public mutating func onRowHidden() {
+        resetWidenedState()
+    }
+
+    private mutating func resetWidenedState() {
+        userWidened = false
+        isDraggingArea = false
+        areaDragMoved = false
+        areaScrollX = 0
+    }
+
+    private mutating func clampWidenedState() {
+        let bounds = typingWidthBounds()
+        if bounds.widest <= bounds.open + 0.5 {
+            userWidened = false
+        }
+        if isDraggingArea {
+            areaDragCurrentWidth = max(bounds.open, min(bounds.widest, areaDragCurrentWidth))
+        }
+        areaScrollX = max(0, min(bounds.maxScrollAtWidest, areaScrollX))
     }
 
     public mutating func setLoading(_ loading: Bool) {
@@ -238,6 +334,7 @@ public struct KeyTaoCandidateAiRowModel {
         isInteractingWithSuggestions = false
         isDraggingHandle = false
         handleDragMoved = false
+        resetWidenedState()
         appearedAtMs = nil
     }
 
@@ -320,6 +417,7 @@ public struct KeyTaoCandidateAiRowModel {
         deferredWhileInteracting = nil
         isDraggingHandle = false
         handleDragMoved = false
+        resetWidenedState()
         appearedAtMs = nil
         if !isAsyncPredictionUpdate && !isInteractingWithSuggestions {
             predictionInUse = false
@@ -371,6 +469,7 @@ public struct KeyTaoCandidateAiRowModel {
         deferredWhileInteracting = nil
         isInteractingWithSuggestions = false
         isDraggingHandle = false
+        resetWidenedState()
         appearedAtMs = nil
     }
 
@@ -389,6 +488,7 @@ public struct KeyTaoCandidateAiRowModel {
         isInteractingWithSuggestions = false
         isDraggingHandle = false
         handleDragMoved = false
+        resetWidenedState()
         appearedAtMs = nil
     }
 
@@ -437,6 +537,7 @@ public struct KeyTaoCandidateAiRowModel {
                 visibleSuggestions = []
                 visibleSuggestionsCode = ""
                 self.predictionSource = nil
+                resetWidenedState()
                 appearedAtMs = nil
             } else {
                 deferredWhileInteracting = PendingArrival(
@@ -491,21 +592,34 @@ public struct KeyTaoCandidateAiRowModel {
         }
     }
 
-    /// Scrolling the candidate list immediately shrinks an expanded overlay AI area to `✦`.
+    /// Scrolling the candidate list immediately shrinks an expanded overlay AI area to `✦`,
+    /// or returns a widened free-room AI area back to `open`.
     @discardableResult
     public mutating func onCandidateScrollStarted() -> Bool {
         let layout = currentLayout()
-        guard layout.isVisible, layout.placement == .overlay, !layout.isCollapsed else {
+        guard layout.isVisible, !visibleSuggestions.isEmpty else {
+            return false
+        }
+        if layout.placement == .freeRoom {
+            guard userWidened || isDraggingArea else { return false }
+            resetWidenedState()
+            appearedAtMs = nil
+            return true
+        }
+        guard layout.placement == .overlay, !layout.isCollapsed || userWidened || isDraggingArea else {
             return false
         }
         userCollapsed = true
         isDraggingHandle = false
         handleDragMoved = false
+        resetWidenedState()
         appearedAtMs = nil
         return true
     }
 
-    /// Tap on the `✦` handle toggles open/shrunk without triggering the arrival grace window.
+    /// Tap on the `✦` handle:
+    /// - Over a full row (overlay): while widened, shrinks straight to collapsed `✦` (forgetting widened state so next tap opens to `open`); otherwise toggles open/collapsed.
+    /// - In free room: while widened, returns to `open`; from `open`, does not collapse (matches Android).
     @discardableResult
     public mutating func toggleHandle() -> Bool {
         let layout = currentLayout()
@@ -513,19 +627,53 @@ public struct KeyTaoCandidateAiRowModel {
               layout.placement == .overlay || layout.placement == .freeRoom else {
             return false
         }
-        userCollapsed.toggle()
+        let wasWidened = userWidened || isDraggingArea
+        if layout.placement == .freeRoom && !wasWidened {
+            return false
+        }
+        resetWidenedState()
         isDraggingHandle = false
         handleDragMoved = false
         appearedAtMs = nil
+        if layout.placement == .freeRoom {
+            userCollapsed = false
+            return true
+        }
+        if layout.placement == .overlay && wasWidened {
+            userCollapsed = true
+            return true
+        }
+        userCollapsed.toggle()
         return true
     }
 
-    public mutating func beginHandleDrag(atX x: CGFloat) -> Bool {
+    public func isInGraceWindow(nowMs: Int64) -> Bool {
+        let layout = currentLayout()
+        guard layout.placement == .overlay,
+              !layout.isCollapsed,
+              !layout.isDraggingHandle,
+              !layout.isDraggingArea,
+              !layout.isWidened,
+              let appeared = appearedAtMs else {
+            return false
+        }
+        return nowMs >= appeared && (nowMs - appeared) < Self.graceWindowMs
+    }
+
+    public mutating func beginHandleDrag(atX x: CGFloat, nowMs: Int64? = nil) -> Bool {
         let layout = currentLayout()
         guard layout.isVisible, !visibleSuggestions.isEmpty,
               layout.placement == .overlay || layout.placement == .freeRoom else {
             return false
         }
+        if let nowMs, isInGraceWindow(nowMs: nowMs) {
+            return false
+        }
+        if layout.placement == .freeRoom && !userWidened && !isDraggingArea {
+            return false
+        }
+        isDraggingArea = false
+        areaDragMoved = false
         isDraggingHandle = true
         handleDragStartX = x
         handleDragStartWidth = layout.width
@@ -542,10 +690,12 @@ public struct KeyTaoCandidateAiRowModel {
         }
         let bounds = typingWidthBounds()
         let proposed = handleDragStartWidth - deltaX
-        handleDragCurrentWidth = max(bounds.collapsed, min(bounds.open, proposed))
+        let minW = bounds.isFreeRoom ? bounds.open : bounds.collapsed
+        let maxW = max(bounds.open, bounds.widest)
+        handleDragCurrentWidth = max(minW, min(maxW, proposed))
     }
 
-    /// Finishes handle drag; returns true if it ended open, false if collapsed.
+    /// Finishes handle drag; returns true if it ended open/widened, false if collapsed.
     /// `velocityX` is in pt/s: negative = leftward (opening), positive = rightward (closing).
     @discardableResult
     public mutating func endHandleDrag(velocityX: CGFloat) -> Bool {
@@ -556,10 +706,48 @@ public struct KeyTaoCandidateAiRowModel {
         handleDragMoved = false
         appearedAtMs = nil
         if !moved {
-            userCollapsed.toggle()
+            _ = toggleHandle()
             return !userCollapsed
         }
         let bounds = typingWidthBounds()
+        if bounds.isFreeRoom {
+            let shouldWiden: Bool
+            if bounds.widest <= bounds.open + 0.5 {
+                shouldWiden = false
+            } else if velocityX <= -Self.flickVelocityThreshold {
+                shouldWiden = true
+            } else if velocityX >= Self.flickVelocityThreshold {
+                shouldWiden = false
+            } else {
+                shouldWiden = currentWidth >= (bounds.open + bounds.widest) * 0.5
+            }
+            userCollapsed = false
+            userWidened = shouldWiden
+            if !shouldWiden {
+                areaScrollX = 0
+            }
+            return true
+        }
+        if currentWidth > bounds.open + 0.5 && bounds.widest > bounds.open + 0.5 {
+            if velocityX >= Self.flickVelocityThreshold {
+                userCollapsed = true
+                resetWidenedState()
+                return false
+            }
+            if velocityX <= -Self.flickVelocityThreshold {
+                userCollapsed = false
+                userWidened = true
+                return true
+            }
+            let midpoint = (bounds.open + bounds.widest) * 0.5
+            userCollapsed = false
+            userWidened = currentWidth >= midpoint
+            if !userWidened {
+                areaScrollX = 0
+            }
+            return true
+        }
+        resetWidenedState()
         let shouldOpen: Bool
         if abs(velocityX) >= Self.flickVelocityThreshold {
             shouldOpen = velocityX < 0
@@ -576,6 +764,155 @@ public struct KeyTaoCandidateAiRowModel {
         handleDragMoved = false
     }
 
+    /// Starts a swipe inside the AI area (typing mode only).
+    /// Finger left widens 1:1 to `widest` before scrolling; finger right scrolls back to 0 before narrowing to `open`.
+    @discardableResult
+    public mutating func beginAreaDrag(
+        atX x: CGFloat,
+        currentScrollX: CGFloat? = nil,
+        currentDisplayedWidth: CGFloat? = nil,
+        nowMs: Int64? = nil
+    ) -> Bool {
+        let layout = currentLayout()
+        guard layout.isVisible, !visibleSuggestions.isEmpty,
+              layout.placement == .overlay || layout.placement == .freeRoom,
+              !layout.isCollapsed else {
+            return false
+        }
+        if let nowMs, isInGraceWindow(nowMs: nowMs) {
+            return false
+        }
+        let bounds = typingWidthBounds()
+        let startW = max(bounds.open, min(bounds.widest, currentDisplayedWidth ?? layout.width))
+        let startS = max(0, min(bounds.maxScrollAtWidest, currentScrollX ?? areaScrollX))
+        isDraggingHandle = false
+        handleDragMoved = false
+        isDraggingArea = true
+        areaDragStartX = x
+        areaDragAnchorX = x
+        areaDragDirRefX = x
+        areaDragStartWidth = startW
+        areaDragStartScrollX = startS
+        areaDragCurrentWidth = startW
+        areaScrollX = startS
+        areaDragMoved = false
+        areaDragLastDeltaX = 0
+        return true
+    }
+
+    @discardableResult
+    public mutating func updateAreaDrag(toX x: CGFloat) -> (width: CGFloat, scrollX: CGFloat) {
+        guard isDraggingArea else {
+            return (currentLayout().width, areaScrollX)
+        }
+        let totalDeltaX = x - areaDragStartX
+        let stepDeltaX = x - areaDragDirRefX
+        if abs(stepDeltaX) >= Self.dragSlop * 0.5 { // A finger that lifts trembles a little.
+            areaDragLastDeltaX = stepDeltaX
+            areaDragDirRefX = x
+        }
+        if !areaDragMoved && abs(totalDeltaX) >= Self.dragSlop {
+            areaDragMoved = true
+            appearedAtMs = nil
+        }
+        let bounds = typingWidthBounds()
+        let room = max(0, bounds.widest - bounds.open)
+        let maxTotal = room + bounds.maxScrollAtWidest
+        if !areaDragMoved {
+            areaDragCurrentWidth = max(bounds.open, min(bounds.widest, areaDragStartWidth))
+            areaScrollX = max(0, min(bounds.maxScrollAtWidest, areaDragStartScrollX))
+            return (areaDragCurrentWidth, areaScrollX)
+        }
+        let deltaFromAnchor = x - areaDragAnchorX
+        let rawT = (areaDragStartWidth - bounds.open) + areaDragStartScrollX - deltaFromAnchor
+        let clampedT = max(0, min(maxTotal, rawT))
+        let nextWidth = bounds.open + min(room, clampedT)
+        let nextScroll = max(0, clampedT - room)
+        areaDragCurrentWidth = nextWidth
+        areaScrollX = nextScroll
+        if clampedT != rawT {
+            areaDragAnchorX = x
+            areaDragStartWidth = nextWidth
+            areaDragStartScrollX = nextScroll
+        }
+        return (nextWidth, nextScroll)
+    }
+
+    /// Finishes an area swipe:
+    /// - Moved left, or answers are scrolled -> glide to `widest` (carrying remaining fling velocity into scroll).
+    /// - Moved right at the start (scroll == 0) -> glide to `open`.
+    @discardableResult
+    public mutating func endAreaDrag(velocityX: CGFloat = 0) -> KeyTaoCandidateAiAreaDragResult {
+        let bounds = typingWidthBounds()
+        guard isDraggingArea else {
+            return KeyTaoCandidateAiAreaDragResult(
+                width: currentLayout().width,
+                scrollX: areaScrollX,
+                moved: false,
+                targetWidened: userWidened && bounds.widest > bounds.open + 0.5,
+                flingScrollVelocityX: 0
+            )
+        }
+        let moved = areaDragMoved
+        let currentWidth = max(bounds.open, min(bounds.widest, areaDragCurrentWidth))
+        let currentScroll = max(0, min(bounds.maxScrollAtWidest, areaScrollX))
+        let totalDeltaX = areaDragLastDeltaX
+        isDraggingArea = false
+        areaDragMoved = false
+        guard moved else {
+            return KeyTaoCandidateAiAreaDragResult(
+                width: currentLayout().width,
+                scrollX: currentScroll,
+                moved: false,
+                targetWidened: userWidened && bounds.widest > bounds.open + 0.5,
+                flingScrollVelocityX: 0
+            )
+        }
+        let canWiden = bounds.widest > bounds.open + 0.5
+        let shouldWiden = canWiden && (totalDeltaX < 0 || currentScroll > 0.5)
+        userWidened = shouldWiden
+        areaScrollX = (shouldWiden || !canWiden) ? currentScroll : 0
+
+        let flingScrollVel: CGFloat
+        if bounds.maxScrollAtWidest > 0.5 && (shouldWiden || !canWiden) {
+            let scrollVel = -velocityX
+            if scrollVel > 0 {
+                let remainingWidth = max(0, bounds.widest - currentWidth)
+                let adjusted = scrollVel - remainingWidth * Self.scrollFlingDecayPerSecond
+                flingScrollVel = (adjusted >= Self.minFlingScrollVelocity && areaScrollX < bounds.maxScrollAtWidest - 0.5)
+                    ? adjusted : 0
+            } else if scrollVel < 0 && areaScrollX > 0.5 {
+                flingScrollVel = abs(scrollVel) >= Self.minFlingScrollVelocity ? scrollVel : 0
+            } else {
+                flingScrollVel = 0
+            }
+        } else {
+            flingScrollVel = 0
+        }
+
+        let targetWidth = shouldWiden ? bounds.widest : bounds.open
+        return KeyTaoCandidateAiAreaDragResult(
+            width: targetWidth,
+            scrollX: areaScrollX,
+            moved: true,
+            targetWidened: shouldWiden,
+            flingScrollVelocityX: flingScrollVel
+        )
+    }
+
+    public mutating func cancelAreaDrag() {
+        guard isDraggingArea else { return }
+        let bounds = typingWidthBounds()
+        isDraggingArea = false
+        areaDragMoved = false
+        if bounds.widest <= bounds.open + 0.5 {
+            userWidened = false
+        } else if areaScrollX > 0.5 {
+            userWidened = true
+        }
+        areaScrollX = max(0, min(bounds.maxScrollAtWidest, areaScrollX))
+    }
+
     public func currentLayout() -> KeyTaoCandidateAiRowLayout {
         guard hasCandidateRow, rowWidth >= Self.minHandleWidth else { return .hidden }
         switch mode {
@@ -590,7 +927,10 @@ public struct KeyTaoCandidateAiRowModel {
                 isDraggingHandle: false,
                 width: rowWidth,
                 openWidth: rowWidth,
+                widestWidth: rowWidth,
                 collapsedWidth: min(rowWidth, Self.minHandleWidth),
+                isDraggingArea: false,
+                isWidened: false,
                 showsSoftEdge: false,
                 showsCloseButton: true,
                 showsChips: true,
@@ -613,25 +953,39 @@ public struct KeyTaoCandidateAiRowModel {
             let placement: KeyTaoCandidateAiPlacement = bounds.isFreeRoom ? .freeRoom : .overlay
             // In free room the waiting `✦` already stands where the answer opens, as on Android;
             // in a full row it covers only its own width.
-            let collapsed = waiting ? !bounds.isFreeRoom : (userCollapsed && !isDraggingHandle)
-            let dragging = !waiting && isDraggingHandle
+            let collapsed = waiting ? !bounds.isFreeRoom : (!bounds.isFreeRoom && userCollapsed && !isDraggingHandle)
+            let draggingHandle = !waiting && isDraggingHandle
+            let draggingArea = !waiting && !collapsed && !draggingHandle && isDraggingArea
+            let canWiden = bounds.widest > bounds.open + 0.5
+            let widened = !waiting && !collapsed && !draggingHandle && !draggingArea && userWidened && canWiden
             let width: CGFloat
-            if dragging {
-                width = max(bounds.collapsed, min(bounds.open, handleDragCurrentWidth))
+            if draggingHandle {
+                width = max(bounds.collapsed, min(bounds.widest, handleDragCurrentWidth))
+            } else if draggingArea {
+                width = max(bounds.open, min(bounds.widest, areaDragCurrentWidth))
+            } else if collapsed {
+                width = bounds.collapsed
+            } else if widened {
+                width = bounds.widest
             } else {
-                width = collapsed ? bounds.collapsed : bounds.open
+                width = bounds.open
             }
-            let showsChips = !waiting && !collapsed && (!dragging || width > bounds.collapsed + 1)
-            let extraPadding: CGFloat = (!waiting && placement == .overlay) ? width : 0
+            let showsChips = !waiting && !collapsed && (!draggingHandle || width > bounds.collapsed + 1)
+            let coveringCandidates = (placement == .overlay) || (!waiting && placement == .freeRoom && width > bounds.open + 0.5)
+            // Rule 5: candidates do not move when widening; trailing padding stays that of `open`.
+            let extraPadding: CGFloat = (!waiting && placement == .overlay) ? min(width, bounds.open) : 0
             return KeyTaoCandidateAiRowLayout(
                 placement: placement,
                 isVisible: true,
                 isCollapsed: collapsed,
-                isDraggingHandle: dragging,
+                isDraggingHandle: draggingHandle,
                 width: width,
                 openWidth: bounds.open,
+                widestWidth: bounds.widest,
                 collapsedWidth: bounds.collapsed,
-                showsSoftEdge: placement == .overlay,
+                isDraggingArea: draggingArea,
+                isWidened: widened || (draggingArea && width > bounds.open + 0.5),
+                showsSoftEdge: coveringCandidates,
                 showsCloseButton: false,
                 showsChips: showsChips,
                 extraCandidateTrailingPadding: extraPadding,
@@ -676,6 +1030,8 @@ public struct KeyTaoCandidateAiRowModel {
         if layout.placement == .overlay,
            !layout.isCollapsed,
            !layout.isDraggingHandle,
+           !layout.isDraggingArea,
+           !layout.isWidened,
            let appeared = appearedAtMs,
            touchDownTimeMs >= appeared,
            touchDownTimeMs - appeared < Self.graceWindowMs,
@@ -694,7 +1050,7 @@ public struct KeyTaoCandidateAiRowModel {
         return .none
     }
 
-    private func typingWidthBounds() -> (isFreeRoom: Bool, collapsed: CGFloat, open: CGFloat) {
+    private func typingWidthBounds() -> (isFreeRoom: Bool, collapsed: CGFloat, open: CGFloat, widest: CGFloat, maxScrollAtWidest: CGFloat) {
         let collapsed = min(rowWidth, Self.minHandleWidth)
         let freeWidth = max(0, rowWidth - candidatesNaturalWidth)
         let isFreeRoom = freeWidth > rowWidth * Self.freeRoomRatioThreshold
@@ -704,10 +1060,18 @@ public struct KeyTaoCandidateAiRowModel {
         } else {
             open = max(collapsed, rowWidth * Self.overlayWidthRatio)
         }
-        return (isFreeRoom, collapsed, open)
+        let reserve = min(max(0, firstCandidateExtent), rowWidth * Self.firstCandidateReserveMaxRatio)
+        let maxByReserve = max(0, rowWidth - reserve)
+        let needed = max(0, answersNeededWidth)
+        let widest = min(rowWidth, max(open, min(maxByReserve, needed)))
+        let maxScrollAtWidest = max(0, needed - widest)
+        return (isFreeRoom, collapsed, open, widest, maxScrollAtWidest)
     }
 
     private mutating func applyTypingArrival(_ arrival: PendingArrival, nowMs: Int64) {
+        let sameAnswers = arrival.suggestions == visibleSuggestions
+            && arrival.code == visibleSuggestionsCode
+            && arrival.predictionSource == predictionSource
         let priorLayout = currentLayout()
         // A waiting `✦` lets taps through, so it does not count as covering candidates.
         let priorCovering = !visibleSuggestions.isEmpty
@@ -720,6 +1084,9 @@ public struct KeyTaoCandidateAiRowModel {
         visibleSuggestionsCode = arrival.code
         visibleSuggestionsGeneration = arrival.generation
         predictionSource = arrival.predictionSource
+        if !sameAnswers {
+            resetWidenedState()
+        }
 
         let nextLayout = currentLayout()
         let nowCoveringOpen = nextLayout.isVisible

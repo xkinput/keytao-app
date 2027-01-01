@@ -2229,6 +2229,409 @@ func test22_WaitingSparkleNoPreeditShrinkOrScrollJump() {
            "T22/S2: scroll must not jump when waiting ends without answer (\(scrollWhileWaiting) -> \(scrollAfterEnd))")
 }
 
+/// Task 359: Real view touch/swipe sequences for widening the AI area on iPhone (overlay + free room + fling + screenshots).
+func test24_AiAreaSwipeGrowAndScreenshots() {
+    let candidates = ["时间", "事件", "世间", "实践", "十点", "瞬间", "山间", "市价"]
+    let aiAnswers = ["时间还没定", "时间来得及", "时间改到下午", "时间太赶了"]
+
+    func makeTypingAiState(native: [String], ai: [String]) -> (KeyTaoImeState, [KeyTaoCandidate]) {
+        let st = makeTypingState(preedit: "sj", nativeTexts: native)
+        let cloud = ai.enumerated().map {
+            KeyTaoCandidate(text: $0.element, comment: nil, index: native.count + $0.offset)
+        }
+        return (st, cloud)
+    }
+
+    // 1. Overlay mode: real swipe left -> 1:1 widen then scroll, 0 full updates/chip rebuilds during drag,
+    //    release glides to widest + fling keeps scroll speed; tap widened chip commits AI; tap cand 0 commits cand 0;
+    //    tap ✦ shrinks straight to collapsed and next tap opens to open (50%).
+    do {
+        let view = makeKeyboardView(width: 390)
+        var selectedAi: String?
+        view.onSelectCloudCandidate = { selectedAi = $0.text }
+
+        let (st, cloud) = makeTypingAiState(native: candidates, ai: aiAnswers)
+        view.update(state: st)
+        view.updateCloudPredictions(candidates: cloud, postCommit: false, loading: false, nowMs: 1000)
+        view.layoutIfNeeded()
+
+        let bar = view.candidateAiBarForTesting
+        let openLayout = view.cloudAiRowLayoutForTesting
+        expect(openLayout.placement == .overlay && !openLayout.isWidened, "T24: starts at overlay open")
+        expect(openLayout.widestWidth > openLayout.openWidth + 20,
+               "T24: widest (\(openLayout.widestWidth)) must exceed open (\(openLayout.openWidth)) for long AI answers")
+        let openTrailing = openLayout.extraCandidateTrailingPadding
+        let openFrameW = bar.frame.width - KeyTaoIOSCloudBar.softEdgeWidth
+        expect(abs(openFrameW - openLayout.openWidth) < 1.0, "T24: bar width matches openWidth")
+
+        // Drag left 40pt (mid-drag) — zero full updates and zero chip re-applies!
+        let updatesBefore = bar.fullUpdateCountForTesting
+        let chipsBefore = bar.chipApplyCountForTesting
+        let dragStartX: CGFloat = 330
+        view.beginAiAreaDragForTesting(atX: dragStartX)
+        view.dragAiAreaForTesting(toX: dragStartX - 40)
+        view.layoutIfNeeded()
+
+        let midLayout = view.cloudAiRowLayoutForTesting
+        expect(abs(midLayout.width - (openLayout.openWidth + 40)) < 1.0,
+               "T24: left edge follows finger 1:1 (actual=\(midLayout.width), expected=\(openLayout.openWidth + 40))")
+        expect(abs(bar.scrollContentOffsetXForTesting) < 0.5, "T24: scroll stays 0 while widening")
+        expect(abs(midLayout.extraCandidateTrailingPadding - openTrailing) < 0.5,
+               "T24/R5: candidates trailing padding unchanged during widen")
+        expect(bar.fullUpdateCountForTesting == updatesBefore, "T24/R8: drag does not run full bar update")
+        expect(bar.chipApplyCountForTesting == chipsBefore, "T24/R8: drag does not re-apply chips")
+
+        // Drag further left past widest -> enters scroll cleanly!
+        let room = openLayout.widestWidth - openLayout.openWidth
+        view.dragAiAreaForTesting(toX: dragStartX - room - 35)
+        view.layoutIfNeeded()
+        let scrolledLayout = view.cloudAiRowLayoutForTesting
+        expect(abs(scrolledLayout.width - openLayout.widestWidth) < 1.0, "T24: caps at widest")
+        expect(abs(bar.scrollContentOffsetXForTesting - 35) < 1.5,
+               "T24: overflow beyond widest scrolls 1:1 (actual=\(bar.scrollContentOffsetXForTesting))")
+
+        // Release with leftward fling -> glides to widest & fling advances scroll, then stops cleanly!
+        let endRes = view.endAiAreaDragForTesting(velocityX: -900)
+        view.layoutIfNeeded()
+        expect(endRes?.targetWidened == true, "T24: release settles at widest")
+        expect(bar.isScrollFlingActiveForTesting, "T24/R3: leftward fling activates scroll deceleration")
+        let offsetBeforeFling = bar.scrollContentOffsetXForTesting
+        for _ in 0..<120 {
+            if !bar.isScrollFlingActiveForTesting { break }
+            bar.stepScrollFlingForTesting(dt: 1.0 / 60.0)
+        }
+        expect(bar.scrollContentOffsetXForTesting > offsetBeforeFling + 5,
+               "T24/R3: fling advanced scroll (\(offsetBeforeFling) -> \(bar.scrollContentOffsetXForTesting))")
+        expect(!bar.isScrollFlingActiveForTesting, "T24/R8: fling display link stops when done")
+
+        // Refresh with same answers keeps widest width!
+        view.updateCloudPredictions(candidates: cloud, postCommit: false, loading: false, nowMs: 1500)
+        view.layoutIfNeeded()
+        expect(view.cloudAiRowLayoutForTesting.isWidened, "T24/R4: same-answers refresh keeps widest")
+
+        // Tap chip 2 (visible inside the widened scrolled area) -> commits AI!
+        selectedAi = nil
+        expect(bar.tapChipForTesting(at: 2), "T24/R6: tap visible chip after fling scroll")
+        expect(selectedAi == aiAnswers[2], "T24/R6: widened scrolled chip commits AI suggestion")
+
+        // Also test tapping chip 0 directly inside the newly widened part (at scroll 0)!
+        bar.setScrollOffsetForTesting(0)
+        selectedAi = nil
+        expect(bar.tapChipForTesting(at: 0), "T24/R6: tap chip 0 in widened part")
+        expect(selectedAi == aiAnswers[0], "T24/R6: widened chip 0 commits AI suggestion")
+
+        // Tap candidate 0 on the left of widened area -> passes through AI bar!
+        let cand0Rect = view.firstInlineCandidateFrameForTesting
+        expect(cand0Rect != nil, "T24/R6: first candidate rect exists")
+        if let r = cand0Rect {
+            let aiPanelLeft = bar.frame.minX + KeyTaoIOSCloudBar.softEdgeWidth
+            expect(r.maxX <= aiPanelLeft + 1.0, "T24/R1: first candidate is never covered by widened panel (r.maxX=\(r.maxX), aiLeft=\(aiPanelLeft))")
+            let candTapPt = CGPoint(x: r.midX, y: r.midY)
+            expect(bar.hitTest(bar.convert(candTapPt, from: view), with: nil) == nil,
+                   "T24/R6: first candidate tap passes through AI bar")
+        }
+
+        // Tap ✦ while widened in overlay -> shrinks straight to collapsed ✦, scroll resets to 0; next tap opens to open!
+        expect(bar.accessibilityActivateHandleForTesting(), "T24/R4: tap sparkle while widened")
+        view.layoutIfNeeded()
+        expect(view.cloudAiRowLayoutForTesting.isCollapsed && bar.scrollContentOffsetXForTesting == 0,
+               "T24/R4: overlay tap sparkle shrinks straight to collapsed and resets scroll")
+        expect(bar.accessibilityActivateHandleForTesting(), "T24/R4: next tap opens to open")
+        view.layoutIfNeeded()
+        expect(!view.cloudAiRowLayoutForTesting.isCollapsed && !view.cloudAiRowLayoutForTesting.isWidened,
+               "T24/R4: reopened at open (50%), not widest")
+
+        // Drag right from widened at scroll 0 -> glides back to open!
+        view.beginAiAreaDragForTesting(atX: 330)
+        view.dragAiAreaForTesting(toX: 280)
+        _ = view.endAiAreaDragForTesting(velocityX: 0)
+        view.layoutIfNeeded()
+        expect(view.cloudAiRowLayoutForTesting.isWidened, "T24: widened again")
+        view.beginAiAreaDragForTesting(atX: 220)
+        view.dragAiAreaForTesting(toX: 270)
+        _ = view.endAiAreaDragForTesting(velocityX: 0)
+        view.layoutIfNeeded()
+        expect(!view.cloudAiRowLayoutForTesting.isWidened, "T24/R3: rightward swipe at scroll 0 returns to open")
+    }
+
+    // 2. Free room mode: widens into candidate 2 -> gets overlay panel look (showsSoftEdge == true),
+    //    trailing padding stays 0, tap ✦ returns to open (showsSoftEdge == false).
+    do {
+        let view = makeKeyboardView(width: 430)
+        let (st, cloud) = makeTypingAiState(native: ["时间", "事件"], ai: aiAnswers)
+        view.update(state: st)
+        view.updateCloudPredictions(candidates: cloud, postCommit: false, loading: false, nowMs: 1000)
+        view.layoutIfNeeded()
+
+        let openFree = view.cloudAiRowLayoutForTesting
+        expect(openFree.placement == .freeRoom && !openFree.showsSoftEdge && openFree.extraCandidateTrailingPadding == 0,
+               "T24/R5: freeRoom starts without soft edge")
+        expect(openFree.widestWidth > openFree.openWidth + 10,
+               "T24/R5: freeRoom can widen over candidate 2 (open=\(openFree.openWidth), widest=\(openFree.widestWidth))")
+
+        view.beginAiAreaDragForTesting(atX: 360)
+        view.dragAiAreaForTesting(toX: 310)
+        view.layoutIfNeeded()
+        let midFree = view.cloudAiRowLayoutForTesting
+        expect(midFree.placement == .freeRoom && midFree.showsSoftEdge && midFree.extraCandidateTrailingPadding == 0,
+               "T24/R5: widened freeRoom gets overlay panel look with 0 trailing padding")
+        _ = view.endAiAreaDragForTesting(velocityX: 0)
+        view.layoutIfNeeded()
+        expect(view.cloudAiRowLayoutForTesting.isWidened && view.cloudAiRowLayoutForTesting.showsSoftEdge,
+               "T24/R5: freeRoom settles at widest with panel look")
+
+        expect(view.candidateAiBarForTesting.accessibilityActivateHandleForTesting(), "T24/R4: tap sparkle in widened freeRoom")
+        view.layoutIfNeeded()
+        let backFree = view.cloudAiRowLayoutForTesting
+        expect(!backFree.isCollapsed && !backFree.isWidened && !backFree.showsSoftEdge,
+               "T24/R4/R5: freeRoom tap sparkle returns to open without panel look")
+    }
+
+    // 3. Optional visual snapshot export: half / mid drag / widest in light & dark themes at 360pt and 430pt.
+    if let shotsDir = ProcessInfo.processInfo.environment["KEYTAO_AI_SWIPE_GROW_SHOTS"], !shotsDir.isEmpty {
+        try? FileManager.default.createDirectory(atPath: shotsDir, withIntermediateDirectories: true)
+        let darkThemeUrl = URL(fileURLWithPath: lightThemePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("default-ios-dark.json")
+        let darkTheme: KeyTaoImeTheme? = (try? Data(contentsOf: darkThemeUrl))
+            .flatMap { try? JSONDecoder().decode(KeyTaoImeTheme.self, from: $0) }
+        let themePairs: [(String, KeyTaoImeTheme)] = [("light", theme)] + (darkTheme.map { [("dark", $0)] } ?? [])
+
+        for (themeName, activeTheme) in themePairs {
+            for widthPt in [CGFloat(360), CGFloat(430)] {
+                let view = makeKeyboardView(width: widthPt)
+                view.update(theme: activeTheme)
+                let (st, cloud) = makeTypingAiState(native: candidates, ai: aiAnswers)
+                view.update(state: st)
+                view.updateCloudPredictions(candidates: cloud, postCommit: false, loading: false, nowMs: 1000)
+                view.layoutIfNeeded()
+
+                func capture(_ label: String) {
+                    view.layoutIfNeeded()
+                    view.candidateAiBarForTesting.layoutIfNeeded()
+                    let barH = min(view.bounds.height, 120)
+                    let size = CGSize(width: widthPt, height: barH)
+                    let fmt = UIGraphicsImageRendererFormat()
+                    fmt.scale = 2.0
+                    let img = UIGraphicsImageRenderer(size: size, format: fmt).image { ctx in
+                        view.layer.render(in: ctx.cgContext)
+                    }
+                    if let png = img.pngData() {
+                        let name = "ios-\(themeName)-\(Int(widthPt))-\(label).png"
+                        try? png.write(to: URL(fileURLWithPath: (shotsDir as NSString).appendingPathComponent(name)))
+                    }
+                }
+
+                // 1) half (open)
+                capture("half")
+
+                // 2) mid drag
+                let openW = view.cloudAiRowLayoutForTesting.openWidth
+                let widestW = view.cloudAiRowLayoutForTesting.widestWidth
+                let midDelta = max(12, (widestW - openW) * 0.5)
+                view.beginAiAreaDragForTesting(atX: widthPt - 40)
+                view.dragAiAreaForTesting(toX: widthPt - 40 - midDelta)
+                capture("mid")
+
+                // 3) widest (after release)
+                _ = view.endAiAreaDragForTesting(velocityX: 0)
+                capture("widest")
+            }
+        }
+    }
+}
+
+func test25_AiSwipeGrowReviewFindingsMF2MF3MF4AndSmall() {
+    let candidates = ["时间", "事件", "世间", "实践", "十点", "瞬间", "山间", "市价"]
+    let aiAnswers = ["时间还没定", "时间来得及", "时间改到下午", "时间太赶了", "时间再确认一下"]
+
+    func makeTypingAiState(native: [String], ai: [String], preedit: String = "sj") -> (KeyTaoImeState, [KeyTaoCandidate]) {
+        let st = makeTypingState(preedit: preedit, nativeTexts: native)
+        let cloud = ai.enumerated().map {
+            KeyTaoCandidate(text: $0.element, comment: nil, index: native.count + $0.offset)
+        }
+        return (st, cloud)
+    }
+
+    // 1. MF2: Touch during CADisplayLink scroll fling only brakes the fling; never commits the flying chip.
+    do {
+        let view = makeKeyboardView(width: 390)
+        var selectedAi: String?
+        view.onSelectCloudCandidate = { selectedAi = $0.text }
+        let (st, cloud) = makeTypingAiState(native: candidates, ai: aiAnswers)
+        view.update(state: st)
+        view.updateCloudPredictions(candidates: cloud, postCommit: false, loading: false, nowMs: 1000)
+        view.layoutIfNeeded()
+        let bar = view.candidateAiBarForTesting
+
+        // Start a leftward fling.
+        view.beginAiAreaDragForTesting(atX: 340)
+        view.dragAiAreaForTesting(toX: 200)
+        _ = view.endAiAreaDragForTesting(velocityX: -1200)
+        view.layoutIfNeeded()
+        bar.stepScrollFlingForTesting(dt: 1.0 / 60.0)
+        bar.stepScrollFlingForTesting(dt: 1.0 / 60.0)
+        expect(bar.isScrollFlingActiveForTesting && bar.scrollContentOffsetXForTesting > 5,
+               "MF2: fling active before braking tap")
+
+        // Hit-test inside chips area while flinging -> brakes fling, does NOT return a chip button, does NOT commit.
+        let chipPt = CGPoint(x: bar.bounds.width * 0.65, y: bar.bounds.midY)
+        let hit = bar.hitTest(chipPt, with: nil)
+        expect(hit === bar, "MF2: braking hitTest must be absorbed by bar, not returned to chip button")
+        expect(!bar.isScrollFlingActiveForTesting, "MF2: braking hitTest must stop scroll fling")
+        _ = bar.tapChipForTesting(at: 1)
+        expect(selectedAi == nil, "MF2: braking touch must NOT commit flying chip, got \(String(describing: selectedAi))")
+
+        // Next tap (after fling stopped) commits normally.
+        expect(bar.tapChipForTesting(at: 1), "MF2: tap after fling stopped")
+        expect(selectedAi == aiAnswers[1], "MF2: normal tap after braking commits expected chip")
+    }
+
+    // 2. MF3: CADisplayLink must not strongly retain KeyTaoIOSCloudBar and must stop on clearActiveTouches,
+    //    didMoveToWindow(nil), and hide.
+    do {
+        let view = makeKeyboardView(width: 390)
+        let (st, cloud) = makeTypingAiState(native: candidates, ai: aiAnswers)
+        view.update(state: st)
+        view.updateCloudPredictions(candidates: cloud, postCommit: false, loading: false, nowMs: 1000)
+        view.layoutIfNeeded()
+        let bar = view.candidateAiBarForTesting
+
+        func startFling() {
+            view.beginAiAreaDragForTesting(atX: 340)
+            view.dragAiAreaForTesting(toX: 200)
+            _ = view.endAiAreaDragForTesting(velocityX: -1200)
+            view.layoutIfNeeded()
+            expect(bar.isScrollFlingActiveForTesting, "MF3: fling started")
+        }
+
+        // (a) clearActiveTouches stops fling.
+        startFling()
+        view.clearActiveTouches()
+        expect(!bar.isScrollFlingActiveForTesting, "MF3: clearActiveTouches must stop scroll fling")
+
+        // (b) didMoveToWindow(nil) stops fling.
+        startFling()
+        bar.didMoveToWindow()
+        expect(!bar.isScrollFlingActiveForTesting, "MF3: didMoveToWindow(nil) must stop scroll fling")
+
+        // (c) hiding bar stops fling.
+        startFling()
+        bar.isHidden = true
+        expect(!bar.isScrollFlingActiveForTesting, "MF3: hiding bar must stop scroll fling")
+        bar.isHidden = false
+
+        // (d) Weak lifetime: CADisplayLink must not retain KeyTaoIOSCloudBar strongly.
+        weak var weakBar: KeyTaoIOSCloudBar?
+        autoreleasepool {
+            let tempView = makeKeyboardView(width: 390)
+            tempView.update(state: st)
+            tempView.updateCloudPredictions(candidates: cloud, postCommit: false, loading: false, nowMs: 1000)
+            tempView.layoutIfNeeded()
+            let tempBar = tempView.candidateAiBarForTesting
+            weakBar = tempBar
+            tempView.beginAiAreaDragForTesting(atX: 340)
+            tempView.dragAiAreaForTesting(toX: 200)
+            _ = tempView.endAiAreaDragForTesting(velocityX: -1200)
+            tempView.layoutIfNeeded()
+            expect(tempBar.isScrollFlingActiveForTesting, "MF3: tempBar fling active before release")
+        }
+        expect(weakBar == nil, "MF3: CADisplayLink must not strongly retain KeyTaoIOSCloudBar after owner deallocates")
+    }
+
+    // 3. MF4: Dragging ✦ handle back to open after scrolling resets UIScrollView.contentOffset.x to 0.
+    do {
+        let view = makeKeyboardView(width: 430)
+        let (st, cloud) = makeTypingAiState(native: ["时间", "事件"], ai: aiAnswers)
+        view.update(state: st)
+        view.updateCloudPredictions(candidates: cloud, postCommit: false, loading: false, nowMs: 1000)
+        view.layoutIfNeeded()
+        let bar = view.candidateAiBarForTesting
+
+        // Widen and scroll past 0.
+        view.beginAiAreaDragForTesting(atX: 380)
+        view.dragAiAreaForTesting(toX: 160)
+        _ = view.endAiAreaDragForTesting(velocityX: 0)
+        view.layoutIfNeeded()
+        expect(view.cloudAiRowLayoutForTesting.isWidened && bar.scrollContentOffsetXForTesting > 20,
+               "MF4: setup widened and scrolled (offset=\(bar.scrollContentOffsetXForTesting))")
+
+        // Drag handle right back to open.
+        view.beginAiHandleDragForTesting(atX: 120)
+        view.dragAiHandleForTesting(toX: 140)
+        view.endAiHandleDragForTesting(velocityX: 500)
+        view.layoutIfNeeded()
+        let after = view.cloudAiRowLayoutForTesting
+        expect(!after.isWidened && !after.isCollapsed, "MF4: handle drag returns freeRoom to open")
+        expect(abs(bar.scrollContentOffsetXForTesting) < 0.5,
+               "MF4: handle drag back to open must reset scrollContentOffsetX to 0, got \(bar.scrollContentOffsetXForTesting)")
+    }
+
+    // 4. Small 1 & Small 3: Zero-layout pure scroll moves & trailingFadeLayer updates during/after fling.
+    do {
+        let view = makeKeyboardView(width: 390)
+        let (st, cloud) = makeTypingAiState(native: candidates, ai: aiAnswers)
+        view.update(state: st)
+        view.updateCloudPredictions(candidates: cloud, postCommit: false, loading: false, nowMs: 1000)
+        view.layoutIfNeeded()
+        let bar = view.candidateAiBarForTesting
+
+        // Widen to widest first.
+        view.beginAiAreaDragForTesting(atX: 340)
+        view.dragAiAreaForTesting(toX: 180)
+        _ = view.endAiAreaDragForTesting(velocityX: 0)
+        view.layoutIfNeeded()
+        bar.setScrollOffsetForTesting(0)
+        bar.layoutIfNeeded()
+        expect(!bar.isTrailingFadeHiddenForTesting, "S3: trailing fade visible before scrolling to end")
+
+        // Pure scroll moves at widest should do no candidate-bar layout allocations.
+        view.beginAiAreaDragForTesting(atX: 300)
+        view.dragAiAreaForTesting(toX: 290) // pass dragSlop into scroll
+        kt_alloc_start()
+        for i in 1...20 {
+            view.dragAiAreaForTesting(toX: 290 - CGFloat(i) * 3)
+        }
+        kt_alloc_stop()
+        let pureScrollAllocs = kt_alloc_count()
+        _ = view.endAiAreaDragForTesting(velocityX: -2400)
+        expect(pureScrollAllocs < 300,
+               "S1: pure scroll moves at widest must avoid candidate layout allocations (got \(pureScrollAllocs) allocs over 20 moves)")
+
+        // Step fling to the very end -> trailingFadeLayer must hide without needing an extra layoutSubviews pass.
+        for _ in 0..<240 {
+            if !bar.isScrollFlingActiveForTesting { break }
+            bar.stepScrollFlingForTesting(dt: 1.0 / 60.0)
+        }
+        expect(!bar.isScrollFlingActiveForTesting, "S3: fling finished at end")
+        expect(bar.isTrailingFadeHiddenForTesting, "S3: trailing fade must hide once fling reaches end of chips")
+    }
+
+    // 5. Small 7: 300ms grace window passes touches through hitTest, and unwidened freeRoom handle is non-interactive.
+    do {
+        let view = makeKeyboardView(width: 390)
+        let (st, cloud) = makeTypingAiState(native: candidates, ai: aiAnswers)
+        view.update(state: st)
+        let liveNowMs = Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
+        view.updateCloudPredictions(candidates: cloud, postCommit: false, loading: false, nowMs: liveNowMs)
+        view.layoutIfNeeded()
+        let bar = view.candidateAiBarForTesting
+        let chipPt = CGPoint(x: bar.bounds.width * 0.65, y: bar.bounds.midY)
+        expect(bar.hitTest(chipPt, with: nil) == nil,
+               "S7: overlay hitTest within 300ms grace window must pass through to candidates")
+
+        let freeView = makeKeyboardView(width: 430)
+        let (freeSt, freeCloud) = makeTypingAiState(native: ["时间", "事件"], ai: aiAnswers)
+        freeView.update(state: freeSt)
+        freeView.updateCloudPredictions(candidates: freeCloud, postCommit: false, loading: false, nowMs: 1000)
+        freeView.layoutIfNeeded()
+        expect(!freeView.candidateAiBarForTesting.accessibilityActivateHandleForTesting(),
+               "S7: unwidened freeRoom handle must not be interactive/collapsible")
+        expect(!freeView.cloudAiRowLayoutForTesting.isCollapsed,
+               "S7: unwidened freeRoom must not collapse")
+    }
+}
+
 let benchOnly = CommandLine.arguments.contains("--bench")
 if benchOnly {
     runPerfBenchmark()
@@ -2255,6 +2658,8 @@ if benchOnly {
     test21_ToolbarSparkleRedrawsOnlyButtonAndChipTapSkipsExtraInvalidation()
     test22_WaitingSparkleNoPreeditShrinkOrScrollJump()
     test23_DismissedGlidingListStaysAwayAfterPanel()
+    test24_AiAreaSwipeGrowAndScreenshots()
+    test25_AiSwipeGrowReviewFindingsMF2MF3MF4AndSmall()
     testStartupOrderAndPasswordToggle()
     testDigitNeverCommitsUnlabeledAi()
     runPerfBenchmark()

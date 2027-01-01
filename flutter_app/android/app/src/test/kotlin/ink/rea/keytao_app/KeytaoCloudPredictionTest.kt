@@ -1106,4 +1106,559 @@ class KeytaoCloudPredictionTest {
         assertEquals(AiRowMode.OVERLAY_EXPANDED, expanded.mode)
         assertEquals(expanded.width, expanded.extraCandidateTrailingSpace, 0.01f)
     }
+
+    @Test
+    fun swipeGrowRules1Through7InModel() {
+        val handleW = 40f
+        val closeW = 40f
+        val freeGap = 4f
+        val slop = 6f
+
+        // Rule 1: open = today's width, reserve = min(firstCand + gap, 30%), widest = min(row - reserve, needed), >= open.
+        run {
+            val model = AiCandidateRowModel()
+            model.onKey(nowMs = 100L, nextCode = "sj", hasComposition = true)
+            model.syncFromEngineState(
+                nowMs = 100L,
+                state = composingAiState("sj", listOf("时间还没定", "时间来得及", "时间改到下午", "时间太赶了"), nativeCount = 6),
+                rowWidth = 400f,
+                candidatesContentWidth = 520f,
+            )
+            // First candidate + gap = 70 (< 30% = 120) -> reserve = 70, maxByReserve = 330.
+            val g1 = model.computeGeometry(0f, 400f, 520f, handleW, closeW, freeGap, firstCandidateExtentPx = 70f, answersNeededWidthPx = 460f)
+            assertEquals(200f, g1.openWidth, 0.01f)
+            assertEquals(330f, g1.widestWidth, 0.01f)
+            assertEquals(200f, g1.width, 0.01f)
+
+            // Wide first candidate (160 > 30% = 120) -> reserve caps at 120 -> widest = 280.
+            val g2 = model.computeGeometry(0f, 400f, 520f, handleW, closeW, freeGap, firstCandidateExtentPx = 160f, answersNeededWidthPx = 460f)
+            assertEquals(280f, g2.widestWidth, 0.01f)
+
+            // Medium answers (260 < 280) -> widest stops at room all answers need (260).
+            val g3 = model.computeGeometry(0f, 400f, 520f, handleW, closeW, freeGap, firstCandidateExtentPx = 70f, answersNeededWidthPx = 260f)
+            assertEquals(260f, g3.widestWidth, 0.01f)
+
+            // Answers fit inside open (170 <= 200) -> widest == open, dragging left grows nothing.
+            val g4 = model.computeGeometry(0f, 400f, 520f, handleW, closeW, freeGap, firstCandidateExtentPx = 70f, answersNeededWidthPx = 170f)
+            assertEquals(200f, g4.widestWidth, 0.01f)
+            assertTrue(model.beginAreaDrag(350f, g4.width, 400f, 520f, handleW, freeGap, 70f, 170f))
+            assertTrue(model.updateAreaDrag(250f, slop, 400f, 520f, handleW, freeGap, 70f, 170f))
+            assertEquals(200f, model.areaDragWidthPx, 0.01f)
+            assertEquals(0f, model.aiScrollX, 0.01f)
+            assertFalse(model.finishAreaDrag(400f, 520f, handleW, freeGap, 70f, 170f))
+        }
+
+        // Rule 2 & Rule 3: 1:1 left widen then scroll; right scroll back to 0 then narrow to open (never below);
+        // release moved left or scrolled -> widest; moved right at start -> open.
+        run {
+            val model = AiCandidateRowModel()
+            model.onKey(nowMs = 100L, nextCode = "sj", hasComposition = true)
+            model.syncFromEngineState(
+                nowMs = 100L,
+                state = composingAiState("sj", listOf("时间还没定", "时间来得及", "时间改到下午", "时间太赶了"), nativeCount = 6),
+                rowWidth = 400f,
+                candidatesContentWidth = 520f,
+            )
+            // row = 400, open = 200, reserve = 80, widest = 320 (room = 120), needed = 460 (maxScroll = 140).
+            assertTrue(model.beginAreaDrag(350f, 200f, 400f, 520f, handleW, freeGap, 80f, 460f))
+            // Within touchSlop (5 <= 6) -> does not move yet.
+            assertFalse(model.updateAreaDrag(345f, slop, 400f, 520f, handleW, freeGap, 80f, 460f))
+            assertEquals(200f, model.areaDragWidthPx, 0.01f)
+            assertEquals(0f, model.aiScrollX, 0.01f)
+
+            // Drag left 50px -> width widens 1:1 to 250, scroll stays 0.
+            assertTrue(model.updateAreaDrag(300f, slop, 400f, 520f, handleW, freeGap, 80f, 460f))
+            assertEquals(250f, model.areaDragWidthPx, 0.01f)
+            assertEquals(0f, model.aiScrollX, 0.01f)
+
+            // Drag left total 150px (120 room + 30 scroll) -> width caps at 320, scroll = 30.
+            assertTrue(model.updateAreaDrag(200f, slop, 400f, 520f, handleW, freeGap, 80f, 460f))
+            assertEquals(320f, model.areaDragWidthPx, 0.01f)
+            assertEquals(30f, model.aiScrollX, 0.01f)
+
+            // Drag right 20px -> scroll drops 30 -> 10 first while width stays 320.
+            assertTrue(model.updateAreaDrag(220f, slop, 400f, 520f, handleW, freeGap, 80f, 460f))
+            assertEquals(320f, model.areaDragWidthPx, 0.01f)
+            assertEquals(10f, model.aiScrollX, 0.01f)
+
+            // Drag right 50px more -> scroll hits 0, width narrows by 40 to 280.
+            assertTrue(model.updateAreaDrag(270f, slop, 400f, 520f, handleW, freeGap, 80f, 460f))
+            assertEquals(280f, model.areaDragWidthPx, 0.01f)
+            assertEquals(0f, model.aiScrollX, 0.01f)
+
+            // Drag far right past start -> clamps at open (200), never below.
+            assertTrue(model.updateAreaDrag(420f, slop, 400f, 520f, handleW, freeGap, 80f, 460f))
+            assertEquals(200f, model.areaDragWidthPx, 0.01f)
+            assertEquals(0f, model.aiScrollX, 0.01f)
+            assertFalse(model.finishAreaDrag(400f, 520f, handleW, freeGap, 80f, 460f))
+            assertFalse(model.draggingArea)
+            assertFalse(model.userWidened)
+
+            // Release mid-widen after moving left -> snaps to widest.
+            assertTrue(model.beginAreaDrag(350f, 200f, 400f, 520f, handleW, freeGap, 80f, 460f))
+            assertTrue(model.updateAreaDrag(300f, slop, 400f, 520f, handleW, freeGap, 80f, 460f))
+            assertTrue(model.finishAreaDrag(400f, 520f, handleW, freeGap, 80f, 460f))
+            assertTrue(model.userWidened)
+            assertEquals(320f, model.targetTypingWidth(400f, 520f, handleW, freeGap, 80f, 460f), 0.01f)
+
+            // Release while scrolled (even after moving right) -> stays at widest.
+            model.aiScrollX = 80f
+            assertTrue(model.beginAreaDrag(200f, 320f, 400f, 520f, handleW, freeGap, 80f, 460f))
+            assertTrue(model.updateAreaDrag(230f, slop, 400f, 520f, handleW, freeGap, 80f, 460f))
+            assertTrue(model.finishAreaDrag(400f, 520f, handleW, freeGap, 80f, 460f))
+            assertTrue(model.userWidened)
+            assertEquals(50f, model.aiScrollX, 0.01f)
+
+            // Drag right from scroll 20 by 60 -> hits scroll 0 and narrows -> release goes to open!
+            model.aiScrollX = 20f
+            assertTrue(model.beginAreaDrag(200f, 320f, 400f, 520f, handleW, freeGap, 80f, 460f))
+            assertTrue(model.updateAreaDrag(260f, slop, 400f, 520f, handleW, freeGap, 80f, 460f))
+            assertEquals(280f, model.areaDragWidthPx, 0.01f)
+            assertEquals(0f, model.aiScrollX, 0.01f)
+            assertFalse(model.finishAreaDrag(400f, 520f, handleW, freeGap, 80f, 460f))
+            assertFalse(model.userWidened)
+            assertEquals(200f, model.targetTypingWidth(400f, 520f, handleW, freeGap, 80f, 460f), 0.01f)
+        }
+
+        // Rule 4: Back to open on next key, other code, commit, tap on ✦, candidate scroll, row hidden;
+        // refresh with same answers keeps width; new answers under finger follow interaction lock.
+        run {
+            val model = AiCandidateRowModel()
+            val batchA = composingAiState("sj", listOf("时间还没定", "时间来得及", "时间改到下午"), nativeCount = 6)
+            val batchB = composingAiState("sj", listOf("事件发生", "事件处理", "事件经过"), nativeCount = 6)
+            model.onKey(nowMs = 100L, nextCode = "sj", hasComposition = true)
+            model.syncFromEngineState(100L, batchA, rowWidth = 400f, candidatesContentWidth = 520f)
+
+            fun widenNow() {
+                assertTrue(model.beginAreaDrag(350f, 200f, 400f, 520f, handleW, freeGap, 80f, 440f))
+                assertTrue(model.updateAreaDrag(200f, slop, 400f, 520f, handleW, freeGap, 80f, 440f))
+                assertTrue(model.finishAreaDrag(400f, 520f, handleW, freeGap, 80f, 440f))
+                assertTrue(model.userWidened)
+            }
+
+            // Refresh with same answers keeps width & scroll!
+            widenNow()
+            val scrollBefore = model.aiScrollX
+            model.syncFromEngineState(150L, batchA, rowWidth = 400f, candidatesContentWidth = 520f)
+            assertTrue("R4: same answers refresh keeps widened", model.userWidened)
+            assertEquals(scrollBefore, model.aiScrollX, 0.01f)
+
+            // New answers under finger -> interaction lock defers until finger lifts!
+            model.beginAiTouch()
+            model.syncFromEngineState(180L, batchB, rowWidth = 400f, candidatesContentWidth = 520f)
+            assertEquals(batchA.cloudCandidates, model.suggestions)
+            assertTrue(model.userWidened)
+            model.endAiTouch(200L, rowWidth = 400f, candidatesContentWidth = 520f)
+            assertEquals(batchB.cloudCandidates, model.suggestions)
+            assertFalse("R4: new answers after touch reset widened", model.userWidened)
+
+            // Tap on ✦ while widened in overlay -> shrinks straight to collapsed ✦; next tap opens to open (50%)!
+            widenNow()
+            assertTrue(model.toggleHandle(400f, 520f))
+            assertTrue("R4: overlay tap sparkle shrinks straight to collapsed", model.userShrunk)
+            assertFalse(model.userWidened)
+            assertEquals(0f, model.aiScrollX, 0.01f)
+            assertTrue(model.toggleHandle(400f, 520f))
+            assertFalse(model.userShrunk)
+            assertFalse("R4: next tap opens to open, not widest", model.userWidened)
+
+            // Candidates scrolled while widened -> shrinks to ✦ and clears widened.
+            widenNow()
+            assertTrue(model.onCandidateScrollStarted(400f, 520f))
+            assertTrue(model.userShrunk && !model.userWidened)
+            model.toggleHandle(400f, 520f)
+
+            // Next key -> clears widened.
+            widenNow()
+            model.onKey(300L, nextCode = "sjd", hasComposition = true)
+            assertFalse(model.userWidened)
+            assertEquals(0f, model.aiScrollX, 0.01f)
+            model.syncFromEngineState(300L, composingAiState("sjd", listOf("时间到", "时间段"), nativeCount = 6), 400f, 520f)
+
+            // Other code via syncFromEngineState -> clears widened even if suggestions text happens to match!
+            widenNow()
+            model.syncFromEngineState(400L, composingAiState("nh", listOf("时间到", "时间段"), nativeCount = 6), 400f, 520f)
+            assertFalse("R4: other code resets widened", model.userWidened)
+
+            // Row hidden -> clears widened.
+            widenNow()
+            model.onRowHidden()
+            assertFalse("R4: row hidden resets widened", model.userWidened)
+
+            // Commit -> clears widened and postCommit fills whole row unchanged.
+            widenNow()
+            model.syncFromEngineState(500L, postCommitAiState(listOf("继续", "下一步")), rowWidth = 400f)
+            assertFalse(model.userWidened)
+            assertEquals(AiRowMode.POST_COMMIT, model.resolveMode(400f, 0f))
+            assertFalse("R7: post-commit rejects area drag", model.beginAreaDrag(250f, 400f, 400f, 0f, handleW, 0f, 0f, 500f))
+        }
+
+        // Rule 5 & Rule 6: Free room widened has overlay panel look (shadow + opaqueBackdrop), trailing padding stays that of open;
+        // widened part belongs to AI for taps, left belongs to candidates, 300ms grace stays intact.
+        run {
+            val model = AiCandidateRowModel()
+            val freeState = composingAiState("sj", listOf("时间还没定", "时间来得及", "时间改到下午"), nativeCount = 2)
+            model.onKey(100L, nextCode = "sj", hasComposition = true)
+            model.syncFromEngineState(100L, freeState, rowWidth = 400f, candidatesContentWidth = 180f)
+            // Free room: open = 400 - 180 - 4 = 216, reserve = 80, widest = min(320, 420) = 320.
+            val openFree = model.computeGeometry(0f, 400f, 180f, handleW, closeW, freeGap, firstCandidateExtentPx = 80f, answersNeededWidthPx = 420f)
+            assertEquals(AiRowMode.FREE_ROOM, openFree.mode)
+            assertFalse(openFree.showShadow)
+            assertFalse(openFree.opaqueBackdrop)
+            assertEquals(0f, openFree.extraCandidateTrailingSpace, 0.01f)
+
+            assertTrue(model.beginAreaDrag(350f, openFree.width, 400f, 180f, handleW, freeGap, 80f, 420f))
+            assertTrue(model.updateAreaDrag(300f, slop, 400f, 180f, handleW, freeGap, 80f, 420f))
+            val midFree = model.computeGeometry(0f, 400f, 180f, handleW, closeW, freeGap, firstCandidateExtentPx = 80f, answersNeededWidthPx = 420f)
+            assertTrue("R5: widened freeRoom shows shadow", midFree.showShadow)
+            assertTrue("R5: widened freeRoom shows opaqueBackdrop", midFree.opaqueBackdrop)
+            assertEquals("R5: freeRoom trailing padding stays 0", 0f, midFree.extraCandidateTrailingSpace, 0.01f)
+
+            assertTrue(model.finishAreaDrag(400f, 180f, handleW, freeGap, 80f, 420f))
+            val wideFree = model.computeGeometry(0f, 400f, 180f, handleW, closeW, freeGap, firstCandidateExtentPx = 80f, answersNeededWidthPx = 420f)
+            assertEquals(320f, wideFree.width, 0.01f)
+            assertTrue(wideFree.showShadow && wideFree.opaqueBackdrop)
+
+            // R6: widened part [80, 184) belongs to AI; [0, 80) belongs to candidate 0!
+            val firstAi = freeState.cloudCandidates.first()
+            assertEquals(AiTouchOwner.CANDIDATES, model.touchOwnerAt(40f, wideFree, 500L, 0))
+            assertEquals(AiTapResult.CommitCandidate(0), model.resolveTap(500L, 40f, wideFree, 0, null))
+            assertEquals(AiTouchOwner.AI_HANDLE, model.touchOwnerAt(95f, wideFree, 500L, 1))
+            assertEquals(AiTapResult.ToggleHandle, model.resolveTap(500L, 95f, wideFree, 1, null))
+            assertEquals(AiTouchOwner.AI_CHIPS, model.touchOwnerAt(140f, wideFree, 500L, 1))
+            assertEquals(AiTapResult.CommitAi(firstAi), model.resolveTap(500L, 140f, wideFree, 1, firstAi))
+
+            // Tap ✦ while widened in freeRoom -> returns to open (no shadow/backdrop)!
+            assertTrue(model.toggleHandle(400f, 180f))
+            val backFree = model.computeGeometry(0f, 400f, 180f, handleW, closeW, freeGap, firstCandidateExtentPx = 80f, answersNeededWidthPx = 420f)
+            assertEquals(openFree.width, backFree.width, 0.01f)
+            assertFalse(backFree.showShadow)
+            assertFalse(backFree.opaqueBackdrop)
+
+            // Overlay widened: extraCandidateTrailingSpace stays openWidth (200), NOT widestWidth (320)!
+            val overlayState = composingAiState("sj", listOf("时间还没定", "时间来得及", "时间改到下午"), nativeCount = 6)
+            model.onKey(1000L, nextCode = "sj", hasComposition = true)
+            model.syncFromEngineState(1000L, overlayState, rowWidth = 400f, candidatesContentWidth = 520f)
+            val openOv = model.computeGeometry(0f, 400f, 520f, handleW, closeW, freeGap, firstCandidateExtentPx = 80f, answersNeededWidthPx = 420f)
+            // 300ms grace intact before drag
+            assertEquals(AiTouchOwner.CANDIDATES, model.touchOwnerAt(250f, openOv, 1100L, 3))
+            assertTrue(model.beginAreaDrag(350f, openOv.width, 400f, 520f, handleW, freeGap, 80f, 420f))
+            assertTrue(model.updateAreaDrag(220f, slop, 400f, 520f, handleW, freeGap, 80f, 420f))
+            assertTrue(model.finishAreaDrag(400f, 520f, handleW, freeGap, 80f, 420f))
+            val wideOv = model.computeGeometry(0f, 400f, 520f, handleW, closeW, freeGap, firstCandidateExtentPx = 80f, answersNeededWidthPx = 420f)
+            assertEquals(320f, wideOv.width, 0.01f)
+            assertEquals("R5: overlay trailing space stays openWidth", 200f, wideOv.extraCandidateTrailingSpace, 0.01f)
+            // Immediate tap on widened part commits AI (grace cleared by explicit user drag).
+            assertEquals(AiTouchOwner.AI_CHIPS, model.touchOwnerAt(140f, wideOv, 1150L, 1))
+            assertEquals(AiTapResult.CommitAi(overlayState.cloudCandidates.first()), model.resolveTap(1150L, 140f, wideOv, 1, overlayState.cloudCandidates.first()))
+        }
+
+        // Rule 7: Waiting ✦ without answers rejects area drag.
+        run {
+            val model = AiCandidateRowModel()
+            model.onKey(100L, nextCode = "sj", hasComposition = true)
+            model.setLoading(true)
+            assertFalse(model.beginAreaDrag(380f, 40f, 400f, 520f, handleW, freeGap, 80f, 0f))
+            val waiting = model.computeGeometry(0f, 400f, 520f, handleW, closeW, freeGap, firstCandidateExtentPx = 80f, answersNeededWidthPx = 0f)
+            assertEquals(40f, waiting.width, 0.01f)
+        }
+    }
+
+    @Test
+    fun swipeGrowRandom10000SequencesInvariants() {
+        val rng = Random(202701010359L)
+        val rowWidths = floatArrayOf(320f, 360f, 390f, 411f, 430f)
+        val codes = arrayOf("s", "sj", "sjd", "nh", "zg", "wm")
+        val handleW = 40f
+        val closeW = 40f
+        val freeGap = 4f
+        val slop = 6f
+
+        repeat(10_000) { seq ->
+            val model = AiCandidateRowModel()
+            var nowMs = 1000L
+            val rowWidth = rowWidths[rng.nextInt(rowWidths.size)]
+            var firstCandExtent = 0f
+            var candContentW = 0f
+            var answersNeeded = 0f
+            var code = codes[rng.nextInt(codes.size)]
+
+            fun setupTyping() {
+                val candCount = rng.nextInt(1, 10)
+                val c0 = rng.nextFloat() * 68f + 42f
+                firstCandExtent = c0 + 6f
+                candContentW = firstCandExtent + (candCount - 1) * (rng.nextFloat() * 30f + 42f)
+                answersNeeded = rng.nextFloat() * 520f + 100f
+                model.onKey(nowMs, nextCode = code, hasComposition = true)
+                if (rng.nextInt(5) != 0) {
+                    val aiCount = rng.nextInt(1, 6)
+                    val texts = List(aiCount) { "答_${code}_$it" }
+                    model.syncFromEngineState(
+                        nowMs,
+                        composingAiState(code, texts, nativeCount = candCount),
+                        rowWidth = rowWidth,
+                        candidatesContentWidth = candContentW,
+                    )
+                } else {
+                    model.setLoading(true)
+                }
+            }
+
+            setupTyping()
+
+            repeat(12) { step ->
+                nowMs += rng.nextLong(15L, 200L)
+                when (rng.nextInt(10)) {
+                    0, 1, 2 -> { // Full area swipe gesture (down -> move(s) -> up/cancel)
+                        val geo = model.computeGeometry(0f, rowWidth, candContentW, handleW, closeW, freeGap, firstCandidateExtentPx = firstCandExtent, answersNeededWidthPx = answersNeeded)
+                        val startX = rowWidth * 0.3f + rng.nextFloat() * (rowWidth * 0.7f)
+                        if (model.beginAreaDrag(startX, geo.width, rowWidth, candContentW, handleW, freeGap, firstCandExtent, answersNeeded)) {
+                            repeat(rng.nextInt(1, 5)) {
+                                val nextX = -80f + rng.nextFloat() * (rowWidth + 160f)
+                                model.updateAreaDrag(nextX, slop, rowWidth, candContentW, handleW, freeGap, firstCandExtent, answersNeeded)
+                                val mid = model.computeGeometry(0f, rowWidth, candContentW, handleW, closeW, freeGap, firstCandidateExtentPx = firstCandExtent, answersNeededWidthPx = answersNeeded)
+                                val minAllowed = minOf(AiCandidateRowModel.minHandleWidth(rowWidth, handleW), mid.openWidth)
+                                assertTrue(
+                                    "seq=$seq step=$step mid-drag width ${mid.width} outside [$minAllowed, ${mid.widestWidth}]",
+                                    mid.width >= minAllowed - 0.01f && mid.width <= mid.widestWidth + 0.01f,
+                                )
+                            }
+                            if (rng.nextInt(8) == 0) {
+                                model.cancelAreaDrag()
+                            } else {
+                                model.finishAreaDrag(rowWidth, candContentW, handleW, freeGap, firstCandExtent, answersNeeded)
+                            }
+                            assertFalse("seq=$seq step=$step stuck in draggingArea", model.draggingArea)
+                        }
+                    }
+                    3 -> { // Handle drag
+                        val startX = rowWidth * 0.3f + rng.nextFloat() * (rowWidth * 0.7f)
+                        if (model.beginHandleDrag(startX, rowWidth, rowWidth, candContentW, handleW, freeGap, firstCandExtent, answersNeeded)) {
+                            model.updateHandleDrag(rng.nextFloat() * rowWidth, rowWidth, rowWidth, handleW, candContentW, freeGap, firstCandExtent, answersNeeded)
+                            val vel = (rng.nextFloat() - 0.5f) * 1400f
+                            model.finishHandleDrag(vel, 420f, rowWidth, handleW, candContentW, freeGap, firstCandExtent, answersNeeded)
+                            assertFalse("seq=$seq step=$step stuck in draggingHandle", model.draggingHandle)
+                        }
+                    }
+                    4 -> model.toggleHandle(rowWidth, candContentW)
+                    5 -> model.onCandidateScrollStarted(rowWidth, candContentW)
+                    6 -> {
+                        code = codes[rng.nextInt(codes.size)]
+                        setupTyping()
+                    }
+                    7 -> { // Refresh same or new answers
+                        val same = rng.nextBoolean() && model.suggestions.isNotEmpty()
+                        val texts = if (same) model.suggestions.map { it.text } else List(rng.nextInt(1, 5)) { "新_${code}_$it" }
+                        if (!same) answersNeeded = rng.nextFloat() * 520f + 100f
+                        model.syncFromEngineState(
+                            nowMs,
+                            composingAiState(code, texts, nativeCount = 3),
+                            rowWidth = rowWidth,
+                            candidatesContentWidth = candContentW,
+                        )
+                    }
+                    8 -> {
+                        if (rng.nextBoolean()) {
+                            model.onRowHidden()
+                        } else {
+                            model.syncFromEngineState(nowMs, postCommitAiState(listOf("后1", "后2")), rowWidth = rowWidth)
+                        }
+                    }
+                    else -> {
+                        if (model.pointerActive) {
+                            model.endAiTouch(nowMs, rowWidth, candContentW)
+                        } else {
+                            model.beginAiTouch()
+                        }
+                    }
+                }
+
+                val geo = model.computeGeometry(0f, rowWidth, candContentW, handleW, closeW, freeGap, firstCandidateExtentPx = firstCandExtent, answersNeededWidthPx = answersNeeded)
+                if (geo.visible) {
+                    val minAllowed = minOf(AiCandidateRowModel.minHandleWidth(rowWidth, handleW), geo.openWidth)
+                    assertTrue(
+                        "seq=$seq step=$step width ${geo.width} outside [$minAllowed, ${geo.widestWidth}]",
+                        geo.width >= minAllowed - 0.01f && geo.width <= geo.widestWidth + 0.01f,
+                    )
+                    if (geo.mode == AiRowMode.OVERLAY_EXPANDED || geo.mode == AiRowMode.OVERLAY_SHRUNK ||
+                        geo.mode == AiRowMode.OVERLAY_DRAGGING || geo.mode == AiRowMode.FREE_ROOM
+                    ) {
+                        val reserve = AiCandidateRowModel.firstCandidateReserve(rowWidth, firstCandExtent)
+                        if (geo.openWidth <= rowWidth - reserve + 0.01f) {
+                            assertTrue(
+                                "seq=$seq step=$step first candidate covered: areaLeft=${geo.areaLeft} < reserve=$reserve (row=$rowWidth, w=${geo.width}, open=${geo.openWidth}, widest=${geo.widestWidth})",
+                                geo.areaLeft >= reserve - 0.05f,
+                            )
+                        }
+                    }
+                }
+                assertFalse("seq=$seq step=$step stuck in draggingArea", model.draggingArea)
+                assertFalse("seq=$seq step=$step stuck in draggingHandle", model.draggingHandle)
+            }
+        }
+    }
+
+    @Test
+    fun mf1MidGlideTapPreservesDisplayedRectsAndCancelsSafely() {
+        val model = AiCandidateRowModel()
+        model.onKey(nowMs = 100L, nextCode = "sj", hasComposition = true)
+        model.syncFromEngineState(
+            nowMs = 100L,
+            state = composingAiState("sj", listOf("时间还没定", "时间来得及", "时间改到下午"), nativeCount = 6),
+            rowWidth = 400f,
+            candidatesContentWidth = 520f,
+        )
+        // Start a widen to 320, then sample mid-glide at animatedOverlayWidthPx = 210.
+        assertTrue(model.beginAreaDrag(350f, 200f, 400f, 520f, 40f, 4f, 80f, 460f))
+        assertTrue(model.updateAreaDrag(290f, 6f, 400f, 520f, 40f, 4f, 80f, 460f))
+        assertTrue(model.finishAreaDrag(400f, 520f, 40f, 4f, 80f, 460f))
+        val midGlide = model.computeGeometry(0f, 400f, 520f, 40f, 40f, 4f, animatedOverlayWidthPx = 210f, firstCandidateExtentPx = 80f, answersNeededWidthPx = 460f)
+        // Finger lands on AI chips mid-glide at 210: beginAreaDrag keeps chipsLeft identical (no 110px jump).
+        assertTrue(model.beginAreaDrag(300f, midGlide.width, 400f, 520f, 40f, 4f, 80f, 460f))
+        val afterDown = model.computeGeometry(0f, 400f, 520f, 40f, 40f, 4f, animatedOverlayWidthPx = null, firstCandidateExtentPx = 80f, answersNeededWidthPx = 460f)
+        assertEquals("MF1: mid-glide touch must not shift chipsLeft", midGlide.chipsLeft, afterDown.chipsLeft, 0.01f)
+        model.cancelAreaDrag()
+
+        // Handle drag mid-glide must also start from displayed width 210, not snap to 320.
+        assertTrue(model.beginHandleDrag(200f, 400f, 400f, 520f, 40f, 4f, 80f, 460f, currentDisplayedWidth = 210f))
+        assertEquals("MF1: mid-glide handle drag starts at displayed width", 210f, model.dragWidthPx, 0.01f)
+        model.cancelHandleDrag()
+
+        // View contract: every animator cancel goes through cancelAiWidthAnimator (which nulls reference before cancel),
+        // and ACTION_DOWN freezes both AI_HANDLE and AI_CHIPS without clearing animatedOverlayWidthPx prematurely.
+        val viewSrc = java.io.File("src/main/kotlin/ink/rea/keytao_app/KeytaoKeyboardView.kt").readText()
+        assertFalse(
+            "MF1: no raw aiWidthAnimator?.cancel() calls may remain in KeytaoKeyboardView.kt",
+            viewSrc.contains("aiWidthAnimator?.cancel()"),
+        )
+        val cancelHelper = viewSrc
+            .substringAfter("private fun cancelAiWidthAnimator(")
+            .substringBefore("private fun animateAiOverlayWidth(")
+        assertTrue(
+            "MF1: cancelAiWidthAnimator must null aiWidthAnimator before calling anim?.cancel()",
+            cancelHelper.indexOf("aiWidthAnimator = null") in 0 until cancelHelper.indexOf("anim?.cancel()"),
+        )
+        val downBlock = viewSrc
+            .substringAfter("if (owner == AiTouchOwner.AI_HANDLE || owner == AiTouchOwner.AI_CHIPS)")
+            .substringBefore("aiRowModel.beginAiTouch()")
+        assertTrue(
+            "MF1/S6: ACTION_DOWN for both AI_HANDLE and AI_CHIPS cancels glide via cancelAiWidthAnimator(clearAnimatedWidth = false)",
+            downBlock.contains("cancelAiWidthAnimator(clearAnimatedWidth = false)") &&
+                downBlock.indexOf("cancelAiWidthAnimator(clearAnimatedWidth = false)") < downBlock.indexOf("if (owner == AiTouchOwner.AI_CHIPS && !aiRowModel.isPostCommit)"),
+        )
+    }
+
+    @Test
+    fun mf5ClampReanchorReleaseDirectionFollowsLastRealMovement() {
+        val model = AiCandidateRowModel()
+        val handleW = 40f
+        val freeGap = 4f
+        val slop = 6f
+        model.onKey(nowMs = 100L, nextCode = "sj", hasComposition = true)
+        model.syncFromEngineState(
+            nowMs = 100L,
+            state = composingAiState("sj", listOf("时间还没定", "时间来得及", "时间改到下午", "时间太赶了"), nativeCount = 6),
+            rowWidth = 400f,
+            candidatesContentWidth = 520f,
+        )
+
+        // Case A: Start at open (200), drag right +40 (clamped & re-anchored), then drag left -35 (widening to 235) -> must widen!
+        assertTrue(model.beginAreaDrag(300f, 200f, 400f, 520f, handleW, freeGap, 80f, 460f))
+        assertTrue(model.updateAreaDrag(340f, slop, 400f, 520f, handleW, freeGap, 80f, 460f))
+        assertTrue(model.updateAreaDrag(305f, slop, 400f, 520f, handleW, freeGap, 80f, 460f))
+        assertEquals(235f, model.areaDragWidthPx, 0.01f)
+        assertEquals(0f, model.aiScrollX, 0.01f)
+        assertTrue(model.updateAreaDrag(307f, slop, 400f, 520f, handleW, freeGap, 80f, 460f)) // the finger trembles while it lifts
+        assertTrue("MF5-A: release after leftward move from clamp must widen", model.finishAreaDrag(400f, 520f, handleW, freeGap, 80f, 460f))
+        assertTrue(model.userWidened)
+
+        // Case B: Start at widest (320) with scroll 100, drag left past maxScroll (140), then drag right back to scroll 0 & width 280
+        // while still left of startX -> must close to open!
+        model.aiScrollX = 100f
+        assertTrue(model.beginAreaDrag(350f, 320f, 400f, 520f, handleW, freeGap, 80f, 460f))
+        assertTrue(model.updateAreaDrag(150f, slop, 400f, 520f, handleW, freeGap, 80f, 460f))
+        assertTrue(model.updateAreaDrag(330f, slop, 400f, 520f, handleW, freeGap, 80f, 460f))
+        assertEquals(280f, model.areaDragWidthPx, 0.01f)
+        assertEquals(0f, model.aiScrollX, 0.01f)
+        assertFalse("MF5-B: release after rightward move from maxScroll clamp must return to open", model.finishAreaDrag(400f, 520f, handleW, freeGap, 80f, 460f))
+        assertFalse(model.userWidened)
+    }
+
+    @Test
+    fun mf6WaitingMarkNeverTakesOpenWidthAndKeyOrSecondFingerEndsDrag() {
+        val model = AiCandidateRowModel()
+        model.onKey(nowMs = 100L, nextCode = "sj", hasComposition = true)
+        model.syncFromEngineState(
+            nowMs = 100L,
+            state = composingAiState("sj", listOf("时间还没定", "时间来得及", "时间改到下午"), nativeCount = 6),
+            rowWidth = 400f,
+            candidatesContentWidth = 520f,
+        )
+        // Finger is actively dragging AI area when second thumb types next key.
+        assertTrue(model.beginAreaDrag(350f, 200f, 400f, 520f, 40f, 4f, 80f, 460f))
+        assertTrue(model.updateAreaDrag(270f, 6f, 400f, 520f, 40f, 4f, 80f, 460f))
+        model.beginAiTouch()
+        assertTrue(model.pointerActive && model.draggingArea)
+
+        model.onKey(nowMs = 200L, nextCode = "sjd", hasComposition = true)
+        model.setLoading(true)
+        assertFalse("MF6: onKey must clear pointerActive", model.pointerActive)
+        assertFalse("MF6: onKey must clear draggingArea", model.draggingArea)
+        assertEquals(AiRowMode.OVERLAY_SHRUNK, model.resolveMode(400f, 520f))
+        assertEquals(
+            "MF6: waiting sparkle without answers must return handle width (40), never open (200)",
+            40f,
+            model.targetTypingWidth(400f, 520f, 40f, 4f, 80f, 0f),
+            0.01f,
+        )
+        assertEquals(
+            "MF6: computeGeometry for waiting sparkle must ignore stale animated width and stay at 40",
+            40f,
+            model.computeGeometry(0f, 400f, 520f, 40f, 40f, 4f, animatedOverlayWidthPx = 200f).width,
+            0.01f,
+        )
+
+        // Next code's answers must NOT be blocked by stale pointerActive.
+        model.syncFromEngineState(
+            nowMs = 250L,
+            state = composingAiState("sjd", listOf("时间到"), nativeCount = 6),
+            rowWidth = 400f,
+            candidatesContentWidth = 520f,
+        )
+        assertEquals(listOf("时间到"), model.suggestions.map { it.text })
+
+        // View contract: notifyTypingKeyPressed and ACTION_POINTER_DOWN reset AI touch/drag state.
+        val viewSrc = java.io.File("src/main/kotlin/ink/rea/keytao_app/KeytaoKeyboardView.kt").readText()
+        val keyBlock = viewSrc
+            .substringAfter("internal fun notifyTypingKeyPressed()")
+            .substringBefore("internal fun setAiPanelWorking(")
+        assertTrue("MF6: notifyTypingKeyPressed must call resetAiTouch(cancelled = true)", keyBlock.contains("resetAiTouch(cancelled = true)"))
+        val pointerDownBlock = viewSrc
+            .substringAfter("MotionEvent.ACTION_POINTER_DOWN ->")
+            .substringBefore("MotionEvent.ACTION_MOVE ->")
+        assertTrue("MF6: ACTION_POINTER_DOWN must reset active AI touch", pointerDownBlock.contains("aiTouchOwner != AiTouchOwner.NONE") && pointerDownBlock.contains("resetAiTouch(cancelled = true)"))
+    }
+
+    @Test
+    fun smallFixesSingleChipMeasureWindowVisibilityAndFreeRoomTalkBack() {
+        val viewSrc = java.io.File("src/main/kotlin/ink/rea/keytao_app/KeytaoKeyboardView.kt").readText()
+        // Small 2: refreshAiAreaDragFrame reuses measurements and passes chipsMeasured = true to buildAiChipRects.
+        val dragFrameFn = viewSrc
+            .substringAfter("private fun refreshAiAreaDragFrame(")
+            .substringBefore("private fun refreshAiChipScrollFrame(")
+        assertFalse("S2: refreshAiAreaDragFrame must not re-measure via aiAnswersNeededWidthPx", dragFrameFn.contains("aiAnswersNeededWidthPx"))
+        assertTrue("S2: refreshAiAreaDragFrame must pass chipsMeasured = true", dragFrameFn.contains("chipsMeasured = true"))
+
+        // Small 5: onWindowVisibilityChanged resets AI touch.
+        val visBlock = viewSrc
+            .substringAfter("override fun onWindowVisibilityChanged(")
+            .substringBefore("private fun showPointerCandidateMenu(")
+        assertTrue("S5: onWindowVisibilityChanged must call resetAiTouch(cancelled = true)", visBlock.contains("resetAiTouch(cancelled = true)"))
+
+        // Small 7: TalkBack label/hint for widened FREE_ROOM announces expanded/collapse.
+        val a11yBlock = viewSrc
+            .substringAfter("val isWidenedFreeRoom =")
+            .substringBefore("aiChipRects.forEachIndexed")
+        assertTrue("S7: widened FREE_ROOM handle must announce expanded/collapse", a11yBlock.contains("isWidenedFreeRoom -> \"AI 联想，已展开\"") && a11yBlock.contains("isWidenedFreeRoom -> \"收起\""))
+    }
 }

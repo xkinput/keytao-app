@@ -168,6 +168,7 @@ class KeytaoSenseVoiceTest {
         private var silencedCallback: (() -> Unit)? = null
         val started = AtomicBoolean(false)
         val releaseCount = AtomicInteger(0)
+        val released = CountDownLatch(1)
 
         fun enqueueChunk(samples: ShortArray) {
             queue.put(Item.Chunk(samples))
@@ -206,6 +207,7 @@ class KeytaoSenseVoiceTest {
 
         override fun stopAndRelease() {
             releaseCount.incrementAndGet()
+            released.countDown()
             queue.offer(Item.Code(-1))
         }
     }
@@ -416,7 +418,7 @@ class KeytaoSenseVoiceTest {
             Thread.sleep(60)
 
             assertFalse(serviceCb.events.any { it.startsWith("partial:") || it.startsWith("result:") || it.startsWith("error:") })
-            assertTrue(audio.releaseCount.get() >= 1)
+            assertTrue(audio.released.await(3, TimeUnit.SECONDS))
         } finally {
             controller.shutdown()
         }
@@ -582,7 +584,7 @@ class KeytaoSenseVoiceTest {
             val endIdx = cb.events.indexOf("end:1")
             val resIdx = cb.events.indexOf("result:1:按键结束文本")
             assertTrue("endOfSpeech must precede result: ${cb.events}", endIdx in 0 until resIdx)
-            assertTrue(audio.releaseCount.get() >= 1)
+            assertTrue(audio.released.await(3, TimeUnit.SECONDS))
         } finally {
             controller.shutdown()
         }
@@ -619,7 +621,7 @@ class KeytaoSenseVoiceTest {
             assertNull(cb.lastResult)
             assertEquals(1, engine.startCount.get())
             assertEquals(0, engine.finishCount.get())
-            assertTrue(audio.releaseCount.get() >= 1)
+            assertTrue(audio.released.await(3, TimeUnit.SECONDS))
         } finally {
             controller.shutdown()
         }
@@ -947,7 +949,7 @@ class KeytaoSenseVoiceTest {
             engine.activeListener?.onUpdate("停顿两秒", "", 0.001f, true, 2_000)
             assertTrue(cb.terminalLatch.await(3, TimeUnit.SECONDS))
             assertEquals("停顿两秒结束", cb.lastResult)
-            assertTrue(audio.releaseCount.get() >= 1)
+            assertTrue(audio.released.await(3, TimeUnit.SECONDS))
         } finally {
             controller.shutdown()
         }
@@ -977,7 +979,7 @@ class KeytaoSenseVoiceTest {
             assertTrue(cb.terminalLatch.await(3, TimeUnit.SECONDS))
             assertEquals("来电前说的话", cb.lastResult)
             assertNull(cb.lastError)
-            assertTrue(audio.releaseCount.get() >= 1)
+            assertTrue(audio.released.await(3, TimeUnit.SECONDS))
         } finally {
             controller.shutdown()
         }
@@ -1003,7 +1005,7 @@ class KeytaoSenseVoiceTest {
             clock.addAndGet(1_200L)
             assertTrue(cb.terminalLatch.await(3, TimeUnit.SECONDS))
             assertEquals(SpeechRecognizer.ERROR_AUDIO, cb.lastError)
-            assertTrue(audio.releaseCount.get() >= 1)
+            assertTrue(audio.released.await(3, TimeUnit.SECONDS))
         } finally {
             controller.shutdown()
         }

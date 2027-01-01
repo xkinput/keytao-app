@@ -2,7 +2,7 @@ import UIKit
 
 /// Inline AI suggestion area that lives directly inside the candidate row.
 /// Never allocates blur layers or cached bitmaps, and reuses its chip buttons.
-final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
+final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     static let softEdgeWidth: CGFloat = 14
     private static let trailingFadeWidth: CGFloat = 14
 
@@ -23,9 +23,16 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
     var onHandleDragChanged: ((CGFloat) -> Void)?
     var onHandleDragEnded: ((CGFloat) -> Void)?
     var onHandleDragCancelled: (() -> Void)?
+    var onAreaDragBegan: ((CGFloat, CGFloat) -> Void)?
+    var onAreaDragChanged: ((CGFloat) -> CGFloat)?
+    var onAreaDragEnded: ((CGFloat) -> KeyTaoCandidateAiAreaDragResult)?
+    var onAreaDragCancelled: (() -> Void)?
+    var onScrollOffsetChanged: ((CGFloat) -> Void)?
+    var shouldPassThroughTouch: ((Int64) -> Bool)?
 
     private let handleControl = KeyTaoIOSAiHandleControl()
     private let scroll = UIScrollView()
+    private let areaPan = UIPanGestureRecognizer()
     private let dismissButton = KeyTaoIOSCloseButton()
     private let softEdgeLayer = CAGradientLayer()
     private let panelLayer = CAShapeLayer()
@@ -54,8 +61,38 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
     private(set) var usesHabitSparkleColorForTesting = false
     var sparkleColorForTesting: UIColor? { handleControl.tintColor }
     var scrollContentOffsetXForTesting: CGFloat { scroll.contentOffset.x }
+    var isScrollFlingActiveForTesting: Bool { flingDisplayLink != nil }
+    var isTrailingFadeHiddenForTesting: Bool { trailingFadeLayer.isHidden }
+    var displayedPanelWidth: CGFloat {
+        let frameW = layer.presentation()?.frame.width ?? frame.width
+        guard frameW > 0 else { return currentLayout.width }
+        let handleMinX = handleControl.layer.presentation()?.frame.minX ?? handleControl.frame.minX
+        return max(0, frameW - handleMinX)
+    }
+    func answersNeededWidth(handleWidth: CGFloat) -> CGFloat {
+        guard !candidates.isEmpty, scroll.contentSize.width > 0 else { return 0 }
+        return handleWidth + scroll.contentSize.width
+    }
     func setScrollOffsetForTesting(_ x: CGFloat) {
+        stopScrollFling()
         scroll.setContentOffset(CGPoint(x: x, y: 0), animated: false)
+        if currentLayout.placement != .afterCommit {
+            onScrollOffsetChanged?(x)
+        }
+        updateTrailingFadeLayer()
+    }
+    func simulateAreaDragBeganForTesting(atX x: CGFloat) {
+        beginAreaPan(startX: x, currentX: x)
+    }
+    func simulateAreaDragChangedForTesting(toX x: CGFloat) {
+        changeAreaPan(toX: x)
+    }
+    @discardableResult
+    func simulateAreaDragEndedForTesting(velocityX: CGFloat) -> KeyTaoCandidateAiAreaDragResult? {
+        endAreaPan(velocityX: velocityX)
+    }
+    func stepScrollFlingForTesting(dt: CGFloat) {
+        stepScrollFling(dt: dt)
     }
     func simulateScrollGlideForTesting() {
         scrollViewWillBeginDragging(scroll)
@@ -102,6 +139,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
     }
 
     private var areaFillColor: UIColor = .clear
+    private var overlayFillColor: UIColor = .clear
     private var areaFillIsOpaque = true
     private var softEdgeColor: UIColor = .clear
     private var panelCornerRadius: CGFloat = 10
@@ -109,6 +147,13 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
 
     private var isScrollDragging = false
     private var isChipPressed = false
+    private var isAreaPanning = false
+    private var isScrollDecelerating = false
+    private var flingBrakedForTouch = false
+    private var flingBrakedEventTimestamp: TimeInterval?
+    private var flingDisplayLink: CADisplayLink?
+    private var flingVelocityX: CGFloat = 0
+    private var flingLastTimestamp: CFTimeInterval = 0
     private var lastTouchDownTimeMs: Int64 = 0
     private var lastTouchDownPointInSuperview: CGPoint = .zero
     private var backgroundTapStartInSuperview: CGPoint?
@@ -132,6 +177,12 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         scroll.delegate = self
         scroll.hideEdgeEffects()
 
+        areaPan.maximumNumberOfTouches = 1
+        areaPan.delegate = self
+        areaPan.addTarget(self, action: #selector(handleAreaPan(_:)))
+        areaPan.isEnabled = false
+        scroll.addGestureRecognizer(areaPan)
+
         dismissButton.accessibilityLabel = "关闭 AI 联想"
         dismissButton.accessibilityIdentifier = "keytao-cloud-dismiss"
         dismissButton.addTarget(self, action: #selector(handleDismissTouchDown), for: .touchDown)
@@ -151,6 +202,12 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             guard let self else { return }
             if wasTap {
                 self.onHandleDragCancelled?()
+                if self.isScrollDecelerating || self.flingBrakedForTouch {
+                    self.flingBrakedForTouch = false
+                    self.flingBrakedEventTimestamp = nil
+                    self.stopScrollFling()
+                    return
+                }
                 self.onTap?(TapEvent(
                     pointInSuperview: point,
                     touchDownTimeMs: downMs,
@@ -187,6 +244,46 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
 
     required init?(coder: NSCoder) { nil }
 
+    deinit {
+        stopScrollFling()
+    }
+
+    override var isHidden: Bool {
+        didSet {
+            if isHidden && !oldValue {
+                cancelActiveInteractions()
+            }
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            cancelActiveInteractions()
+        }
+    }
+
+    func cancelActiveInteractions() {
+        let hadInteraction = isScrollDragging || isChipPressed || isAreaPanning || isScrollDecelerating
+        for chip in chipPool {
+            chip.cancelLongPress()
+        }
+        handleControl.cancelActiveDrag()
+        if isAreaPanning {
+            isAreaPanning = false
+            onAreaDragCancelled?()
+        }
+        isScrollDragging = false
+        isChipPressed = false
+        flingBrakedForTouch = false
+        flingBrakedEventTimestamp = nil
+        backgroundTapStartInSuperview = nil
+        stopScrollFling()
+        if hadInteraction {
+            notifyInteractionChanged()
+        }
+    }
+
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
         guard !isHidden, isUserInteractionEnabled, alpha > 0.01 else { return false }
         let leftInset = currentLayout.showsSoftEdge ? Self.softEdgeWidth : 0
@@ -202,7 +299,26 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard let hit = super.hitTest(point, with: event) else { return nil }
         if event == nil || event?.type == .touches {
-            lastTouchDownTimeMs = Self.currentTimeMs()
+            let nowMs = Self.currentTimeMs()
+            if shouldPassThroughTouch?(nowMs) == true {
+                return nil
+            }
+            if isScrollDecelerating {
+                stopScrollFling()
+                flingBrakedForTouch = true
+                flingBrakedEventTimestamp = event?.timestamp
+                lastTouchDownTimeMs = nowMs
+                lastTouchDownPointInSuperview = convert(point, to: superview)
+                return self
+            }
+            if flingBrakedForTouch {
+                if let event, event.timestamp == flingBrakedEventTimestamp {
+                    return self
+                }
+                flingBrakedForTouch = false
+                flingBrakedEventTimestamp = nil
+            }
+            lastTouchDownTimeMs = nowMs
             lastTouchDownPointInSuperview = convert(point, to: superview)
         }
         return hit
@@ -210,6 +326,10 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
+        if flingBrakedForTouch {
+            backgroundTapStartInSuperview = nil
+            return
+        }
         if let touch = touches.first {
             lastTouchDownTimeMs = Self.currentTimeMs()
             let point = touch.location(in: superview)
@@ -226,6 +346,12 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
+        if flingBrakedForTouch {
+            flingBrakedForTouch = false
+            flingBrakedEventTimestamp = nil
+            backgroundTapStartInSuperview = nil
+            return
+        }
         guard let start = backgroundTapStartInSuperview, let touch = touches.first else {
             backgroundTapStartInSuperview = nil
             return
@@ -245,6 +371,8 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesCancelled(touches, with: event)
+        flingBrakedForTouch = false
+        flingBrakedEventTimestamp = nil
         backgroundTapStartInSuperview = nil
     }
 
@@ -289,15 +417,39 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         if scroll.isHidden != scrollHidden {
             scroll.isHidden = scrollHidden
         }
+        let useAreaPan = (currentLayout.placement == .overlay || currentLayout.placement == .freeRoom)
+            && !scrollHidden && !candidates.isEmpty
+        if scroll.isScrollEnabled == useAreaPan {
+            scroll.isScrollEnabled = !useAreaPan
+        }
+        if areaPan.isEnabled != useAreaPan {
+            areaPan.isEnabled = useAreaPan
+        }
         let scrollTop = max(0, yOffset * 2)
         let scrollFrame = CGRect(x: scrollX, y: scrollTop, width: scrollWidth, height: max(0, h - scrollTop))
         if scroll.frame != scrollFrame {
             scroll.frame = scrollFrame
         }
 
-        let showFade = !scrollHidden
-            && (currentLayout.placement == .overlay || (currentLayout.placement == .afterCommit && areaFillIsOpaque))
+        let targetChipHeight = Self.chipHeight(forBarHeight: h)
+        if abs(targetChipHeight - lastTargetChipHeight) > 0.5 || abs(scrollFrame.height - lastChipsScrollHeight) > 0.5 {
+            lastTargetChipHeight = targetChipHeight
+            lastChipsScrollHeight = scrollFrame.height
+            for chip in chipPool where !chip.isHidden {
+                chip.updateFixedHeight(targetChipHeight)
+            }
+            layoutChipsInScroll(scrollHeight: scrollFrame.height, chipHeight: targetChipHeight)
+        }
+        updateTrailingFadeLayer()
+    }
+
+    private func updateTrailingFadeLayer() {
+        let scrollFrame = scroll.frame
+        let scrollWidth = scrollFrame.width
+        let showFade = !scroll.isHidden
+            && (currentLayout.showsSoftEdge || (currentLayout.placement == .afterCommit && areaFillIsOpaque))
             && scrollWidth > Self.trailingFadeWidth * 2
+            && (scroll.contentSize.width - scroll.contentOffset.x) > scrollWidth + 1
         if trailingFadeLayer.isHidden != !showFade {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -309,7 +461,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
                 x: scrollFrame.maxX - Self.trailingFadeWidth,
                 y: 0,
                 width: Self.trailingFadeWidth,
-                height: h
+                height: bounds.height
             )
             if trailingFadeLayer.frame != fadeFrame {
                 CATransaction.begin()
@@ -317,16 +469,6 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
                 trailingFadeLayer.frame = fadeFrame
                 CATransaction.commit()
             }
-        }
-
-        let targetChipHeight = Self.chipHeight(forBarHeight: h)
-        if abs(targetChipHeight - lastTargetChipHeight) > 0.5 || abs(scrollFrame.height - lastChipsScrollHeight) > 0.5 {
-            lastTargetChipHeight = targetChipHeight
-            lastChipsScrollHeight = scrollFrame.height
-            for chip in chipPool where !chip.isHidden {
-                chip.updateFixedHeight(targetChipHeight)
-            }
-            layoutChipsInScroll(scrollHeight: scrollFrame.height, chipHeight: targetChipHeight)
         }
     }
 
@@ -363,7 +505,10 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             return
         }
         switch currentLayout.placement {
-        case .hidden, .freeRoom:
+        case .hidden:
+            panelLayer.isHidden = true
+            softEdgeLayer.isHidden = true
+        case .freeRoom where !currentLayout.showsSoftEdge:
             panelLayer.isHidden = true
             softEdgeLayer.isHidden = true
         case .afterCommit:
@@ -380,7 +525,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
                 }
                 panelLayer.fillColor = areaFillColor.cgColor
             }
-        case .overlay:
+        case .overlay, .freeRoom:
             let edge = Self.softEdgeWidth
             let panelRect = CGRect(
                 x: edge,
@@ -396,7 +541,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             let radius = min(panelCornerRadius, panelRect.height * 0.34, panelRect.width * 0.5)
             panelLayer.isHidden = false
             panelLayer.frame = bounds
-            panelLayer.fillColor = areaFillColor.cgColor
+            panelLayer.fillColor = overlayFillColor.cgColor
             if lastPanelBounds != bounds || lastPanelPlacement != .overlay || abs(lastPanelCornerRadius - radius) > 0.25 {
                 let panelPath = UIBezierPath(
                     roundedRect: panelRect,
@@ -426,9 +571,29 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         }
     }
 
-    func updateLayoutFrameOnly(_ layout: KeyTaoCandidateAiRowLayout) {
+    func updateLayoutFrameOnly(_ layout: KeyTaoCandidateAiRowLayout, scrollX: CGFloat? = nil) {
         currentLayout = layout
+        if let scrollX {
+            syncTypingScrollOffset(scrollX)
+        }
         setNeedsLayout()
+        updateBackgroundLayers()
+    }
+
+    func syncTypingScrollOffset(_ scrollX: CGFloat) {
+        guard !isAreaPanning, !isScrollDecelerating, currentLayout.placement != .afterCommit else { return }
+        if abs(scroll.contentOffset.x - scrollX) > 0.25 {
+            scroll.setContentOffset(CGPoint(x: scrollX, y: 0), animated: false)
+            updateTrailingFadeLayer()
+        }
+    }
+
+    func resetScrollToStart() {
+        stopScrollFling()
+        if scroll.contentOffset.x != 0 {
+            scroll.setContentOffset(.zero, animated: false)
+            updateTrailingFadeLayer()
+        }
     }
 
     func setSparkleLoadingPhase(_ phase: CGFloat?) {
@@ -453,6 +618,8 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         lastChipsScrollHeight = 0
         isScrollDragging = false
         isChipPressed = false
+        isAreaPanning = false
+        stopScrollFling()
         scroll.contentSize = .zero
         scroll.setContentOffset(.zero, animated: false)
         CATransaction.begin()
@@ -544,8 +711,10 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             accent: accentCandidates.first ?? fgRgba,
             isDark: isDark
         )
+        overlayFillColor = overlayBase.uiColor
         let effectiveAreaBase: KeyTaoRgba = switch layout.placement {
         case .overlay: overlayBase
+        case .freeRoom where layout.showsSoftEdge: overlayBase
         case .afterCommit: barBase
         case .freeRoom, .hidden: barBase
         }
@@ -573,7 +742,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             areaFillColor = effectiveAreaBase.uiColor
             areaFillIsOpaque = true
         }
-        trailingFadeColor = effectiveAreaBase.uiColor
+        trailingFadeColor = (layout.placement == .afterCommit ? effectiveAreaBase : overlayBase).uiColor
         panelCornerRadius = max(8, min(14, style.cornerRadius + 4))
         softEdgeColor = isDark
             ? UIColor.black.withAlphaComponent(0.32)
@@ -591,7 +760,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             softEdgeColor.withAlphaComponent(softEdgeColor.cgColor.alpha * 0.55).cgColor,
             softEdgeColor.cgColor,
         ]
-        panelLayer.fillColor = areaFillColor.cgColor
+        panelLayer.fillColor = (layout.placement == .afterCommit ? areaFillColor : overlayFillColor).cgColor
         CATransaction.commit()
 
         usesHabitSparkleColorForTesting = layout.usesHabitSparkleColor
@@ -599,7 +768,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             ? Self.habitSparkleColor.uiColor
             : accentRgba.uiColor
         let handleVisible = !candidates.isEmpty
-        let handleInteractive = handleVisible && (layout.placement == .overlay || layout.placement == .freeRoom)
+        let handleInteractive = handleVisible && (layout.placement == .overlay || (layout.placement == .freeRoom && layout.showsSoftEdge))
         handleControl.isDraggable = handleInteractive
         handleControl.isUserInteractionEnabled = handleInteractive
         handleControl.showsBackdropPill = hasBgImage
@@ -676,6 +845,8 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             self.candidates = candidates
             ensureChipPool(count: candidates.count, height: chipHeight)
             isScrollDragging = false
+            isAreaPanning = false
+            stopScrollFling()
             scroll.setContentOffset(.zero, animated: false)
         }
 
@@ -752,9 +923,149 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         }
     }
 
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        updateTrailingFadeLayer()
+    }
+
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
         isScrollDragging = false
         notifyInteractionChanged()
+    }
+
+    // MARK: - Area swipe pan & fling deceleration (typing mode)
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === areaPan else { return true }
+        let v = areaPan.velocity(in: superview ?? self)
+        if abs(v.x) < 0.01 && abs(v.y) < 0.01 { return true }
+        return abs(v.x) >= abs(v.y)
+    }
+
+    @objc private func handleAreaPan(_ pan: UIPanGestureRecognizer) {
+        let coordView = superview ?? self
+        let pt = pan.location(in: coordView)
+        switch pan.state {
+        case .began:
+            let startX = pt.x - pan.translation(in: coordView).x
+            beginAreaPan(startX: startX, currentX: pt.x)
+        case .changed:
+            changeAreaPan(toX: pt.x)
+        case .ended:
+            _ = endAreaPan(velocityX: pan.velocity(in: coordView).x)
+        case .cancelled, .failed:
+            cancelAreaPan()
+        default:
+            break
+        }
+    }
+
+    private func beginAreaPan(startX: CGFloat, currentX: CGFloat) {
+        stopScrollFling()
+        for chip in chipPool { chip.cancelLongPress() }
+        isAreaPanning = true
+        notifyInteractionChanged()
+        onAreaDragBegan?(startX, scroll.contentOffset.x)
+        if abs(currentX - startX) > 0.01 {
+            changeAreaPan(toX: currentX)
+        }
+    }
+
+    private func changeAreaPan(toX x: CGFloat) {
+        guard isAreaPanning else { return }
+        if let nextScrollX = onAreaDragChanged?(x) {
+            if abs(scroll.contentOffset.x - nextScrollX) > 0.1 {
+                scroll.setContentOffset(CGPoint(x: nextScrollX, y: 0), animated: false)
+                updateTrailingFadeLayer()
+            }
+        }
+    }
+
+    @discardableResult
+    private func endAreaPan(velocityX: CGFloat) -> KeyTaoCandidateAiAreaDragResult? {
+        guard isAreaPanning else { return nil }
+        isAreaPanning = false
+        guard let result = onAreaDragEnded?(velocityX) else {
+            notifyInteractionChanged()
+            return nil
+        }
+        if abs(scroll.contentOffset.x - result.scrollX) > 0.1 {
+            scroll.setContentOffset(CGPoint(x: result.scrollX, y: 0), animated: false)
+            updateTrailingFadeLayer()
+        }
+        if abs(result.flingScrollVelocityX) >= KeyTaoCandidateAiRowModel.minFlingScrollVelocity {
+            startScrollFling(velocityX: result.flingScrollVelocityX)
+        } else {
+            notifyInteractionChanged()
+        }
+        return result
+    }
+
+    private func cancelAreaPan() {
+        guard isAreaPanning else { return }
+        isAreaPanning = false
+        stopScrollFling()
+        onAreaDragCancelled?()
+        notifyInteractionChanged()
+    }
+
+    private func startScrollFling(velocityX: CGFloat) {
+        stopScrollFling()
+        flingVelocityX = velocityX
+        flingLastTimestamp = 0
+        isScrollDecelerating = true
+        notifyInteractionChanged()
+        let proxy = WeakDisplayLinkProxy { [weak self] link in
+            guard let self else {
+                link.invalidate()
+                return
+            }
+            self.tickScrollFling(link)
+        }
+        let link = CADisplayLink(target: proxy, selector: #selector(WeakDisplayLinkProxy.tick(_:)))
+        flingDisplayLink = link
+        link.add(to: .main, forMode: .common)
+    }
+
+    private func tickScrollFling(_ link: CADisplayLink) {
+        let dt: CGFloat
+        if flingLastTimestamp == 0 {
+            dt = CGFloat(link.duration > 0 ? link.duration : (1.0 / 60.0))
+        } else {
+            dt = CGFloat(max(0.001, min(0.05, link.timestamp - flingLastTimestamp)))
+        }
+        flingLastTimestamp = link.timestamp
+        stepScrollFling(dt: dt)
+    }
+
+    private func stepScrollFling(dt: CGFloat) {
+        guard isScrollDecelerating else { return }
+        let safeDt = max(0.001, min(0.05, dt))
+        let decay = pow(0.998, safeDt * 1000.0)
+        let dx = flingVelocityX * (1.0 - decay) / KeyTaoCandidateAiRowModel.scrollFlingDecayPerSecond
+        flingVelocityX *= decay
+        let maxScroll = max(0, scroll.contentSize.width - scroll.bounds.width)
+        let rawNext = scroll.contentOffset.x + dx
+        let clampedNext = max(0, min(maxScroll, rawNext))
+        scroll.setContentOffset(CGPoint(x: clampedNext, y: 0), animated: false)
+        updateTrailingFadeLayer()
+        onScrollOffsetChanged?(clampedNext)
+        let hitEdge = (dx > 0 && clampedNext >= maxScroll - 0.25) || (dx < 0 && clampedNext <= 0.25)
+        if hitEdge || abs(flingVelocityX) < 15 {
+            stopScrollFling()
+        }
+    }
+
+    private func stopScrollFling() {
+        let wasDecelerating = isScrollDecelerating
+        flingDisplayLink?.invalidate()
+        flingDisplayLink = nil
+        flingVelocityX = 0
+        flingLastTimestamp = 0
+        isScrollDecelerating = false
+        if wasDecelerating {
+            updateTrailingFadeLayer()
+            notifyInteractionChanged()
+        }
     }
 
     // MARK: - Private helpers
@@ -774,6 +1085,12 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             }
             chip.onTap = { [weak self] pointInKeyboard, downMs in
                 guard let self else { return }
+                if self.isScrollDecelerating || self.flingBrakedForTouch {
+                    self.flingBrakedForTouch = false
+                    self.flingBrakedEventTimestamp = nil
+                    self.stopScrollFling()
+                    return
+                }
                 // A tap stops the glide, even when the next list is the same and nothing is rebuilt.
                 self.isScrollDragging = false
                 self.onTap?(TapEvent(
@@ -793,7 +1110,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
     }
 
     private func notifyInteractionChanged() {
-        onInteractionChanged?(isScrollDragging || isChipPressed)
+        onInteractionChanged?(isScrollDragging || isChipPressed || isAreaPanning || isScrollDecelerating)
     }
 
     @objc private func handleDismissTouchDown() {
@@ -878,6 +1195,15 @@ private final class KeyTaoIOSAiHandleControl: UIControl {
     private var lastTimestamp: TimeInterval = 0
     private var velocityX: CGFloat = 0
     private var moved = false
+    private var isTrackingTouch = false
+
+    func cancelActiveDrag() {
+        guard isTrackingTouch else { return }
+        isTrackingTouch = false
+        isHighlighted = false
+        moved = false
+        onDragCancelled?()
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -966,12 +1292,13 @@ private final class KeyTaoIOSAiHandleControl: UIControl {
         lastTimestamp = touch.timestamp
         velocityX = 0
         moved = false
+        isTrackingTouch = true
         isHighlighted = true
         onDragBegan?(pt.x, pt, dragStartTimeMs)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard isDraggable, let touch = touches.first else { return }
+        guard isDraggable, isTrackingTouch, let touch = touches.first else { return }
         let pt = locationInKeyboard(touch)
         let dt = touch.timestamp - lastTimestamp
         if dt > 0.002 {
@@ -987,13 +1314,15 @@ private final class KeyTaoIOSAiHandleControl: UIControl {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard isDraggable else { return }
+        guard isDraggable, isTrackingTouch else { return }
+        isTrackingTouch = false
         isHighlighted = false
         onDragEnded?(velocityX, !moved, dragStartPointInKeyboard, dragStartTimeMs)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard isDraggable else { return }
+        guard isDraggable, isTrackingTouch else { return }
+        isTrackingTouch = false
         isHighlighted = false
         onDragCancelled?()
     }
