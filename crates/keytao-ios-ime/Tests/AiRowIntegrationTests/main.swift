@@ -2129,8 +2129,8 @@ func test20_AiIconStopsAndLateAnswerShowsAcrossAllPanels() {
            "T20/MF4: display link must not run when .ai button is removed from toolbar")
 
     var wideToolbarConfig = kbView.currentConfig()
-    wideToolbarConfig.toolbarButtons = ["rime", "language", "editor", "clipboard", "emoji", "phrases", "addWord", "layout", "ai"]
-        .map { KeyTaoToolbarButtonSpec(id: $0) }
+    wideToolbarConfig.toolbarButtons = ["rime", "language", "editor", "clipboard", "emoji", "phrases", "layout", "line_start", "line_end", "ai"]
+        .map { KeyTaoToolbarButtonSpec(id: $0, action: $0.hasPrefix("line_") ? .edit("lineStart") : nil) }
     kbView.update(config: wideToolbarConfig)
     kbView.layoutIfNeeded()
     kbView.scrollToolbarForTesting(to: 0)

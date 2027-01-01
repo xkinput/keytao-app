@@ -14,14 +14,11 @@ internal enum class KeytaoEditDrawPath {
     PRESS_FX,
 }
 
-internal enum class KeytaoToolbarEditIcon(val glyph: String, val defaultLabel: String) {
-    SELECT_ALL("\u2611", "全选"),
-    COPY("\u2750", "复制"),
-    CUT("\u2702", "剪切"),
-    PASTE("\uf089", "粘贴"),
-    UNDO("\ueb77", "撤销"),
-    REDO("\ueb78", "重做"),
-}
+/** Icon and name of what a toolbar button does. */
+internal data class KeytaoToolbarAction(val glyph: String, val name: String)
+
+/** What a toolbar button shows: an icon from the icon font, or words without [glyph]. */
+internal data class KeytaoToolbarFace(val glyph: String?, val text: String)
 
 internal object KeytaoEditIcons {
     const val GLYPH_SELECT_ALL = "\u2611"
@@ -42,15 +39,6 @@ internal object KeytaoEditIcons {
         "\u2701" to GLYPH_CUT,
         "\u2704" to GLYPH_CUT,
         "\u25a3" to GLYPH_PASTE_HINT,
-    )
-
-    private val defaultToolbarLabelsByAction = mapOf(
-        "selectAll" to setOf("", "全选", "\u2611"),
-        "copy" to setOf("", "复制", "\u2750"),
-        "cut" to setOf("", "剪切", "\u2702", "\u2701", "\u2704"),
-        "paste" to setOf("", "粘贴", "\u25a3"),
-        "undo" to setOf("", "撤销"),
-        "redo" to setOf("", "重做"),
     )
 
     fun stripVariationSelectors(text: String): String {
@@ -202,19 +190,6 @@ internal object KeytaoEditIcons {
         return if (resolveKeySignGlyph(candidate, key, command) != null) candidate else null
     }
 
-    fun resolveToolbarEditDraw(
-        command: KeyCommand,
-        customLabel: String,
-        hasIconFont: Boolean,
-    ): KeytaoResolvedSign? {
-        val icon = toolbarIconForEditCommand(command, customLabel) ?: return null
-        return if (hasIconFont) {
-            KeytaoResolvedSign(text = icon.glyph, useIconFont = true)
-        } else {
-            KeytaoResolvedSign(text = customLabel.ifBlank { icon.defaultLabel }, useIconFont = false)
-        }
-    }
-
     fun resolveToolbarSignDraw(
         iconGlyph: String?,
         fallbackLabel: String,
@@ -265,20 +240,96 @@ internal object KeytaoEditIcons {
         return resolveGlyph(glyph, isEditContext = command.type == KeyCommandTypes.EDIT, path = KeytaoEditDrawPath.PRESS_FX)
     }
 
-    fun toolbarIconForEditCommand(command: KeyCommand, customLabel: String): KeytaoToolbarEditIcon? {
-        if (command.type != KeyCommandTypes.EDIT) return null
-        val value = command.value ?: return null
-        val icon = when (value) {
-            "selectAll" -> KeytaoToolbarEditIcon.SELECT_ALL
-            "copy" -> KeytaoToolbarEditIcon.COPY
-            "cut" -> KeytaoToolbarEditIcon.CUT
-            "paste" -> KeytaoToolbarEditIcon.PASTE
-            "undo" -> KeytaoToolbarEditIcon.UNDO
-            "redo" -> KeytaoToolbarEditIcon.REDO
-            else -> return null
+    /**
+     * The same on every platform (`crates/keytao-theme/fixtures/toolbar_icons.json`). Null for
+     * actions that type text, and for the language switch, whose icon follows the current mode.
+     */
+    fun toolbarAction(command: KeyCommand): KeytaoToolbarAction? {
+        val (glyph, name) = when (command.type) {
+            in textTypingCommandTypes, KeyCommandTypes.MODE -> return null
+            KeyCommandTypes.EDIT -> when (command.value) {
+                "undo" -> GLYPH_UNDO to "撤销"
+                "redo" -> GLYPH_REDO to "重做"
+                "forwardDelete" -> "\uf8c8" to "向后删"
+                "paste" -> GLYPH_PASTE_TOOLBAR to "粘贴"
+                "copy" -> GLYPH_COPY to "复制"
+                "cut" -> GLYPH_CUT to "剪切"
+                "selectAll" -> GLYPH_SELECT_ALL to "全选"
+                "lineStart", "home" -> "\uec89" to "行首"
+                "lineEnd", "end" -> "\uec8a" to "行尾"
+                "cursorLeft", "left" -> "\uea19" to "左移"
+                "cursorRight", "right" -> "\uea1f" to "右移"
+                "cursorUp" -> "\uea25" to "上移"
+                "cursorDown" -> "\uea16" to "下移"
+                "selectLeft" -> "\uf8c6" to "向左选"
+                "selectRight" -> "\uf8c7" to "向右选"
+                "toggleSelection" -> "\ueeae" to "选区"
+                "clearAll" -> "\ueb41" to "清空"
+                "tab" -> "\ueb92" to "制表符"
+                "repeatCommit" -> "\ueb72" to "重复上次"
+                else -> "\uee6d" to "编辑"
+            }
+            KeyCommandTypes.PANEL -> when (command.value) {
+                "clipboard" -> "\uea6f" to "剪贴板"
+                "phrases" -> "\ueaef" to "短语"
+                "settings" -> "\ueb20" to "设置"
+                "close" -> "\ueb55" to "关闭"
+                "ai" -> "\uf6d7" to "AI"
+                "rime" -> "\uedba" to "Rime"
+                else -> "\uebd6" to "面板"
+            }
+            KeyCommandTypes.OPEN_PAGE -> when (command.value) {
+                "add-word" -> "\uf2a5" to "加词"
+                "settings" -> "\ueb20" to "设置"
+                else -> "\uea99" to "应用页面"
+            }
+            KeyCommandTypes.KEYBOARD_MODE -> when (command.value) {
+                "editor" -> "\uee6d" to "选择"
+                "emoji", "emoji:last" -> "\ueaf7" to "Emoji"
+                "numbers" -> "\uf554" to "123"
+                "symbols", "symbols:last" -> "\ueabc" to "符号"
+                "letters" -> "\uf567" to "ABC"
+                "back" -> "\uea60" to "返回"
+                else -> "\uebd6" to "键盘"
+            }
+            KeyCommandTypes.RIME_MENU, KeyCommandTypes.RIME_SCHEMA, KeyCommandTypes.RIME_OPTION -> "\uedba" to "Rime"
+            KeyCommandTypes.ONE_HANDED -> "\ueada" to "单手"
+            KeyCommandTypes.FLOATING -> "\ued35" to "悬浮"
+            KeyCommandTypes.DISMISS_KEYBOARD -> "\uec7f" to "收起"
+            KeyCommandTypes.BACKSPACE, KeyCommandTypes.BACKSPACE_GESTURE -> "\uea2d" to "退格"
+            KeyCommandTypes.ENTER -> "\uea7c" to "回车"
+            KeyCommandTypes.SPACE -> "\uec0c" to "空格"
+            KeyCommandTypes.RESET -> "\ueb13" to "清空编码"
+            KeyCommandTypes.NEXT_INPUT_METHOD, KeyCommandTypes.KEYBOARD_PICKER -> "\ueb54" to "切换输入法"
+            KeyCommandTypes.NEXT_PAGE -> "\uea61" to "下一页"
+            KeyCommandTypes.PREVIOUS_PAGE -> "\uea60" to "上一页"
+            KeyCommandTypes.SHIFT -> "\ueddd" to "大写"
+            KeyCommandTypes.SETTING -> "\ueb20" to "设置"
+            else -> "\uebd6" to "键盘"
         }
-        val cleanedLabel = stripVariationSelectors(customLabel)
-        val allowedDefaults = defaultToolbarLabelsByAction[value].orEmpty()
-        return if (cleanedLabel in allowedDefaults) icon else null
+        return KeytaoToolbarAction(glyph, name)
+    }
+
+    private val generatedToolbarLabel = Regex("快捷[0-9]+")
+
+    /**
+     * The words the user gave a toolbar button. Null when there are none: an empty label, or a
+     * name KeyTao itself saved as the label ("行首", "快捷1").
+     */
+    fun toolbarWords(label: String, name: String? = null): String? =
+        label.trim().takeUnless { it.isEmpty() || it == name || generatedToolbarLabel.matches(it) }
+
+    /** What a toolbar button with an action shows: its icon, or the user's own words. */
+    fun toolbarFace(label: String, command: KeyCommand): KeytaoToolbarFace {
+        val action = toolbarAction(command)
+        val words = toolbarWords(label, action?.name)
+            ?: return if (action != null) {
+                KeytaoToolbarFace(action.glyph, action.name)
+            } else {
+                KeytaoToolbarFace(null, command.value.orEmpty().take(4).ifEmpty { "输入" })
+            }
+        val sign = stripVariationSelectors(words)
+        val signGlyph = if (action == null) null else editSignCanonicalMap[sign] ?: KeytaoTablerIcons.signGlyph(sign)
+        return if (signGlyph != null) KeytaoToolbarFace(signGlyph, action!!.name) else KeytaoToolbarFace(null, words)
     }
 }

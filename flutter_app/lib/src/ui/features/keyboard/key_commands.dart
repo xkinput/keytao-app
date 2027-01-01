@@ -451,6 +451,7 @@ class CommandChoices {
       'input' => '输入 $value',
       'directInput' => '上屏 $value',
       'rimeInput' => '编码 $value',
+      'openPage' when value == 'add-word' => '快捷加词',
       _ => name,
     };
   }

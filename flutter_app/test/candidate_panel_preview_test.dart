@@ -692,7 +692,7 @@ void main() {
       );
       await tester.tapAt(tester.getRect(space).topLeft + const Offset(8, 8));
       await tester.tap(find.text('KeyTao'));
-      await tester.tap(find.byIcon(AppIcons.gridDots));
+      await tester.tap(find.byIcon(AppIcons.layoutGrid));
       await show(highlighted: 'mobile.candidateBar.background');
       await tester.pumpAndSettle();
       await tester.tap(find.text('zhè'));

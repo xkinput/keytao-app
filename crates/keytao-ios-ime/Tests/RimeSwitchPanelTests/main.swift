@@ -877,8 +877,8 @@ do {
         expect(resolved.text == word, "edit word '\(word)' must stay intact")
     }
 
-    // Rule 3: toolbar buttons for the 6 edit actions show icons with icon width & Chinese VoiceOver labels;
-    // own labels and other edit actions keep their words.
+    // Rule 3: toolbar buttons show icons with icon width & Chinese VoiceOver labels; only the
+    // user's own words stay words. The default toolbar has no 加词; it is offered in the App.
     var tbCfg = config
     tbCfg.keyboardHeightDp = 238
     tbCfg.candidateBarHeightDp = 50
@@ -906,12 +906,30 @@ do {
         expectNear(w, widths[0], "all six edit toolbar icon buttons must share the same icon key width")
     }
 
-    // Own label keeps its word (wider than icon button); other edit action keeps its word.
+    // A new 加词, and names older versions saved as labels.
+    tbCfg.toolbarButtons = [
+        KeyTaoToolbarButtonSpec(id: "add_word", action: KeyTaoKeyCommand(type: KeyTaoCommandType.openPage, value: "add-word")),
+        KeyTaoToolbarButtonSpec(id: "line_start", label: "行首", action: .edit("lineStart")),
+        KeyTaoToolbarButtonSpec(id: "phrases", label: "短语", action: .panel("phrases")),
+        KeyTaoToolbarButtonSpec(id: "dismiss", label: "收起", action: KeyTaoKeyCommand(type: KeyTaoCommandType.dismissKeyboard)),
+    ]
+    let namedKb = KeyTaoIOSKeyboardView(engine: engine, config: tbCfg, theme: theme, state: .empty)
+    namedKb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    namedKb.layoutSubviews()
+    let namedElems = (namedKb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    for label in ["加词", "行首", "短语", "收起"] {
+        guard let btn = namedElems.first(where: { $0.accessibilityLabel == label && $0.accessibilityFrameInContainerSpace.minY < 50 }) else {
+            fail("expected toolbar button with VoiceOver label '\(label)'")
+        }
+        expectNear(btn.accessibilityFrameInContainerSpace.width, 46, "'\(label)' is an icon button")
+    }
+
+    // Own label keeps its word (wider than icon button), on a built-in button too.
     var customLabelCfg = config
     customLabelCfg.toolbarButtons = [
         KeyTaoToolbarButtonSpec(id: "tb_undo", label: "", action: .edit("undo")),
         KeyTaoToolbarButtonSpec(id: "tb_custom_paste", label: "自定粘贴", action: .edit("paste")),
-        KeyTaoToolbarButtonSpec(id: "tb_home", label: "", action: .edit("lineStart")),
+        KeyTaoToolbarButtonSpec(id: "clipboard", label: "我的剪贴板"),
     ]
     let customKb = KeyTaoIOSKeyboardView(engine: engine, config: customLabelCfg, theme: theme, state: .empty)
     customKb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
@@ -919,13 +937,21 @@ do {
     let customElems = (customKb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
     guard let undoBtn = customElems.first(where: { $0.accessibilityLabel == "撤销" }),
           let ownLabelBtn = customElems.first(where: { $0.accessibilityLabel == "自定粘贴" }),
-          let homeBtn = customElems.first(where: { $0.accessibilityLabel == "行首" }) else {
-        fail("expected undo, custom paste, and lineStart toolbar buttons")
+          let ownBuiltInBtn = customElems.first(where: { $0.accessibilityLabel == "我的剪贴板" }) else {
+        fail("expected undo, custom paste, and renamed clipboard toolbar buttons")
     }
     expect(ownLabelBtn.accessibilityFrameInContainerSpace.width > undoBtn.accessibilityFrameInContainerSpace.width + 5,
            "button with own label must keep its word width instead of collapsing to icon width")
-    expect(homeBtn.accessibilityFrameInContainerSpace.width >= undoBtn.accessibilityFrameInContainerSpace.width,
-           "other edit action keeps word label")
+    expect(ownBuiltInBtn.accessibilityFrameInContainerSpace.width > undoBtn.accessibilityFrameInContainerSpace.width + 5,
+           "built-in button with own label shows the words")
+
+    var defaultBarCfg = config
+    defaultBarCfg.toolbarButtons = []
+    let defaultKb = KeyTaoIOSKeyboardView(engine: engine, config: defaultBarCfg, theme: theme, state: .empty)
+    defaultKb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    defaultKb.layoutSubviews()
+    let defaultNames = (defaultKb.accessibilityElements ?? []).compactMap { ($0 as? UIAccessibilityElement)?.accessibilityLabel }
+    expect(defaultNames.contains("剪贴板") && !defaultNames.contains("加词"), "the default toolbar has no 加词, got \(defaultNames.prefix(12))")
 }
 
 // =========================================================================

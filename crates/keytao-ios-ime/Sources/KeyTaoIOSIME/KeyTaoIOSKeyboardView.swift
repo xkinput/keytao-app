@@ -281,7 +281,9 @@ private enum KeyTaoPanelItemStyle {
     case colorPreview
 }
 
-private enum KeyTaoToolbarIcon {
+private enum KeyTaoToolbarIcon: Equatable {
+    /// An icon of `KeyTaoEditHintGlyphs.toolbarAction`, with the word shown without the icon font.
+    case action(glyph: String, name: String)
     case ai
     case function
     case languageChinese
@@ -296,12 +298,6 @@ private enum KeyTaoToolbarIcon {
     case nextPage
     case edit
     case settings
-    case selectAll
-    case copy
-    case cut
-    case paste
-    case undo
-    case redo
 }
 
 private enum SettingsPanelLayout {
@@ -576,16 +572,101 @@ enum KeyTaoEditHintGlyphs {
         }
     }
 
-    static func toolbarIconGlyph(forEditAction action: String?) -> String? {
-        switch action {
-        case "selectAll": return "\u{2611}"
-        case "copy": return "\u{2750}"
-        case "cut": return "\u{2702}"
-        case "paste": return "\u{f089}"
-        case "undo": return "\u{eb77}"
-        case "redo": return "\u{eb78}"
-        default: return nil
+    /// Icon and name of what a toolbar button does, the same on every platform
+    /// (`crates/keytao-theme/fixtures/toolbar_icons.json`). Nil for actions that type text,
+    /// and for the language switch, whose icon follows the current mode.
+    static func toolbarAction(_ command: KeyTaoKeyCommand) -> (glyph: String, name: String)? {
+        switch command.type {
+        case KeyTaoCommandType.input, KeyTaoCommandType.directInput, KeyTaoCommandType.rimeInput,
+             KeyTaoCommandType.mode:
+            return nil
+        case KeyTaoCommandType.edit:
+            switch command.value {
+            case "undo": return ("\u{eb77}", "撤销")
+            case "redo": return ("\u{eb78}", "重做")
+            case "forwardDelete": return ("\u{f8c8}", "向后删")
+            case "paste": return ("\u{f089}", "粘贴")
+            case "copy": return ("\u{2750}", "复制")
+            case "cut": return ("\u{2702}", "剪切")
+            case "selectAll": return ("\u{2611}", "全选")
+            case "lineStart", "home": return ("\u{ec89}", "行首")
+            case "lineEnd", "end": return ("\u{ec8a}", "行尾")
+            case "cursorLeft", "left": return ("\u{ea19}", "左移")
+            case "cursorRight", "right": return ("\u{ea1f}", "右移")
+            case "cursorUp": return ("\u{ea25}", "上移")
+            case "cursorDown": return ("\u{ea16}", "下移")
+            case "selectLeft": return ("\u{f8c6}", "向左选")
+            case "selectRight": return ("\u{f8c7}", "向右选")
+            case "toggleSelection": return ("\u{eeae}", "选区")
+            case "clearAll": return ("\u{eb41}", "清空")
+            case "tab": return ("\u{eb92}", "制表符")
+            case "repeatCommit": return ("\u{eb72}", "重复上次")
+            default: return ("\u{ee6d}", "编辑")
+            }
+        case KeyTaoCommandType.panel:
+            switch command.value {
+            case "clipboard": return ("\u{ea6f}", "剪贴板")
+            case "phrases": return ("\u{eaef}", "短语")
+            case "settings": return ("\u{eb20}", "设置")
+            case "close": return ("\u{eb55}", "关闭")
+            case "addWord": return ("\u{f2a5}", "加词")
+            case "ai": return ("\u{f6d7}", "AI")
+            case "rime": return ("\u{edba}", "Rime")
+            default: return ("\u{ebd6}", "面板")
+            }
+        case KeyTaoCommandType.openPage:
+            switch command.value {
+            case "add-word": return ("\u{f2a5}", "加词")
+            case "settings": return ("\u{eb20}", "设置")
+            default: return ("\u{ea99}", "应用页面")
+            }
+        case KeyTaoCommandType.keyboardMode:
+            switch command.value {
+            case "editor": return ("\u{ee6d}", "选择")
+            case "emoji", "emoji:last": return ("\u{eaf7}", "Emoji")
+            case "numbers": return ("\u{f554}", "123")
+            case "symbols", "symbols:last": return ("\u{eabc}", "符号")
+            case "letters": return ("\u{f567}", "ABC")
+            case "back": return ("\u{ea60}", "返回")
+            default: return ("\u{ebd6}", "键盘")
+            }
+        case KeyTaoCommandType.rimeMenu, KeyTaoCommandType.rimeSchema, KeyTaoCommandType.rimeOption:
+            return ("\u{edba}", "Rime")
+        case KeyTaoCommandType.oneHanded: return ("\u{eada}", "单手")
+        case KeyTaoCommandType.floating: return ("\u{ed35}", "悬浮")
+        case KeyTaoCommandType.dismissKeyboard: return ("\u{ec7f}", "收起")
+        case KeyTaoCommandType.backspace, KeyTaoCommandType.backspaceGesture: return ("\u{ea2d}", "退格")
+        case KeyTaoCommandType.enter: return ("\u{ea7c}", "回车")
+        case KeyTaoCommandType.space: return ("\u{ec0c}", "空格")
+        case KeyTaoCommandType.reset: return ("\u{eb13}", "清空编码")
+        case KeyTaoCommandType.nextInputMethod, KeyTaoCommandType.keyboardPicker: return ("\u{eb54}", "切换输入法")
+        case KeyTaoCommandType.nextCandidatePage: return ("\u{ea61}", "下一页")
+        case KeyTaoCommandType.previousCandidatePage: return ("\u{ea60}", "上一页")
+        case KeyTaoCommandType.shift: return ("\u{eddd}", "大写")
+        case KeyTaoCommandType.setting: return ("\u{eb20}", "设置")
+        default: return ("\u{ebd6}", "键盘")
         }
+    }
+
+    /// The words the user gave a toolbar button. Nil when there are none: an empty label, or a
+    /// name KeyTao itself saved as the label ("行首", "快捷1").
+    static func toolbarWords(_ label: String, name: String? = nil) -> String? {
+        let words = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if words.isEmpty || words == name { return nil }
+        if words.range(of: "^快捷[0-9]+$", options: .regularExpression) != nil { return nil }
+        return words
+    }
+
+    /// What a toolbar button with an action shows: its icon, or the user's own words.
+    static func toolbarFace(label: String, command: KeyTaoKeyCommand) -> (glyph: String?, text: String) {
+        let action = toolbarAction(command)
+        guard let words = toolbarWords(label, name: action?.name) else {
+            if let action { return (action.glyph, action.name) }
+            let typed = String((command.value ?? "").prefix(4))
+            return (nil, typed.isEmpty ? "输入" : typed)
+        }
+        if let action, let sign = keySignIconGlyph(for: words) { return (sign, action.name) }
+        return (nil, words)
     }
 }
 
@@ -9587,12 +9668,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         case .nextPage: (glyph, fallback) = ("\u{ea61}", "•")
         case .edit: (glyph, fallback) = ("\u{ea98}", "•")
         case .settings: (glyph, fallback) = ("\u{eb20}", "•")
-        case .selectAll: (glyph, fallback) = ("\u{2611}", "全选")
-        case .copy: (glyph, fallback) = ("\u{2750}", "复制")
-        case .cut: (glyph, fallback) = ("\u{2702}", "剪切")
-        case .paste: (glyph, fallback) = ("\u{f089}", "粘贴")
-        case .undo: (glyph, fallback) = ("\u{eb77}", "撤销")
-        case .redo: (glyph, fallback) = ("\u{eb78}", "重做")
+        case let .action(actionGlyph, name): (glyph, fallback) = (actionGlyph, name)
         }
         drawIcon(glyph, in: rect, color: color, size: max(14, min(23, rect.width - 12, rect.height - 8)), fallback: fallback)
     }
@@ -12136,7 +12212,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             let pasteAction = ToolbarAction(
                 label: "粘贴",
                 command: .edit("paste"),
-                icon: .paste,
+                icon: editToolbarIcon("paste"),
                 accessibilityLabel: "粘贴"
             )
             let clearAction = ToolbarAction(
@@ -13002,79 +13078,56 @@ final class KeyTaoIOSKeyboardView: UIView {
             if spec.id == "clipboard" && !config.clipboardHistoryEnabled && spec.action == nil {
                 continue
             }
-            guard let customAction = spec.action else {
-                if var builtIn = byID[spec.id] {
-                    if !spec.label.isEmpty {
-                        builtIn.label = spec.label
-                        if spec.icon == nil, spec.id == "language" {
-                            builtIn.icon = nil
-                        }
-                    }
-                    if let longPress = spec.longPress {
-                        builtIn.longPressCommand = longPress
-                    }
-                    if let icon = parseToolbarIcon(spec.icon) {
-                        builtIn.icon = icon
-                    }
-                    result.append(builtIn)
-                } else if spec.id == "phrases" {
-                    result.append(
-                        ToolbarAction(
-                            label: spec.label.isEmpty ? "短语" : spec.label,
-                            command: .panel("phrases"),
-                            selected: functionPanelActive && functionPanelMode == .phrases,
-                            icon: parseToolbarIcon(spec.icon),
-                            longPressCommand: spec.longPress,
-                            id: spec.id
-                        )
-                    )
+            guard let command = spec.action ?? (spec.id == "phrases" ? .panel("phrases") : nil) else {
+                guard var builtIn = byID[spec.id] else { continue }
+                if let words = KeyTaoEditHintGlyphs.toolbarWords(spec.label) {
+                    builtIn.label = words
+                    builtIn.icon = nil
                 }
+                if let longPress = spec.longPress {
+                    builtIn.longPressCommand = longPress
+                }
+                if let icon = parseToolbarIcon(spec.icon) {
+                    builtIn.icon = icon
+                }
+                result.append(builtIn)
                 continue
             }
-            let label = spec.label.isEmpty ? defaultLabelForToolbarCommand(customAction) : spec.label
-            let a11yLabel: String?
-            let a11yHint: String?
-            var icon = parseToolbarIcon(spec.icon)
-            if customAction.type == KeyTaoCommandType.mode {
-                if let fixedEnglish = Self.fixedModeIsEnglish(customAction.value) {
-                    a11yLabel = fixedEnglish ? "英文" : "中文"
-                    a11yHint = nil
-                    if icon == nil, spec.label.isEmpty {
-                        icon = fixedEnglish ? .languageLatin : .languageChinese
-                    }
-                } else {
-                    a11yLabel = isEnglishMode ? "英文" : "中文"
-                    a11yHint = isEnglishMode ? "点按切换到中文" : "点按切换到英文"
-                    if icon == nil, spec.label.isEmpty {
-                        icon = isEnglishMode ? .languageLatin : .languageChinese
-                    }
-                }
-            } else if customAction.type == KeyTaoCommandType.edit {
-                if icon == nil, spec.label.isEmpty, let editIcon = defaultEditToolbarIcon(for: customAction.value) {
-                    icon = editIcon
-                    a11yLabel = defaultLabelForToolbarCommand(customAction)
-                } else {
-                    a11yLabel = nil
-                }
-                a11yHint = nil
-            } else {
-                a11yLabel = nil
-                a11yHint = nil
-            }
-            result.append(
-                ToolbarAction(
-                    label: label,
-                    command: customAction,
-                    selected: isToolbarCommandSelected(customAction),
-                    icon: icon,
-                    longPressCommand: spec.longPress,
-                    id: spec.id,
-                    accessibilityLabel: a11yLabel,
-                    accessibilityHint: a11yHint
-                )
+            let face = KeyTaoEditHintGlyphs.toolbarFace(label: spec.label, command: command)
+            var action = ToolbarAction(
+                label: face.text,
+                command: command,
+                selected: isToolbarCommandSelected(command),
+                icon: face.glyph.map { toolbarIcon(for: command, glyph: $0, name: face.text) },
+                longPressCommand: spec.longPress,
+                id: spec.id
             )
+            if command.type == KeyTaoCommandType.mode {
+                let fixedEnglish = Self.fixedModeIsEnglish(command.value)
+                let english = fixedEnglish ?? isEnglishMode
+                action.accessibilityLabel = english ? "英文" : "中文"
+                if fixedEnglish == nil {
+                    action.accessibilityHint = english ? "点按切换到中文" : "点按切换到英文"
+                }
+                if KeyTaoEditHintGlyphs.toolbarWords(spec.label) == nil {
+                    action.icon = english ? .languageLatin : .languageChinese
+                }
+            }
+            if let icon = parseToolbarIcon(spec.icon) {
+                action.icon = icon
+            }
+            result.append(action)
         }
         return result
+    }
+
+    /// The AI mark moves and the layout icon follows the current layout; the rest are plain icons.
+    private func toolbarIcon(for command: KeyTaoKeyCommand, glyph: String, name: String) -> KeyTaoToolbarIcon {
+        switch command.type {
+        case KeyTaoCommandType.panel where command.value == "ai": return .ai
+        case KeyTaoCommandType.floating: return .layout
+        default: return .action(glyph: glyph, name: name)
+        }
     }
 
     private func isToolbarCommandSelected(_ command: KeyTaoKeyCommand) -> Bool {
@@ -13097,18 +13150,6 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
-    private func defaultEditToolbarIcon(for action: String?) -> KeyTaoToolbarIcon? {
-        switch action {
-        case "selectAll": return .selectAll
-        case "copy": return .copy
-        case "cut": return .cut
-        case "paste": return .paste
-        case "undo": return .undo
-        case "redo": return .redo
-        default: return nil
-        }
-    }
-
     private func parseToolbarIcon(_ name: String?) -> KeyTaoToolbarIcon? {
         switch name?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "ai": return .ai
@@ -13118,12 +13159,12 @@ final class KeyTaoIOSKeyboardView: UIView {
         case "alphabet_latin", "alphabet-latin", "latin", "english": return .languageLatin
         case "selection", "editor": return .selection
         case "clipboard": return .clipboard
-        case "clipboard_text", "clipboard-text", "paste": return .paste
-        case "selectall", "select_all", "select-all": return .selectAll
-        case "copy": return .copy
-        case "cut", "scissors": return .cut
-        case "undo", "arrow-back-up", "arrow_back_up": return .undo
-        case "redo", "arrow-forward-up", "arrow_forward_up": return .redo
+        case "clipboard_text", "clipboard-text", "paste": return editToolbarIcon("paste")
+        case "selectall", "select_all", "select-all": return editToolbarIcon("selectAll")
+        case "copy": return editToolbarIcon("copy")
+        case "cut", "scissors": return editToolbarIcon("cut")
+        case "undo", "arrow-back-up", "arrow_back_up": return editToolbarIcon("undo")
+        case "redo", "arrow-forward-up", "arrow_forward_up": return editToolbarIcon("redo")
         case "emoji": return .emoji
         case "layout", "floating", "onehanded", "one_handed": return .layout
         case "back": return .back
@@ -13133,62 +13174,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
-    private func defaultLabelForToolbarCommand(_ command: KeyTaoKeyCommand) -> String {
-        switch command.type {
-        case KeyTaoCommandType.edit:
-            switch command.value {
-            case "undo": return "撤销"
-            case "redo": return "重做"
-            case "forwardDelete": return "向后删"
-            case "paste": return "粘贴"
-            case "copy": return "复制"
-            case "cut": return "剪切"
-            case "selectAll": return "全选"
-            case "lineStart", "home": return "行首"
-            case "lineEnd", "end": return "行尾"
-            case "cursorLeft", "left": return "左移"
-            case "cursorRight", "right": return "右移"
-            default: return command.value ?? "编辑"
-            }
-        case KeyTaoCommandType.panel:
-            switch command.value {
-            case "rime": return "Rime"
-            case "clipboard": return "剪贴板"
-            case "phrases": return "短语"
-            case "settings": return "设置"
-            case "addWord": return "加词"
-            default: return command.value ?? "面板"
-            }
-        case KeyTaoCommandType.openPage:
-            switch command.value {
-            case "add-word": return "加词"
-            case "settings": return "设置"
-            default: return command.value ?? "页面"
-            }
-        case KeyTaoCommandType.keyboardMode:
-            switch command.value {
-            case "editor": return "选择"
-            case "emoji:last", "emoji": return "Emoji"
-            case "numbers": return "123"
-            case "symbols", "symbols:last": return "符号"
-            case "letters": return "ABC"
-            default: return command.value ?? "键盘"
-            }
-        case KeyTaoCommandType.mode:
-            let english = Self.fixedModeIsEnglish(command.value) ?? isEnglishMode
-            return english ? "英" : "中"
-        case KeyTaoCommandType.floating:
-            return layoutPresentation.displayedMode == .split ? "分栏" : "单手"
-        case KeyTaoCommandType.dismissKeyboard:
-            return "收起"
-        case KeyTaoCommandType.input, KeyTaoCommandType.directInput, KeyTaoCommandType.rimeInput:
-            if let v = command.value, !v.isEmpty {
-                return String(v.prefix(4))
-            }
-            return "输入"
-        default:
-            return command.value ?? command.type
-        }
+    private func editToolbarIcon(_ verb: String) -> KeyTaoToolbarIcon? {
+        KeyTaoEditHintGlyphs.toolbarAction(.edit(verb)).map { .action(glyph: $0.glyph, name: $0.name) }
     }
 
     private func baseToolbarActions() -> [ToolbarAction] {
@@ -13227,11 +13214,6 @@ final class KeyTaoIOSKeyboardView: UIView {
                 selected: isEmojiLayer,
                 icon: .emoji,
                 id: "emoji"
-            ),
-            ToolbarAction(
-                label: "加词",
-                command: KeyTaoKeyCommand(type: KeyTaoCommandType.openPage, value: "add-word", fallbackValue: nil),
-                id: "addWord"
             ),
             layout,
         ]

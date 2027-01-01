@@ -174,13 +174,35 @@ for hint in ["#", "1", "@", "全选", "复制", "剪切", "粘贴", ""] {
     expect(KeyTaoEditHintGlyphs.usesIconFont(hint), false, "plain hint \(hint) keeps text font")
     expect(KeyTaoEditHintGlyphs.resolvedGlyph(for: hint, isHintOrSlot: false, isEditAction: true), nil, "word \(hint) stays text even on edit action")
 }
-expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "selectAll"), "\u{2611}", "toolbar selectAll uses U+2611")
-expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "copy"), "\u{2750}", "toolbar copy uses U+2750")
-expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "cut"), "\u{2702}", "toolbar cut uses U+2702")
-expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "paste"), "\u{f089}", "toolbar paste uses clipboard-text U+F089")
-expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "undo"), "\u{eb77}", "toolbar undo uses arrow-back-up U+EB77")
-expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "redo"), "\u{eb78}", "toolbar redo uses arrow-forward-up U+EB78")
-expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "lineStart"), nil, "other edit actions keep text")
+// Toolbar icons and names: one table for iPhone, Android and the App preview.
+let toolbarIconsURL = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .appendingPathComponent("keytao-theme/fixtures/toolbar_icons.json")
+let toolbarIconRows = (try? JSONSerialization.jsonObject(with: Data(contentsOf: toolbarIconsURL))) as? [[Any]] ?? []
+expect(toolbarIconRows.count > 40, true, "toolbar_icons.json is read")
+var toolbarGlyphs: Set<String> = []
+for row in toolbarIconRows {
+    let type = row[0] as? String ?? "", value = row[1] as? String
+    let glyph = (row[2] as? String).flatMap { UInt32($0, radix: 16) }.flatMap(UnicodeScalar.init).map { String(Character($0)) }
+    let command = KeyTaoKeyCommand(type: type, value: value)
+    let action = KeyTaoEditHintGlyphs.toolbarAction(command)
+    expect(action?.glyph, glyph, "toolbar icon of \(type) \(value ?? "")")
+    expect(action?.name, row[3] as? String, "toolbar name of \(type) \(value ?? "")")
+    let face = KeyTaoEditHintGlyphs.toolbarFace(label: "", command: command)
+    expect(face.glyph, glyph, "a button without words shows the icon of \(type) \(value ?? "")")
+    if let glyph { toolbarGlyphs.insert(glyph) }
+}
+let lineStart = KeyTaoKeyCommand.edit("lineStart")
+expect(KeyTaoEditHintGlyphs.toolbarFace(label: "行首", command: lineStart).glyph, "\u{ec89}", "the saved default name is no own label")
+expect(KeyTaoEditHintGlyphs.toolbarFace(label: "快捷1", command: lineStart).glyph, "\u{ec89}", "the generated name is no own label")
+expect(KeyTaoEditHintGlyphs.toolbarFace(label: "句首", command: lineStart).glyph, nil, "own words stay words")
+expect(KeyTaoEditHintGlyphs.toolbarFace(label: "句首", command: lineStart).text, "句首", "own words are shown")
+expect(KeyTaoEditHintGlyphs.toolbarFace(label: "✂\u{FE0F}", command: .edit("cut")).glyph, "\u{2702}", "a sign is drawn from the icon font")
+expect(KeyTaoEditHintGlyphs.toolbarFace(label: "✂", command: .directInput("✂")).glyph, nil, "a typed sign stays text")
+expect(KeyTaoEditHintGlyphs.toolbarFace(label: "", command: .directInput("老师您好呀")).text, "老师您好", "a typing button shows what it types")
 let iconFontURL = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
     .deletingLastPathComponent()
@@ -227,6 +249,12 @@ if let descriptor = descriptors.first {
         var glyph: CGGlyph = 0
         let mapped = CTFontGetGlyphsForCharacters(ctFont, &char, &glyph, 1)
         expect(mapped && glyph != 0, true, "keytao_icons.ttf maps \(label)")
+    }
+    for glyph in toolbarGlyphs.sorted() {
+        var char = glyph.utf16.first!
+        var index: CGGlyph = 0
+        expect(CTFontGetGlyphsForCharacters(ctFont, &char, &index, 1) && index != 0, true,
+               "keytao_icons.ttf maps toolbar icon U+\(String(char, radix: 16))")
     }
     var plainChar = UniChar(0x0023)
     var plainGlyph: CGGlyph = 0

@@ -347,7 +347,7 @@ void main() => shots((s) async {
   await edit('keytao.qwerty26', (c) => c.failure = '无法读取键盘文件');
   await s.shoot('editor-failed');
 
-  // The toolbar editor: the default one, and one with three buttons more.
+  // The toolbar editor: the default one, and one with four buttons more.
   await toolbar();
   await s.shoot('toolbar');
   await s.shootFull('toolbar-full');
@@ -358,7 +358,7 @@ void main() => shots((s) async {
     for (final button in buttons) {
       if (button['id'] == 'emoji') button['enabled'] = false;
     }
-    for (final id in const ['undo', 'forward_delete', 'paste']) {
+    for (final id in const ['undo', 'forward_delete', 'add_word', 'paste']) {
       final preset = toolbarPresets(buttons).firstWhere((p) => p.id == id);
       buttons.add(presetButton(preset));
     }

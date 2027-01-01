@@ -290,17 +290,28 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val pageSegmentTrackRect: RectF? = null,
         val searchStripLayout: KeytaoSearchStripAndRowsLayout? = null,
     )
-    private enum class ToolbarIcon(val glyph: String) {
-        FUNCTION("\uedba"), SELECTION("\uee6d"), CLIPBOARD("\uea6f"), EMOJI("\ueaf7"),
-        GLOBE("\ueb54"), ONE_HANDED("\ueada"), FLOATING("\ued35"), BACK("\uea19"),
-        FORWARD("\uea1f"), CLOSE(""), EDIT("\ueb04"), SETTINGS("\ueb20"), AI(""),
-        CHINESE("\uf8c5"), ENGLISH("\uf1e1"),
-        SELECT_ALL(KeytaoEditIcons.GLYPH_SELECT_ALL),
-        COPY(KeytaoEditIcons.GLYPH_COPY),
-        CUT(KeytaoEditIcons.GLYPH_CUT),
-        PASTE(KeytaoEditIcons.GLYPH_PASTE_TOOLBAR),
-        UNDO(KeytaoEditIcons.GLYPH_UNDO),
-        REDO(KeytaoEditIcons.GLYPH_REDO),
+    private data class ToolbarIcon(val glyph: String) {
+        companion object {
+            val FUNCTION = ToolbarIcon("\uedba")
+            val SELECTION = ToolbarIcon("\uee6d")
+            val CLIPBOARD = ToolbarIcon("\uea6f")
+            val EMOJI = ToolbarIcon("\ueaf7")
+            val GLOBE = ToolbarIcon("\ueb54")
+            val ONE_HANDED = ToolbarIcon("\ueada")
+            val FLOATING = ToolbarIcon("\ued35")
+            val BACK = ToolbarIcon("\uea19")
+            val FORWARD = ToolbarIcon("\uea1f")
+            val EDIT = ToolbarIcon("\ueb04")
+            val SETTINGS = ToolbarIcon("\ueb20")
+            val CHINESE = ToolbarIcon("\uf8c5")
+            val ENGLISH = ToolbarIcon("\uf1e1")
+
+            // Drawn by hand: the moving AI mark and the closing cross.
+            val AI = ToolbarIcon("\uf6d7")
+            val CLOSE = ToolbarIcon("\ueb55")
+
+            fun of(command: KeyCommand): ToolbarIcon? = KeytaoEditIcons.toolbarAction(command)?.let { ToolbarIcon(it.glyph) }
+        }
     }
     private enum class PanelItemStyle {
         DEFAULT, SECTION, SCHEMA, OPTION, RADIO_OPTION, SLIDER, SWATCHES, EMPTY, MEDIA,
@@ -10960,59 +10971,35 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             for (spec in config.toolbarButtons) {
                 if (!spec.enabled) continue
                 if (spec.id == "clipboard" && !config.clipboardHistoryEnabled && spec.action == null) continue
-                val customAction = spec.action
-                if (customAction == null) {
-                    val builtIns = byId[spec.id]
-                    if (!builtIns.isNullOrEmpty()) {
-                        for (item in builtIns) {
-                            add(
-                                item.copy(
-                                    label = if (builtIns.size == 1 && spec.label.isNotBlank()) spec.label else item.label,
-                                    longPressCommand = spec.longPress ?: item.longPressCommand,
-                                    icon = parseToolbarIcon(spec.icon) ?: item.icon,
-                                ),
-                            )
-                        }
-                    } else if (spec.id == "phrases") {
+                val command = spec.action ?: KeyCommand.panel("phrases").takeIf { spec.id == "phrases" }
+                if (command == null) {
+                    val builtIns = byId[spec.id].orEmpty()
+                    val words = if (builtIns.size == 1) KeytaoEditIcons.toolbarWords(spec.label) else null
+                    for (item in builtIns) {
                         add(
-                            ToolbarAction(
-                                label = spec.label.ifBlank { "短语" },
-                                command = KeyCommand.panel("phrases"),
-                                selected = navigation.panel == KeyboardPanel.PHRASES,
-                                icon = parseToolbarIcon(spec.icon),
-                                longPressCommand = spec.longPress,
-                                id = spec.id,
+                            item.copy(
+                                label = words ?: item.label,
+                                longPressCommand = spec.longPress ?: item.longPressCommand,
+                                icon = parseToolbarIcon(spec.icon) ?: item.icon.takeIf { words == null },
                             ),
                         )
                     }
                     continue
                 }
-                val customIcon = parseToolbarIcon(spec.icon)
-                    ?: when {
-                        spec.label.isBlank() && customAction.type == KeyCommandTypes.MODE -> when (customAction.value) {
-                            "chinese" -> ToolbarIcon.CHINESE
-                            "ascii", "english" -> ToolbarIcon.ENGLISH
-                            else -> if (isEnglishMode) ToolbarIcon.ENGLISH else ToolbarIcon.CHINESE
-                        }
-                        customAction.type == KeyCommandTypes.EDIT -> toolbarIconFromEdit(
-                            KeytaoEditIcons.toolbarIconForEditCommand(customAction, spec.label),
-                        )
-                        else -> null
-                    }
-                val isModeToggle = customAction.type == KeyCommandTypes.MODE && customAction.value !in setOf("chinese", "ascii")
+                val face = KeytaoEditIcons.toolbarFace(spec.label, command)
+                val isMode = command.type == KeyCommandTypes.MODE
+                val isModeToggle = isMode && command.value !in setOf("chinese", "ascii")
+                val english = if (isModeToggle) isEnglishMode else command.value != "chinese"
+                val modeIcon = (if (english) ToolbarIcon.ENGLISH else ToolbarIcon.CHINESE)
+                    .takeIf { isMode && KeytaoEditIcons.toolbarWords(spec.label) == null }
                 add(
                     ToolbarAction(
-                        label = spec.label.ifBlank { defaultLabelForToolbarCommand(customAction) },
-                        command = customAction,
-                        selected = isToolbarCommandSelected(customAction),
-                        icon = customIcon,
+                        label = if (modeIcon != null) languageModeAccessibilityLabel(english) else face.text,
+                        command = command,
+                        selected = isToolbarCommandSelected(command),
+                        icon = parseToolbarIcon(spec.icon) ?: modeIcon ?: face.glyph?.let(::ToolbarIcon),
                         longPressCommand = spec.longPress,
                         id = spec.id,
-                        accessibilityLabel = if (isModeToggle && spec.label.isBlank()) {
-                            languageModeAccessibilityLabel(isEnglishMode)
-                        } else {
-                            null
-                        },
                         accessibilityHint = if (isModeToggle) languageModeAccessibilityHint(isEnglishMode) else null,
                     ),
                 )
@@ -11041,16 +11028,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
-    private fun toolbarIconFromEdit(icon: KeytaoToolbarEditIcon?): ToolbarIcon? = when (icon) {
-        KeytaoToolbarEditIcon.SELECT_ALL -> ToolbarIcon.SELECT_ALL
-        KeytaoToolbarEditIcon.COPY -> ToolbarIcon.COPY
-        KeytaoToolbarEditIcon.CUT -> ToolbarIcon.CUT
-        KeytaoToolbarEditIcon.PASTE -> ToolbarIcon.PASTE
-        KeytaoToolbarEditIcon.UNDO -> ToolbarIcon.UNDO
-        KeytaoToolbarEditIcon.REDO -> ToolbarIcon.REDO
-        null -> null
-    }
-
     private fun parseToolbarIcon(name: String?): ToolbarIcon? {
         return when (name?.trim()?.lowercase(Locale.ROOT)) {
             "ai" -> ToolbarIcon.AI
@@ -11065,54 +11042,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             "forward" -> ToolbarIcon.FORWARD
             "edit" -> ToolbarIcon.EDIT
             "settings" -> ToolbarIcon.SETTINGS
-            "selectall", "select_all", "select-all" -> ToolbarIcon.SELECT_ALL
-            "copy" -> ToolbarIcon.COPY
-            "cut", "scissors" -> ToolbarIcon.CUT
-            "paste", "clipboard-text", "clipboard_text" -> ToolbarIcon.PASTE
-            "undo", "arrow-back-up", "arrow_back_up" -> ToolbarIcon.UNDO
-            "redo", "arrow-forward-up", "arrow_forward_up" -> ToolbarIcon.REDO
+            "selectall", "select_all", "select-all" -> ToolbarIcon.of(KeyCommand.edit("selectAll"))
+            "copy" -> ToolbarIcon.of(KeyCommand.edit("copy"))
+            "cut", "scissors" -> ToolbarIcon.of(KeyCommand.edit("cut"))
+            "paste", "clipboard-text", "clipboard_text" -> ToolbarIcon.of(KeyCommand.edit("paste"))
+            "undo", "arrow-back-up", "arrow_back_up" -> ToolbarIcon.of(KeyCommand.edit("undo"))
+            "redo", "arrow-forward-up", "arrow_forward_up" -> ToolbarIcon.of(KeyCommand.edit("redo"))
             else -> null
-        }
-    }
-
-    private fun defaultLabelForToolbarCommand(command: KeyCommand): String {
-        return when (command.type) {
-            KeyCommandTypes.EDIT -> when (command.value) {
-                "undo" -> "撤销"
-                "redo" -> "重做"
-                "forwardDelete" -> "向后删"
-                "paste" -> "粘贴"
-                "copy" -> "复制"
-                "cut" -> "剪切"
-                "selectAll" -> "全选"
-                "lineStart", "home" -> "行首"
-                "lineEnd", "end" -> "行尾"
-                "cursorLeft", "left" -> "左移"
-                "cursorRight", "right" -> "右移"
-                else -> command.value ?: "编辑"
-            }
-            KeyCommandTypes.PANEL -> when (command.value) {
-                "rime" -> "Rime"
-                "clipboard" -> "剪贴板"
-                "phrases" -> "短语"
-                "settings" -> "设置"
-                else -> command.value ?: "面板"
-            }
-            KeyCommandTypes.KEYBOARD_MODE -> when (command.value) {
-                "editor" -> "选择"
-                "emoji:last", "emoji" -> "Emoji"
-                "numbers" -> "123"
-                "symbols", "symbols:last" -> "符号"
-                "letters" -> "ABC"
-                else -> command.value ?: "键盘"
-            }
-            KeyCommandTypes.MODE -> languageModeLabel(isEnglishMode)
-            KeyCommandTypes.ONE_HANDED -> "单手"
-            KeyCommandTypes.FLOATING -> "悬浮"
-            KeyCommandTypes.DISMISS_KEYBOARD -> "收起"
-            KeyCommandTypes.INPUT, KeyCommandTypes.DIRECT_INPUT, KeyCommandTypes.RIME_INPUT ->
-                command.value?.take(4) ?: "输入"
-            else -> command.value ?: command.type
         }
     }
 
@@ -11146,8 +11082,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 function,
                 ToolbarAction("中文", KeyCommand(KeyCommandTypes.MODE, "chinese"), selected = !isEnglishMode, icon = ToolbarIcon.CHINESE, id = "chinese"),
                 ToolbarAction("英文", KeyCommand(KeyCommandTypes.MODE, "ascii"), selected = isEnglishMode, icon = ToolbarIcon.ENGLISH, id = "english"),
-                ToolbarAction("123", KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "numbers"), id = "numbers"),
-                ToolbarAction("ABC", KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "letters"), id = "letters"),
+                layerAction("numbers"),
+                layerAction("letters"),
                 ))
                 addAll(layoutActions)
             }
@@ -11178,6 +11114,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 addAll(layoutActions)
             }
         }
+    }
+
+    private fun layerAction(layer: String): ToolbarAction {
+        val command = KeyCommand(KeyCommandTypes.KEYBOARD_MODE, layer)
+        return ToolbarAction(KeytaoEditIcons.toolbarFace("", command).text, command, icon = ToolbarIcon.of(command), id = layer)
     }
 
     private fun drawFloatingInteractionHints(canvas: Canvas) {

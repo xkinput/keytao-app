@@ -1,10 +1,15 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/keyboard/toolbar_buttons.dart';
+import 'package:keytao/src/ui/mobile_keyboard_preview.dart'
+    show toolbarActionIconFor;
 import 'package:keytao/src/ui/shell_frame.dart';
 
 import 'keyboard_fixture.dart';
@@ -22,8 +27,10 @@ const _defaults = [
 Future<KeyboardController> _open(
   WidgetTester tester, {
   Size size = const Size(700, 1100),
+  List<ToolbarButton>? saved,
 }) async {
   final c = KeyboardController();
+  if (saved != null) c.mobileToolbarButtons = saved;
   await openApp(tester, c, size, page: AppPage.settings);
   await press(tester, byKey('settings-page-工具栏、剪贴板与语音'));
   await press(tester, byKey('settings-toolbar-editor-button'));
@@ -82,6 +89,109 @@ void main() {
     expect(c.takePendingToast(), '已保存候选工具栏（对所有键盘生效）');
     expect(c.saved, isEmpty);
     expect(tester.takeException(), isNull);
+  });
+
+  test('every action has the icon and the name of the phone keyboards', () {
+    final rows = jsonDecode(
+      File('../crates/keytao-theme/fixtures/toolbar_icons.json')
+          .readAsStringSync(),
+    ) as List;
+    final known = <String>{};
+    for (final row in rows.cast<List<dynamic>>()) {
+      final [type as String, value as String?, glyph, name] = row;
+      known.add('$type $value');
+      final shown = toolbarActionIconFor(type, value);
+      expect(
+        shown?.icon.codePoint.toRadixString(16),
+        glyph,
+        reason: '$type $value',
+      );
+      expect(shown?.label, name, reason: '$type $value');
+    }
+    // Whatever can be chosen in the editor is in the table, or types text.
+    for (final type in toolbarChoices.types.keys) {
+      final Iterable<String?> targets = switch (type) {
+        'edit' => toolbarChoices.verbs.keys,
+        'panel' => toolbarChoices.panels.keys,
+        'keyboardMode' => toolbarChoices.layers.keys,
+        'mode' || 'input' || 'directInput' || 'rimeInput' => const <String>[],
+        'openPage' => const ['add-word'],
+        _ => const [null],
+      };
+      for (final value in targets) {
+        expect(known, contains('$type $value'));
+      }
+    }
+    expect(toolbarActionIconFor('mode', null)?.icon, AppIcons.language);
+  });
+
+  test('only the words of the user replace an icon', () {
+    ToolbarButton button(String label, [String verb = 'lineStart']) => {
+      'id': 'x',
+      'label': label,
+      'action': {'type': 'edit', 'value': verb},
+    };
+    for (final saved in ['', '行首', '快捷1']) {
+      expect(toolbarIcon(button(saved)), AppIcons.arrowBarToLeft);
+      expect(toolbarName(button(saved)), '行首');
+    }
+    expect(toolbarIcon(button('句首')), AppIcons.typography);
+    expect(toolbarName(button('句首')), '句首');
+    expect(toolbarIcon({'id': 'phrases'}), AppIcons.message);
+  });
+
+  testWidgets('another action drops the name KeyTao saved, not own words', (
+    tester,
+  ) async {
+    const start = {'type': 'edit', 'value': 'lineStart'};
+    final c = await _open(
+      tester,
+      size: const Size(700, 2400),
+      saved: [
+        {'id': 'old', 'label': '行首', 'action': start, 'enabled': true},
+        {'id': 'own', 'label': '句首', 'action': start, 'enabled': true},
+      ],
+    );
+    for (final id in ['old', 'own']) {
+      await press(tester, byKey('toolbar-edit-$id'));
+      await press(tester, byKey('toolbar-action-$id-target'));
+      await pressText(tester, '移至行尾');
+    }
+    await _save(tester);
+    const end = {'type': 'edit', 'value': 'lineEnd'};
+    expect(c.toolbars.last, [
+      {'id': 'old', 'action': end, 'enabled': true},
+      {'id': 'own', 'label': '句首', 'action': end, 'enabled': true},
+    ]);
+    expect(toolbarIcon(c.toolbars.last.first), AppIcons.arrowBarToRight);
+  });
+
+  testWidgets('加词 is not there at first and can be added with its icon', (
+    tester,
+  ) async {
+    final c = await _open(tester);
+    expect(byKey('toolbar-item-add_word'), findsNothing);
+    final inPreview = find.descendant(
+      of: byKey('mobile-toolbar-live-preview'),
+      matching: find.byIcon(AppIcons.textPlus),
+    );
+    expect(inPreview, findsNothing);
+    await press(tester, byKey('toolbar-preset-add_word'));
+    expect(inPreview, findsOneWidget);
+    await press(tester, byKey('toolbar-add-custom'));
+    await _save(tester);
+    expect(c.toolbars.last.reversed.take(2), [
+      {
+        'id': 'custom_1',
+        'action': {'type': 'edit', 'value': 'paste'},
+        'enabled': true,
+      },
+      {
+        'id': 'add_word',
+        'action': {'type': 'openPage', 'value': 'add-word'},
+        'enabled': true,
+      },
+    ]);
   });
 
   testWidgets('a phone adds buttons in a dialog', (tester) async {

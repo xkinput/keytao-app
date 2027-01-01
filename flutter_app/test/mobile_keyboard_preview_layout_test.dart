@@ -1197,7 +1197,8 @@ void main() {
       expect(find.byIcon(const IconData(0x2750, fontFamily: 'KeyTaoIcons')), findsOneWidget);
       expect(find.byIcon(const IconData(0x2702, fontFamily: 'KeyTaoIcons')), findsNWidgets(3)); // toolbar + key + bubble
       expect(find.text('撤'), findsOneWidget);
-      expect(find.text('向后删'), findsOneWidget);
+      expect(find.text('向后删'), findsNothing);
+      expect(find.byIcon(AppIcons.forwardDelete), findsOneWidget);
     },
     variant: platform,
   );

@@ -1,3 +1,5 @@
+123
+abc
 activity
 adjustments-horizontal
 alert-circle
@@ -6,16 +8,23 @@ alphabet-chinese=U+F8C5
 alphabet-latin
 archive
 arrow-back-up
+arrow-bar-to-left
+arrow-bar-to-right
 arrow-bar-to-up
 arrow-big-up
 arrow-big-up-filled
 arrow-big-up-lines
 arrow-big-up-lines-filled
+arrow-down
 arrow-forward-up
 arrow-left
+arrow-left-dashed=U+F8C6
 arrow-right
+arrow-right-dashed=U+F8C7
+arrow-up
 arrows-exchange
 backspace
+~backspace=U+F8C8
 backspace-filled
 book
 books
@@ -66,9 +75,11 @@ grid-dots
 grip-horizontal
 grip-vertical
 hand-finger
+hash
 heart
 heart-filled
 history
+indent-increase
 info-circle
 key
 keyboard
@@ -87,6 +98,7 @@ lock
 lock-open
 login
 mail
+marquee-2
 message
 microphone
 minus
@@ -103,6 +115,7 @@ plus
 pointer
 receipt
 refresh
+repeat
 row-insert-bottom
 row-insert-top
 row-remove
@@ -118,6 +131,7 @@ space
 sparkles
 star
 sun
+text-plus
 tools
 trash
 typography

@@ -193,7 +193,9 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
           AppButton(
             preset.label,
             key: ValueKey('toolbar-preset-${preset.id}'),
-            icon: ids.contains(preset.id) ? AppIcons.check : AppIcons.plus,
+            icon: ids.contains(preset.id)
+                ? AppIcons.check
+                : toolbarIcon(presetButton(preset)) ?? AppIcons.sparkles,
             semanticsLabel: ids.contains(preset.id)
                 ? '${preset.label}，已添加'
                 : '添加${preset.label}',
@@ -473,10 +475,8 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
           DraftField(
             scope: 'toolbar-label-$id',
             inputKey: ValueKey('toolbar-label-input-$id'),
-            label: keepsBuiltIn(button) || hasEditToolbarIcon(button)
-                ? '自定义文字（留空保持内置图标/名称）'
-                : '按钮显示文字',
-            value: (button['label'] as String?) ?? '',
+            label: '自定义文字（留空显示图标）',
+            value: toolbarWords(button) ?? '',
             onChanged: (value) => set('label', value),
           ),
           CommandFields(
@@ -485,7 +485,15 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
             choices: toolbarChoices,
             command: toolbarCommand(button, 'action'),
             none: isKnown(button) ? '使用内置行为' : null,
-            onChanged: (command) => set('action', command),
+            onChanged: (command) => _edit(index, (button) {
+              // A name KeyTao saved belongs to the action before.
+              if (toolbarWords(button) == null) button.remove('label');
+              if (command == null) {
+                button.remove('action');
+              } else {
+                button['action'] = command;
+              }
+            }),
           ),
           CommandFields(
             scope: 'toolbar-longpress-$id',

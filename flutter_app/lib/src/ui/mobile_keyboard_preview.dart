@@ -50,18 +50,6 @@ TextStyle editIconStyle(TextStyle base) => base.copyWith(
   fontWeight: FontWeight.w400,
 );
 
-/// Tabler icon and screen-reader label for the six toolbar edit actions.
-({IconData icon, String label})? toolbarEditIconFor(String? editVerb) =>
-    switch (editVerb) {
-      'selectAll' => (icon: AppIcons.selectAll, label: '全选'),
-      'copy' => (icon: AppIcons.editCopy, label: '复制'),
-      'cut' => (icon: AppIcons.scissors, label: '剪切'),
-      'paste' => (icon: AppIcons.clipboardText, label: '粘贴'),
-      'undo' => (icon: AppIcons.arrowBackUp, label: '撤销'),
-      'redo' => (icon: AppIcons.arrowForwardUp, label: '重做'),
-      _ => null,
-    };
-
 String _stripVariationSelectors(String text) =>
     text.trim().replaceAll('\uFE0E', '').replaceAll('\uFE0F', '');
 
@@ -171,21 +159,88 @@ IconData? iconForKeySign(
   return hasNonTyping ? candidate : null;
 }
 
-/// Default Tabler icon for an unlabelled non-typing toolbar action.
+/// Icon and name of what a toolbar button does, the same on every platform
+/// (`crates/keytao-theme/fixtures/toolbar_icons.json`). Null for actions that type text.
 ({IconData icon, String label})? toolbarActionIconFor(
-  String? actionType,
-  String? actionValue,
+  String? type,
+  String? value,
 ) {
-  if (actionType == 'edit') return toolbarEditIconFor(actionValue);
-  return switch (actionType) {
-    'nextInputMethod' || 'keyboardPicker' => (
-      icon: AppIcons.world,
-      label: '切换输入法',
+  final (icon, label) = switch ((type, value)) {
+    (null || '' || 'input' || 'directInput' || 'rimeInput', _) => (null, ''),
+    ('mode', 'chinese') => (AppIcons.alphabetChinese, '中文'),
+    ('mode', 'ascii' || 'english') => (AppIcons.alphabetLatin, '英文'),
+    ('mode', _) => (AppIcons.language, '中英切换'),
+    ('edit', 'undo') => (AppIcons.arrowBackUp, '撤销'),
+    ('edit', 'redo') => (AppIcons.arrowForwardUp, '重做'),
+    ('edit', 'forwardDelete') => (AppIcons.forwardDelete, '向后删'),
+    ('edit', 'paste') => (AppIcons.clipboardText, '粘贴'),
+    ('edit', 'copy') => (AppIcons.editCopy, '复制'),
+    ('edit', 'cut') => (AppIcons.scissors, '剪切'),
+    ('edit', 'selectAll') => (AppIcons.selectAll, '全选'),
+    ('edit', 'lineStart' || 'home') => (AppIcons.arrowBarToLeft, '行首'),
+    ('edit', 'lineEnd' || 'end') => (AppIcons.arrowBarToRight, '行尾'),
+    ('edit', 'cursorLeft' || 'left') => (AppIcons.arrowLeft, '左移'),
+    ('edit', 'cursorRight' || 'right') => (AppIcons.arrowRight, '右移'),
+    ('edit', 'cursorUp') => (AppIcons.arrowUp, '上移'),
+    ('edit', 'cursorDown') => (AppIcons.arrowDown, '下移'),
+    ('edit', 'selectLeft') => (AppIcons.arrowLeftDashed, '向左选'),
+    ('edit', 'selectRight') => (AppIcons.arrowRightDashed, '向右选'),
+    ('edit', 'toggleSelection') => (AppIcons.marquee, '选区'),
+    ('edit', 'clearAll') => (AppIcons.trash, '清空'),
+    ('edit', 'tab') => (AppIcons.indentIncrease, '制表符'),
+    ('edit', 'repeatCommit') => (AppIcons.repeat, '重复上次'),
+    ('edit', _) => (AppIcons.cursorText, '编辑'),
+    ('panel', 'clipboard') => (AppIcons.clipboard, '剪贴板'),
+    ('panel', 'phrases') => (AppIcons.message, '短语'),
+    ('panel', 'settings') => (AppIcons.settings, '设置'),
+    ('panel', 'close') => (AppIcons.x, '关闭'),
+    ('panel', 'ai') => (AppIcons.sparkles, 'AI'),
+    ('panel', 'rime') => (AppIcons.layoutGrid, 'Rime'),
+    ('panel', _) => (AppIcons.keyboard, '面板'),
+    ('openPage', 'add-word') => (AppIcons.textPlus, '加词'),
+    ('openPage', 'settings') => (AppIcons.settings, '设置'),
+    ('openPage', _) => (AppIcons.externalLink, '应用页面'),
+    ('keyboardMode', 'editor') => (AppIcons.cursorText, '选择'),
+    ('keyboardMode', 'emoji' || 'emoji:last') => (AppIcons.moodSmile, 'Emoji'),
+    ('keyboardMode', 'numbers') => (AppIcons.numbers, '123'),
+    ('keyboardMode', 'symbols' || 'symbols:last') => (AppIcons.hash, '符号'),
+    ('keyboardMode', 'letters') => (AppIcons.abc, 'ABC'),
+    ('keyboardMode', 'back') => (AppIcons.chevronLeft, '返回'),
+    ('rimeMenu' || 'rimeSchema' || 'rimeOption', _) => (
+      AppIcons.layoutGrid,
+      'Rime',
     ),
-    'dismissKeyboard' => (icon: AppIcons.keyboardHide, label: '收起键盘'),
-    'reset' => (icon: AppIcons.refresh, label: '清空编码'),
-    _ => null,
+    ('oneHanded', _) => (AppIcons.layoutSidebar, '单手'),
+    ('floating', _) => (AppIcons.pictureInPicture, '悬浮'),
+    ('dismissKeyboard', _) => (AppIcons.keyboardHide, '收起'),
+    ('backspace' || 'backspaceGesture', _) => (AppIcons.backspace, '退格'),
+    ('enter', _) => (AppIcons.cornerDownLeft, '回车'),
+    ('space', _) => (AppIcons.space, '空格'),
+    ('reset', _) => (AppIcons.refresh, '清空编码'),
+    ('nextInputMethod' || 'keyboardPicker', _) => (AppIcons.world, '切换输入法'),
+    ('nextCandidatePage', _) => (AppIcons.chevronRight, '下一页'),
+    ('previousCandidatePage', _) => (AppIcons.chevronLeft, '上一页'),
+    ('shift', _) => (AppIcons.arrowBigUp, '大写'),
+    ('setting', _) => (AppIcons.settings, '设置'),
+    _ => (AppIcons.keyboard, '键盘'),
   };
+  return icon == null ? null : (icon: icon, label: label);
+}
+
+final _generatedToolbarLabel = RegExp(r'^快捷\d+$');
+
+/// The words the user gave a toolbar button. Null when there are none: an
+/// empty label, or a name KeyTao itself saved as the label (行首, 快捷1).
+String? toolbarWords(Map<dynamic, dynamic> button) {
+  final words = ((button['label'] as String?) ?? '').trim();
+  if (words.isEmpty || _generatedToolbarLabel.hasMatch(words)) return null;
+  final action = button['action'];
+  if (action is! Map) return words;
+  final type = action['type'] as String?;
+  final name = type == 'mode'
+      ? null
+      : toolbarActionIconFor(type, action['value'] as String?)?.label;
+  return words == name ? null : words;
 }
 
 Border? themePreviewBorder(bool highlighted) =>
@@ -2732,7 +2787,7 @@ class MobileKeyboardPreview extends StatelessWidget {
       double width = 46,
       double iconSize = 22,
     }) {
-      final activeSample = icon == AppIcons.gridDots;
+      final activeSample = icon == AppIcons.layoutGrid;
       final plainSample = icon == AppIcons.layoutSidebar;
       return SizedBox(
         width: width,
@@ -3859,92 +3914,67 @@ class MobileKeyboardPreview extends StatelessWidget {
                     if (entry['enabled'] == false) continue;
                     final id = (entry['id'] as String?)?.trim() ?? '';
                     if (id.isEmpty) continue;
-                    final label = (entry['label'] as String?)?.trim() ?? '';
+                    final words = toolbarWords(entry);
                     final action = entry['action'];
                     if (action is! Map) {
+                      void addBuiltIn(IconData icon, String name) =>
+                          words == null ? addIcon(icon, name) : addText(words);
                       switch (id) {
                         case 'rime':
-                          if (label.isNotEmpty) {
-                            addText(label);
-                          } else {
-                            addIcon(AppIcons.gridDots, '方案');
-                          }
+                          addBuiltIn(AppIcons.layoutGrid, '方案');
                         case 'language':
-                          if (label.isNotEmpty) {
-                            addText(label);
-                          } else {
-                            addLanguage();
-                          }
+                          words == null ? addLanguage() : addText(words);
                         case 'ai':
-                          if (label.isNotEmpty) {
-                            addText(label);
-                          } else {
-                            addIcon(AppIcons.sparkles, 'AI');
-                          }
+                          addBuiltIn(AppIcons.sparkles, 'AI');
                         case 'editor':
-                          if (label.isNotEmpty) {
-                            addText(label);
-                          } else {
-                            addIcon(AppIcons.cursorText, '选择');
-                          }
+                          addBuiltIn(AppIcons.cursorText, '选择');
                         case 'clipboard':
                           if (keyboardSettings?.clipboardHistoryEnabled !=
                               false) {
-                            if (label.isNotEmpty) {
-                              addText(label);
-                            } else {
-                              addIcon(AppIcons.clipboard, '剪贴板');
-                            }
+                            addBuiltIn(AppIcons.clipboard, '剪贴板');
                           }
                         case 'emoji':
-                          if (label.isNotEmpty) {
-                            addText(label);
-                          } else {
-                            addIcon(AppIcons.moodSmile, '表情');
-                          }
+                          addBuiltIn(AppIcons.moodSmile, '表情');
                         case 'layout':
-                          addIcon(AppIcons.layoutSidebar, '布局');
+                          // Two buttons on Android: one label names neither.
                           if (android) {
+                            addIcon(AppIcons.layoutSidebar, '布局');
                             addIcon(AppIcons.pictureInPicture, '悬浮');
+                          } else {
+                            addBuiltIn(AppIcons.layoutSidebar, '布局');
                           }
                         case 'phrases':
-                          addText(label.isNotEmpty ? label : '短语');
+                          addBuiltIn(AppIcons.message, '短语');
                       }
                       continue;
                     }
-                    final actionType = (action['type'] as String?)?.trim() ?? '';
-                    final actionValue =
-                        (action['value'] as String?)?.trim() ?? '';
-                    final actionIcon = toolbarActionIconFor(
-                      actionType,
-                      actionValue,
-                    );
-                    final signIcon = iconForKeySign(
-                      Map<String, dynamic>.from(entry),
-                      label,
-                    );
-                    if (label.isEmpty && actionIcon != null) {
+                    final type = (action['type'] as String?)?.trim();
+                    final value = (action['value'] as String?)?.trim();
+                    final actionIcon = toolbarActionIconFor(type, value);
+                    final signIcon = words == null
+                        ? null
+                        : iconForKeySign(
+                            Map<String, dynamic>.from(entry),
+                            words,
+                          );
+                    if (signIcon != null) {
+                      addIcon(signIcon, actionIcon?.label ?? words!);
+                    } else if (words != null) {
+                      addText(words);
+                    } else if (actionIcon?.icon == AppIcons.language) {
+                      addLanguage();
+                    } else if (actionIcon != null) {
                       addIcon(actionIcon.icon, actionIcon.label);
-                    } else if (signIcon != null) {
-                      addIcon(
-                        signIcon,
-                        actionIcon?.label ??
-                            (actionValue.isNotEmpty ? actionValue : id),
-                      );
                     } else {
-                      final display = label.isNotEmpty
-                          ? label
-                          : (actionIcon?.label ??
-                                (actionValue.isNotEmpty
-                                    ? actionValue
-                                    : actionType.isNotEmpty
-                                    ? actionType
-                                    : id));
-                      addText(display);
+                      addText(
+                        value == null || value.isEmpty
+                            ? '输入'
+                            : value.characters.take(4).string,
+                      );
                     }
                   }
                 } else {
-                  addIcon(AppIcons.gridDots, '方案');
+                  addIcon(AppIcons.layoutGrid, '方案');
                   addLanguage();
                   addIcon(AppIcons.sparkles, 'AI');
                   addIcon(AppIcons.cursorText, '选择');

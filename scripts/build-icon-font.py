@@ -2,6 +2,7 @@
 # Requires @tabler/icons-webfont 3.55.0 and fonttools.
 
 import argparse
+from copy import deepcopy
 from pathlib import Path
 import re
 import subprocess
@@ -12,7 +13,21 @@ from fontTools.subset import Subsetter
 from fontTools.ttLib import TTFont
 
 
+def mirrored(font, glyph: str) -> str:
+    """Adds the glyph flipped left to right and returns its name."""
+    name = f"{glyph}.mirrored"
+    outline = deepcopy(font["glyf"][glyph])
+    advance, _ = font["hmtx"][glyph]
+    outline.coordinates.scale((-1, 1))
+    outline.coordinates.translate((advance, 0))
+    outline.recalcBounds(font["glyf"])
+    font["glyf"][name] = outline
+    font["hmtx"][name] = (advance, outline.xMin)
+    return name
+
+
 def parse_manifest(path: Path, parser: argparse.ArgumentParser):
+    """`name`, `name=U+XXXX` (moved there) or `~name=U+XXXX` (moved and flipped)."""
     plain = []
     remaps = {}
     for token in path.read_text().split():
@@ -34,8 +49,7 @@ def main():
     args = parser.parse_args()
 
     plain, remaps = parse_manifest(Path(__file__).with_name("icon-glyphs.txt"), parser)
-    plain_set = set(plain)
-    all_names = list(dict.fromkeys([*plain, *remaps.values()]))
+    all_names = list(dict.fromkeys([*plain, *(name.lstrip("~") for name in remaps.values())]))
     dist = args.package / "dist"
     used = {}
     name_to_source = {}
@@ -103,19 +117,26 @@ def main():
             # Remap aliased glyphs onto their exact Unicode characters while
             # keeping only explicitly requested PUA codepoints.
             if remaps:
-                remap_only = {
-                    name_to_source[name]
-                    for name in remaps.values()
-                    if name not in plain_set
+                sources = {
+                    target: name_to_source[name.lstrip("~")]
+                    for target, name in remaps.items()
                 }
+                taken = {name_to_source[name] for name in plain} & set(remaps)
+                if taken:
+                    parser.error(f"remap hides icons: {sorted(map(hex, taken))}")
+                glyphs = {
+                    target: mirrored(font, best_cmap[sources[target]])
+                    if name.startswith("~")
+                    else best_cmap[sources[target]]
+                    for target, name in remaps.items()
+                }
+                remap_only = set(sources.values()) - {name_to_source[name] for name in plain}
                 for table in font["cmap"].tables:
                     if not table.isUnicode():
                         continue
                     for src_cp in remap_only:
                         table.cmap.pop(src_cp, None)
-                    for target_cp, name in remaps.items():
-                        src_cp = name_to_source[name]
-                        table.cmap[target_cp] = best_cmap[src_cp]
+                    table.cmap.update(glyphs)
                 expected = {name_to_source[name] for name in plain} | set(remaps)
                 if set(font.getBestCmap()) != expected:
                     parser.error("remapped font cmap does not match the manifest")

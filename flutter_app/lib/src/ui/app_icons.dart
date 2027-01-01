@@ -8,20 +8,29 @@ abstract final class AppIcons {
   static const adjustmentsHorizontal = IconData(0xec38, fontFamily: _family);
   static const alertCircle = IconData(0xea05, fontFamily: _family);
   static const alertTriangle = IconData(0xea06, fontFamily: _family);
+  static const abc = IconData(0xf567, fontFamily: _family);
 
   /// U+102C5 upstream; the manifest moves it into the private use area.
   static const alphabetChinese = IconData(0xf8c5, fontFamily: _family);
   static const alphabetLatin = IconData(0xf1e1, fontFamily: _family);
   static const archive = IconData(0xea0b, fontFamily: _family);
   static const arrowBackUp = IconData(0xeb77, fontFamily: _family);
+  static const arrowBarToLeft = IconData(0xec89, fontFamily: _family);
+  static const arrowBarToRight = IconData(0xec8a, fontFamily: _family);
   static const arrowBarToUp = IconData(0xec8b, fontFamily: _family);
   static const arrowBigUp = IconData(0xeddd, fontFamily: _family);
   static const arrowBigUpFilled = IconData(0xf6cf, fontFamily: _family);
   static const arrowBigUpLines = IconData(0xefef, fontFamily: _family);
   static const arrowBigUpLinesFilled = IconData(0xf6d1, fontFamily: _family);
+  static const arrowDown = IconData(0xea16, fontFamily: _family);
   static const arrowForwardUp = IconData(0xeb78, fontFamily: _family);
   static const arrowLeft = IconData(0xea19, fontFamily: _family);
+
+  /// Also moved into the private use area, like the other way round.
+  static const arrowLeftDashed = IconData(0xf8c6, fontFamily: _family);
   static const arrowRight = IconData(0xea1f, fontFamily: _family);
+  static const arrowRightDashed = IconData(0xf8c7, fontFamily: _family);
+  static const arrowUp = IconData(0xea25, fontFamily: _family);
   static const arrowsExchange = IconData(0xf1f4, fontFamily: _family);
   static const backspace = IconData(0xea2d, fontFamily: _family);
   static const backspaceFilled = IconData(0xf7dc, fontFamily: _family);
@@ -65,14 +74,18 @@ abstract final class AppIcons {
   static const fileZip = IconData(0xed4e, fontFamily: _family);
   static const filter = IconData(0xeaa5, fontFamily: _family);
   static const folderOpen = IconData(0xfaf7, fontFamily: _family);
+
+  /// The `backspace` glyph, flipped.
+  static const forwardDelete = IconData(0xf8c8, fontFamily: _family);
   static const gift = IconData(0xeb68, fontFamily: _family);
   static const gitBranch = IconData(0xeab2, fontFamily: _family);
-  static const gridDots = IconData(0xeaba, fontFamily: _family);
   static const gripHorizontal = IconData(0xec00, fontFamily: _family);
   static const gripVertical = IconData(0xec01, fontFamily: _family);
   static const handFinger = IconData(0xee94, fontFamily: _family);
+  static const hash = IconData(0xeabc, fontFamily: _family);
   static const heart = IconData(0xeabe, fontFamily: _family);
   static const heartFilled = IconData(0xf67c, fontFamily: _family);
+  static const indentIncrease = IconData(0xeb92, fontFamily: _family);
   static const infoCircle = IconData(0xeac5, fontFamily: _family);
   static const keyboard = IconData(0xebd6, fontFamily: _family);
   static const keyboardHide = IconData(0xec7f, fontFamily: _family);
@@ -85,12 +98,14 @@ abstract final class AppIcons {
   static const loader3 = IconData(0xf513, fontFamily: _family);
   static const lock = IconData(0xeae2, fontFamily: _family);
   static const mail = IconData(0xeae5, fontFamily: _family);
+  static const marquee = IconData(0xeeae, fontFamily: _family);
   static const login = IconData(0xeba7, fontFamily: _family);
   static const message = IconData(0xeaef, fontFamily: _family);
   static const microphone = IconData(0xeaf0, fontFamily: _family);
   static const minus = IconData(0xeaf2, fontFamily: _family);
   static const moodSmile = IconData(0xeaf7, fontFamily: _family);
   static const moon = IconData(0xeaf8, fontFamily: _family);
+  static const numbers = IconData(0xf554, fontFamily: _family);
   static const palette = IconData(0xeb01, fontFamily: _family);
   static const pencil = IconData(0xeb04, fontFamily: _family);
   static const photo = IconData(0xeb0a, fontFamily: _family);
@@ -102,6 +117,7 @@ abstract final class AppIcons {
   static const pointer = IconData(0xf265, fontFamily: _family);
   static const receipt = IconData(0xedfd, fontFamily: _family);
   static const refresh = IconData(0xeb13, fontFamily: _family);
+  static const repeat = IconData(0xeb72, fontFamily: _family);
   static const rowInsertBottom = IconData(0xeed0, fontFamily: _family);
   static const rowInsertTop = IconData(0xeed1, fontFamily: _family);
   static const rowRemove = IconData(0xfafe, fontFamily: _family);
@@ -112,9 +128,11 @@ abstract final class AppIcons {
   static const settings = IconData(0xeb20, fontFamily: _family);
   static const share = IconData(0xeb21, fontFamily: _family);
   static const shieldCheck = IconData(0xeb22, fontFamily: _family);
+  static const space = IconData(0xec0c, fontFamily: _family);
   static const sparkles = IconData(0xf6d7, fontFamily: _family);
   static const star = IconData(0xeb2e, fontFamily: _family);
   static const sun = IconData(0xeb30, fontFamily: _family);
+  static const textPlus = IconData(0xf2a5, fontFamily: _family);
   static const tools = IconData(0xebca, fontFamily: _family);
   static const trash = IconData(0xeb41, fontFamily: _family);
   static const typography = IconData(0xebc5, fontFamily: _family);

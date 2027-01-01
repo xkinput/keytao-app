@@ -1,5 +1,6 @@
 package ink.rea.keytao_app
 
+import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -162,25 +163,38 @@ class KeytaoEditHintFontTest {
     }
 
     @Test
-    fun toolbarEditActionsUseIconsUnlessButtonHasOwnLabel() {
-        assertEquals(KeytaoToolbarEditIcon.SELECT_ALL, KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("selectAll"), ""))
-        assertEquals(KeytaoToolbarEditIcon.SELECT_ALL, KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("selectAll"), "全选"))
-        assertEquals(KeytaoToolbarEditIcon.COPY, KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("copy"), "复制"))
-        assertEquals(KeytaoToolbarEditIcon.CUT, KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("cut"), "剪切"))
-        assertEquals(KeytaoToolbarEditIcon.PASTE, KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("paste"), "粘贴"))
-        assertEquals(KeytaoToolbarEditIcon.UNDO, KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("undo"), "撤销"))
-        assertEquals(KeytaoToolbarEditIcon.REDO, KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("redo"), "重做"))
+    fun toolbarButtonsShowTheIconOfTheirActionUnlessTheyHaveOwnWords() {
+        val rows = toolbarIconRows()
+        assertTrue("toolbar_icons.json is read", rows.size > 40)
+        for ((command, glyph, name) in rows) {
+            val expected = glyph?.let { KeytaoToolbarAction(it, name!!) }
+            assertEquals("toolbar icon of $command", expected, KeytaoEditIcons.toolbarAction(command))
+            assertEquals("button without words: $command", glyph, KeytaoEditIcons.toolbarFace("", command).glyph)
+            // Older versions saved KeyTao's own name or a generated one as the label.
+            for (label in listOfNotNull(name, "快捷12")) {
+                assertEquals("$label on $command", glyph, KeytaoEditIcons.toolbarFace(label, command).glyph)
+            }
+        }
+        // Paste in the toolbar uses clipboard-text (U+F089), distinct from the clipboard panel (U+EA6F).
+        assertEquals("\uf089", KeytaoEditIcons.toolbarAction(KeyCommand.edit("paste"))?.glyph)
 
-        // Paste in toolbar uses clipboard-text (U+F089), distinct from clipboard panel (U+EA6F).
-        assertEquals("\uf089", KeytaoToolbarEditIcon.PASTE.glyph)
-        assertEquals("\ueb77", KeytaoToolbarEditIcon.UNDO.glyph)
-        assertEquals("\ueb78", KeytaoToolbarEditIcon.REDO.glyph)
+        val own = { label: String, command: KeyCommand -> KeytaoEditIcons.toolbarFace(label, command) }
+        assertEquals(KeytaoToolbarFace(null, "粘"), own("粘", KeyCommand.edit("paste")))
+        assertEquals(KeytaoToolbarFace(null, "句首"), own("句首", KeyCommand.edit("lineStart")))
+        assertEquals(KeytaoToolbarFace("\u2702", "剪切"), own("\u2702\ufe0f", KeyCommand.edit("cut")))
+        assertEquals(KeytaoToolbarFace(null, "\u2702"), own("\u2702", KeyCommand.directInput("\u2702")))
+        assertEquals(KeytaoToolbarFace(null, "老师您好"), own("", KeyCommand.directInput("老师您好呀")))
+        assertEquals("我的", KeytaoEditIcons.toolbarWords(" 我的 "))
+        assertNull(KeytaoEditIcons.toolbarWords(" "))
+    }
 
-        // Custom user labels stay text, and other edit actions keep their words.
-        assertNull(KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("paste"), "粘"))
-        assertNull(KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("undo"), "撤"))
-        assertNull(KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("forwardDelete"), "向后删"))
-        assertNull(KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("lineStart"), "行首"))
+    private fun toolbarIconRows(): List<Triple<KeyCommand, String?, String?>> {
+        val rows = JSONArray(File("../../../crates/keytao-theme/fixtures/toolbar_icons.json").readText())
+        return List(rows.length()) { index ->
+            val row = rows.getJSONArray(index)
+            fun text(at: Int) = if (row.isNull(at)) null else row.getString(at)
+            Triple(KeyCommand(row.getString(0), text(1)), text(2)?.let { it.toInt(16).toChar().toString() }, text(3))
+        }
     }
 
     @Test
@@ -298,24 +312,7 @@ class KeytaoEditHintFontTest {
             KeytaoEditIcons.resolveKeySignDraw("剪切", cutHintKey, hasIconFont = true, command = cutCmd),
         )
 
-        // 6. Toolbar: edit actions and general toolbar icons resolve to glyph with font, readable text without font.
-        for ((action, expectedGlyph, expectedFallback) in listOf(
-            Triple("selectAll", KeytaoEditIcons.GLYPH_SELECT_ALL, "全选"),
-            Triple("copy", KeytaoEditIcons.GLYPH_COPY, "复制"),
-            Triple("cut", KeytaoEditIcons.GLYPH_CUT, "剪切"),
-            Triple("paste", KeytaoEditIcons.GLYPH_PASTE_TOOLBAR, "粘贴"),
-            Triple("undo", KeytaoEditIcons.GLYPH_UNDO, "撤销"),
-            Triple("redo", KeytaoEditIcons.GLYPH_REDO, "重做"),
-        )) {
-            val cmd = KeyCommand.edit(action)
-            assertEquals(
-                KeytaoResolvedSign(expectedGlyph, useIconFont = true),
-                KeytaoEditIcons.resolveToolbarEditDraw(cmd, "", hasIconFont = true),
-            )
-            val withoutFont = KeytaoEditIcons.resolveToolbarEditDraw(cmd, "", hasIconFont = false)
-            assertEquals(KeytaoResolvedSign(expectedFallback, useIconFont = false), withoutFont)
-            assertFalse(KeytaoTablerIcons.isPrivateUseGlyph(withoutFont!!.text))
-        }
+        // 6. Toolbar: icons resolve to the glyph with font, readable text without font.
         assertEquals(
             KeytaoResolvedSign(KeytaoTablerIcons.WORLD, useIconFont = true),
             KeytaoEditIcons.resolveToolbarSignDraw(KeytaoTablerIcons.WORLD, "切换", hasIconFont = true),
@@ -331,7 +328,7 @@ class KeytaoEditHintFontTest {
         val fontFile = File("src/main/res/font/keytao_icons.ttf")
         assertTrue("bundled keytao_icons.ttf exists", fontFile.isFile)
         val mapped = parseUnicodeCmapCodepoints(fontFile.readBytes())
-        for (cp in intArrayOf(0x2611, 0x2702, 0x2750, 0x25A3, 0xF089, 0xEB77, 0xEB78)) {
+        for (cp in listOf(0x25A3) + toolbarIconRows().mapNotNull { it.second?.codePointAt(0) }) {
             assertTrue(
                 "keytao_icons.ttf should map U+${cp.toString(16).uppercase()}",
                 cp in mapped,

@@ -4,13 +4,13 @@ import 'package:flutter/widgets.dart' show IconData;
 
 import '../../app_icons.dart';
 import '../../mobile_keyboard_preview.dart'
-    show iconForKeySign, toolbarActionIconFor, toolbarEditIconFor;
+    show iconForKeySign, toolbarActionIconFor, toolbarWords;
 import 'key_commands.dart';
 
 typedef ToolbarButton = Map<String, dynamic>;
 
 const _builtIn = <String, (String, IconData)>{
-  'rime': ('方案菜单 (Rime)', AppIcons.gridDots),
+  'rime': ('方案菜单 (Rime)', AppIcons.layoutGrid),
   'language': ('中英切换', AppIcons.language),
   // Drawn as the AI symbol.
   'ai': ('AI', AppIcons.message),
@@ -39,6 +39,11 @@ const _presets = <ToolbarPreset>[
     id: 'select_all',
     label: '全选',
     action: {'type': 'edit', 'value': 'selectAll'},
+  ),
+  (
+    id: 'add_word',
+    label: '加词',
+    action: {'type': 'openPage', 'value': 'add-word'},
   ),
   (id: 'phrases', label: '短语', action: {'type': 'panel', 'value': 'phrases'}),
   (
@@ -143,8 +148,6 @@ String mobileToolbarSummary(List<ToolbarButton> buttons) {
 
 String idOf(ToolbarButton button) => (button['id'] as String?) ?? '';
 bool isShown(ToolbarButton button) => button['enabled'] != false;
-String _label(ToolbarButton button) =>
-    ((button['label'] as String?) ?? '').trim();
 
 ToolbarButton? toolbarCommand(ToolbarButton button, String field) =>
     button[field] is Map
@@ -158,9 +161,18 @@ bool isKnown(ToolbarButton button) => _builtIn.containsKey(button['id']);
 bool keepsBuiltIn(ToolbarButton button) =>
     isKnown(button) && button['action'] is! Map;
 
+({IconData icon, String label})? _actionIcon(ToolbarButton button) {
+  final action = toolbarCommand(button, 'action');
+  return toolbarActionIconFor(
+    action?['type'] as String?,
+    action?['value'] as String?,
+  );
+}
+
 String toolbarName(ToolbarButton button) {
-  if (_label(button).isNotEmpty) return _label(button);
+  if (toolbarWords(button) case final words?) return words;
   if (keepsBuiltIn(button)) return _builtIn[button['id']]!.$1;
+  if (_actionIcon(button) case final known?) return known.label;
   final action = toolbarChoices.describe(
     toolbarCommand(button, 'action'),
     none: '',
@@ -168,29 +180,16 @@ String toolbarName(ToolbarButton button) {
   return action.isEmpty ? idOf(button) : action;
 }
 
-/// Whether the button's action has a built-in toolbar edit icon when unlabelled.
-bool hasEditToolbarIcon(ToolbarButton button) {
-  final action = toolbarCommand(button, 'action');
-  return action?['type'] == 'edit' &&
-      toolbarEditIconFor(action?['value'] as String?) != null;
-}
-
-/// Null for the AI button, which has a symbol of its own.
+/// What the keyboard shows for it. Null for the AI button, which has a symbol
+/// of its own.
 IconData? toolbarIcon(ToolbarButton button) {
-  final label = _label(button);
-  final action = toolbarCommand(button, 'action');
-  final actionType = action?['type'] as String?;
-  final actionValue = action?['value'] as String?;
-  if (label.isNotEmpty) {
-    final signIcon = iconForKeySign(button, label);
-    return signIcon ?? AppIcons.typography;
+  if (toolbarWords(button) case final words?) {
+    return iconForKeySign(button, words) ?? AppIcons.typography;
   }
   if (keepsBuiltIn(button)) {
     return button['id'] == 'ai' ? null : _builtIn[button['id']]!.$2;
   }
-  final actionIcon = toolbarActionIconFor(actionType, actionValue);
-  if (actionIcon != null) return actionIcon.icon;
-  return AppIcons.typography;
+  return _actionIcon(button)?.icon ?? AppIcons.typography;
 }
 
 /// What the name does not say.
@@ -223,20 +222,11 @@ List<ToolbarPreset> toolbarPresets(List<ToolbarButton> buttons) {
   ];
 }
 
-ToolbarButton presetButton(ToolbarPreset preset) {
-  final action = preset.action;
-  final usesEditIcon =
-      action?['type'] == 'edit' &&
-      toolbarEditIconFor(action?['value'] as String?) != null;
-  return {
-    'id': preset.id,
-    if (action != null) ...{
-      if (!usesEditIcon) 'label': preset.label,
-      'action': {...action},
-    },
-    'enabled': true,
-  };
-}
+ToolbarButton presetButton(ToolbarPreset preset) => {
+  'id': preset.id,
+  if (preset.action case final action?) 'action': {...action},
+  'enabled': true,
+};
 
 ToolbarButton customButton(List<ToolbarButton> buttons) {
   var index = 1;
@@ -245,7 +235,6 @@ ToolbarButton customButton(List<ToolbarButton> buttons) {
   }
   return {
     'id': 'custom_$index',
-    'label': '快捷$index',
     'action': {'type': 'edit', 'value': 'paste'},
     'enabled': true,
   };
