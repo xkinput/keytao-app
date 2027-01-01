@@ -6684,14 +6684,15 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             )
             return
         }
+        // Read now: the closing candidate list clears it before a deferred replacement runs.
+        let expected = handwritingReplaceContext ?? KeyTaoHandwritingReplaceContext(
+            committedText: previousText,
+            expectedBefore: previousText,
+            expectedAfter: ""
+        )
         let performReplace: () -> Void = { [weak self] in
             guard let self else { return }
             let proxy = self.textDocumentProxy
-            let expected = self.handwritingReplaceContext ?? KeyTaoHandwritingReplaceContext(
-                committedText: previousText,
-                expectedBefore: previousText,
-                expectedAfter: ""
-            )
             guard expected.matchesForReplace(
                 before: proxy.documentContextBeforeInput,
                 after: proxy.documentContextAfterInput,
@@ -6705,13 +6706,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             synthetic.committed = text
             synthetic.deleteBefore = deleteChars
             synthetic.replaceOriginal = previousText
-            if self.applyInlineCorrection(synthetic) {
-                self.handwritingReplaceContext = expected.updatedAfterReplace(
-                    previousText: previousText,
-                    replacement: text
-                )
-                self.handwritingReplaceableText = text
-            } else {
+            if !self.applyInlineCorrection(synthetic) {
                 self.invalidateHandwritingReplace()
             }
         }

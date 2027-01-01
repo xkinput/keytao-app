@@ -197,6 +197,7 @@ class KeytaoHandwritingFullScreenTest {
         // Tapping candidate #1 in full-screen candidate bar replaces "谢" with "謝"!
         assertTrue(ctrl.onSelectCandidate(1))
         assertEquals("謝", committed.toString())
+        assertTrue("a tapped candidate closes the list", ctrl.currentSessionState.candidates.isEmpty())
         ctrl.destroy()
     }
 

@@ -365,11 +365,15 @@ class KeytaoHandwritingModelTest {
                 )
             }
             if (s.phase == "replaceable") {
-                if (index == s.selectedIndex) return toJson(s)
                 val prev = s.committedText.orEmpty()
                 val next = s.candidates[index].text
-                s.committedText = next
-                s.selectedIndex = index
+                val alreadyCommitted = index == s.selectedIndex
+                s.candidates = emptyList()
+                s.committedText = null
+                s.selectedIndex = 0
+                s.generation = bumpGen()
+                s.phase = "idle"
+                if (alreadyCommitted) return toJson(s)
                 return toJson(
                     s,
                     effect = "replace",
@@ -1088,7 +1092,7 @@ class KeytaoHandwritingModelTest {
     }
 
     @Test
-    fun `auto commit then replace then external cursor move invalidates replace`() {
+    fun `after auto commit a tapped candidate or an external cursor move closes the list`() {
         val native = FakeHandwritingNative().apply { loaded = true }
         val host = RecordingHost()
         var now = 1000L
@@ -1097,30 +1101,39 @@ class KeytaoHandwritingModelTest {
         ctrl.onPadVisibleChanged(true)
         ctrl.onModelStatusChecked(HandwritingModelStatus(state = HandwritingModelState.READY, path = "/data/m.kthw"))
 
-        ctrl.onStrokeDown(5f, 5f)
-        host.completedStrokes = 1
-        host.activeStroke = false
-        ctrl.onStrokeUp()
-        val gen = host.recognizeRequests.last()
+        fun writeUntilAutoCommit() {
+            now = 1000L
+            ctrl.onStrokeDown(5f, 5f)
+            host.completedStrokes = 1
+            host.activeStroke = false
+            ctrl.onStrokeUp()
+            val gen = host.recognizeRequests.last()
 
-        now = 1040L // 40ms elapsed recognition time
-        ctrl.onRecognitionFinished(recognizeJson(gen, "你" to 0.95f, "您" to 0.50f))
-        // Certain (0.95 >= 0.85, gap 0.45 >= 0.25) -> 500 - 40 = 460ms
-        assertEquals(460L, host.timerDelay)
+            now = 1040L // 40ms elapsed recognition time
+            ctrl.onRecognitionFinished(recognizeJson(gen, "你" to 0.95f, "您" to 0.50f))
+            // Certain (0.95 >= 0.85, gap 0.45 >= 0.25) -> 500 - 40 = 460ms
+            assertEquals(460L, host.timerDelay)
+            ctrl.onTimerFired(gen)
+            assertTrue(host.lastReplaceable)
+            assertEquals(2, host.lastCandidates.size)
+        }
 
-        // Auto-commit fires
-        ctrl.onTimerFired(gen)
+        // Tap second candidate -> replaces committed text and closes the list
+        writeUntilAutoCommit()
         assertEquals("你", host.editor.toString())
-        assertTrue(host.lastReplaceable)
-        assertEquals(2, host.lastCandidates.size)
-
-        // Tap second candidate -> replaces committed text
         assertTrue(ctrl.onSelectCandidate(1))
         assertEquals("您", host.editor.toString())
-        assertTrue(host.lastReplaceable)
-        assertEquals(1, host.lastSelectedIndex)
+        assertFalse(host.lastReplaceable)
+        assertTrue(host.lastCandidates.isEmpty())
+
+        // Tap the committed candidate -> text stays, list closes
+        writeUntilAutoCommit()
+        assertTrue(ctrl.onSelectCandidate(0))
+        assertEquals("您你", host.editor.toString())
+        assertTrue(host.lastCandidates.isEmpty())
 
         // External cursor move invalidates replace and clears kept candidates
+        writeUntilAutoCommit()
         ctrl.onExternalSelectionChanged()
         assertFalse(host.lastReplaceable)
         assertTrue(host.lastCandidates.isEmpty())

@@ -282,13 +282,17 @@ final class ContractFakeSession: KeyTaoHandwritingSessionProtocol {
             )
         }
         if phase == .replaceable {
-            if idx == selectedIndex {
-                return KeyTaoHandwritingSessionResponse(effect: .none, consumed: true, state: snapshotState())
-            }
+            let alreadyCommitted = idx == selectedIndex
             let prev = committedText ?? candidates[selectedIndex].text
             let nextText = candidates[idx].text
-            selectedIndex = idx
-            committedText = nextText
+            candidates = []
+            selectedIndex = 0
+            committedText = nil
+            phase = .idle
+            _ = nextGen()
+            if alreadyCommitted {
+                return KeyTaoHandwritingSessionResponse(effect: .none, consumed: true, state: snapshotState())
+            }
             return KeyTaoHandwritingSessionResponse(
                 effect: .replace,
                 text: nextText,
@@ -1112,12 +1116,34 @@ func testRules4To8ModelContract() {
     expect(timerOut.contains(.clearPadStrokes), "Auto-commit clears pad strokes")
     expect(model.sessionState.replaceable && model.hasCandidates, "Enters replaceable keeping candidates")
 
-    // Tapping candidate 1 replaces committed text and stays replaceable
+    // Tapping candidate 1 replaces committed text and closes the candidate bar
     let repOut = model.onSelectCandidate(index: 1)
     expect(repOut.contains(.replaceText(previousText: "谢", deleteChars: 1, deleteUtf16: 1, text: "謝")), "Replace emits exact replaceText")
-    expect(model.sessionState.replaceable && model.sessionState.selectedIndex == 1, "Stays replaceable with selectedIndex=1")
+    expect(!model.sessionState.replaceable && !model.hasCandidates, "A tapped candidate ends the replaceable state")
+    expect(repOut.contains(.updateCandidates([], selectedIndex: 0, replaceable: false)), "A tapped candidate clears the candidate bar")
+
+    func writeUntilAutoCommit(pointerID: Int) {
+        _ = model.onStrokeDown(pointerID: pointerID, x: 20, y: 20, areaWidth: 300, areaHeight: 176)
+        let gen = model.onStrokeUp(pointerID: pointerID, x: 40, y: 40, areaWidth: 300, areaHeight: 176, nowMs: 300).compactMap { output -> UInt64? in
+            if case .requestRecognize(let req) = output { return req.generation }
+            return nil
+        }.first ?? 0
+        _ = model.onRecognitionResult(
+            KeyTaoHandwritingRecognizeResult(ok: true, generation: gen, candidates: certainRes.candidates),
+            rawJson: nil,
+            nowMs: 340
+        )
+        _ = model.onAutoCommitTimerFired(generation: gen)
+        expect(model.sessionState.replaceable && model.hasCandidates, "Written again: replaceable with candidates")
+    }
+
+    // Tapping the committed candidate writes nothing and closes the candidate bar too
+    writeUntilAutoCommit(pointerID: 21)
+    let sameOut = model.onSelectCandidate(index: 0)
+    expect(sameOut == [.updateCandidates([], selectedIndex: 0, replaceable: false)], "Tapping the committed candidate only closes the bar")
 
     // Rule 6: invalidateReplace clears replaceable candidates
+    writeUntilAutoCommit(pointerID: 22)
     let invOut = model.onInvalidateReplace()
     expect(!model.sessionState.replaceable && !model.hasCandidates, "Rule 6: invalidateReplace clears replaceable state")
     expect(invOut.contains(.updateCandidates([], selectedIndex: 0, replaceable: false)), "Rule 6: clears candidate bar")
@@ -3549,6 +3575,7 @@ func testTallPadCommonAndIPhoneRules() {
         // Tap candidate 2 -> replaces committed text cleanly
         let replaceOut = model.onSelectCandidate(index: 1)
         expect(replaceOut.contains(where: { if case .replaceText(_, _, _, let txt) = $0 { return txt == "謝" }; return false }), "361-CR5: tapping candidate 2 still replaces after switch")
+        expect(model.sessionState.phase == .idle && !model.hasCandidates, "a tapped candidate closes the candidate bar in tall mode")
     }
 
     // --- Task 361 Rule 1: 1.9x pad height, right column shares height, bottom row unchanged, caps & 40 pt floor ---

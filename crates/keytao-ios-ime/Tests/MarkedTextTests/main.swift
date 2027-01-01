@@ -1477,7 +1477,7 @@ precondition(fusedCloud.nativeCandidates.map(\.text) == ["local"])
 precondition(fusedCloud.candidatePanel.candidates.map(\.text) == ["local"])
 precondition(fusedCloud.cloudCandidates.map(\.index) == [1])
 
-// Handwriting Must-Fix 5: late XPC echoes after auto-commit / replace keep .replaceable alive,
+// Handwriting Must-Fix 5: late XPC echoes after auto-commit keep .replaceable alive,
 // while cursor movement, selection, external edit, or field switch invalidate/reset immediately.
 for model in hostModels {
     let scope = "hw-late-echo-\(model.name)"
@@ -1499,7 +1499,7 @@ for model in hostModels {
     expect(scope, "late XPC echo after commit keeps replaceable text", h.handwritingReplaceableText, "明天见")
     expect(scope, "late XPC echo after commit does not invalidate replace", h.invalidateHandwritingReplaceCount, 0)
 
-    // Replace candidate 1 with candidate 2 -> late XPC echo still keeps replaceable alive.
+    // Replace candidate 1 with candidate 2.
     if model.beforeContextOverride == .some(nil) {
         // Nil-context host: callbacks do not invalidate early, but candidate tap must leave field
         // untouched and end the replace state.
@@ -1512,24 +1512,15 @@ for model in hostModels {
         continue
     }
     h.replaceHandwritingText(previousText: "明天见", deleteChars: 3, deleteUtf16: 3, text: "明天見")
-    h.handwritingReplaceableText = "明天見"
     h.endTurn()
-    h.deliverHostTextChange()
-    h.deliverHostSelectionChange()
-    expect(scope, "late XPC echo after replace keeps replaceable text", h.handwritingReplaceableText, "明天見")
-    expect(scope, "late XPC echo after replace does not invalidate replace", h.invalidateHandwritingReplaceCount, 0)
+    expect(scope, "replace does not invalidate", h.invalidateHandwritingReplaceCount, 0)
     if model.beforeContextOverride == nil {
         expect(scope, "host text replaced cleanly", h.textDocumentProxy.rendered, "谢谢，明天見|")
 
-        // Second consecutive replace updates remembered context cleanly.
-        h.replaceHandwritingText(previousText: "明天見", deleteChars: 3, deleteUtf16: 3, text: "明夭见")
-        h.endTurn()
-        h.deliverHostTextChange()
-        h.deliverHostSelectionChange()
-        expect(scope, "second consecutive replace updates field", h.textDocumentProxy.rendered, "谢谢，明夭见|")
-        expect(scope, "second consecutive replace keeps replaceable alive", h.handwritingReplaceableText, "明夭见")
-
         // Moving caret away diverges context -> invalidates replace on selectionDidChange.
+        h.commitHandwritingText("好")
+        h.handwritingReplaceableText = "好"
+        h.endTurn()
         h.textDocumentProxy.moveCaret(to: 2)
         h.deliverHostSelectionChange()
         expect(scope, "cursor move invalidates replaceable", h.handwritingReplaceableText, nil)
@@ -1598,9 +1589,19 @@ do {
     h4.replaceHandwritingText(previousText: "𠀀", deleteChars: 1, deleteUtf16: 2, text: "👨‍👩‍👧‍👦")
     h4.endTurn()
     expect(scope, "mid-field replace surrogate with ZWJ", h4.textDocumentProxy.rendered, "前👨‍👩‍👧‍👦| 后")
-    h4.replaceHandwritingText(previousText: "👨‍👩‍👧‍👦", deleteChars: 7, deleteUtf16: 11, text: "明天见")
-    h4.endTurn()
-    expect(scope, "mid-field second replace keeps after text", h4.textDocumentProxy.rendered, "前明天见| 后")
+
+    // The candidate list closes right after the tap; a replacement that has to wait for the
+    // host must still know the text after the cursor.
+    let h5 = MarkedTextHarness(model: HostModel(name: "uikit"))
+    h5.textDocumentProxy.setContent("前 后", selection: NSRange(location: 1, length: 0))
+    h5.commitHandwritingText("谢")
+    h5.endTurn()
+    h5.hostInsertSettling = true
+    h5.replaceHandwritingText(previousText: "谢", deleteChars: 1, deleteUtf16: 1, text: "謝")
+    expect(scope, "replacement waits for the host", h5.textDocumentProxy.rendered, "前谢| 后")
+    h5.handwritingReplaceContext = nil
+    h5.endTurn()
+    expect(scope, "waiting replacement runs after the list closed", h5.textDocumentProxy.rendered, "前謝| 后")
 
     // Direct context unit checks: window truncation/expansion & nil-before behavior.
     let ctx = KeyTaoHandwritingReplaceContext.afterCommit(before: "前面", after: "后面文本", committedText: "好")
@@ -1631,8 +1632,6 @@ do {
     expect("hw-word-card", "commit appends to word card", h.wordCardModel.word, "明天见")
     h.replaceHandwritingText(previousText: "明天见", deleteChars: 3, deleteUtf16: 3, text: "明天見")
     expect("hw-word-card", "replace updates word card without doubling", h.wordCardModel.word, "明天見")
-    h.replaceHandwritingText(previousText: "明天見", deleteChars: 3, deleteUtf16: 3, text: "明夭见")
-    expect("hw-word-card", "second replace updates word card cleanly", h.wordCardModel.word, "明夭见")
     expect("hw-word-card", "word card blocks host document writes", h.textDocumentProxy.rendered, "|")
 }
 

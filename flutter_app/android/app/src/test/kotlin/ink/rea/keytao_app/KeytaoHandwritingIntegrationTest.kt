@@ -191,8 +191,9 @@ class KeytaoHandwritingIntegrationTest {
             if (phase == "replaceable") {
                 val prev = committedText.orEmpty()
                 val next = candidates[index].first
-                committedText = next
-                selectedIndex = index
+                val alreadyCommitted = index == selectedIndex
+                toIdle()
+                if (alreadyCommitted) return json()
                 return json(
                     effect = "replace",
                     text = next,

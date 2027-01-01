@@ -402,23 +402,6 @@ public struct KeyTaoHandwritingReplaceContext: Equatable {
         return false
     }
 
-    public func updatedAfterReplace(
-        previousText: String,
-        replacement: String
-    ) -> KeyTaoHandwritingReplaceContext {
-        let baseBefore: String
-        if !previousText.isEmpty, expectedBefore.hasSuffix(previousText) {
-            baseBefore = String(expectedBefore.dropLast(previousText.count)) + replacement
-        } else {
-            baseBefore = replacement
-        }
-        return KeyTaoHandwritingReplaceContext(
-            committedText: replacement,
-            expectedBefore: baseBefore,
-            expectedAfter: expectedAfter
-        )
-    }
-
     private static func beforeMatches(actual: String, expected: String, committedText: String) -> Bool {
         guard !committedText.isEmpty else { return false }
         let suffixOverlap = expected.hasSuffix(actual) || actual.hasSuffix(expected)

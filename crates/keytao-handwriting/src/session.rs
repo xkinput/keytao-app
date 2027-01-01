@@ -514,15 +514,16 @@ impl Session {
                 resp
             }
             SessionPhase::Replaceable => {
-                if index == self.selected_index {
-                    return self.make_response(SessionEffect::None);
-                }
+                let already_committed = index == self.selected_index;
                 let previous = self.committed_text.clone().unwrap_or_default();
                 let delete_chars = previous.chars().count();
                 let delete_utf16 = previous.encode_utf16().count();
                 let text = self.candidates[index].text.clone();
-                self.committed_text = Some(text.clone());
-                self.selected_index = index;
+                // One tap ends the choice: the list closes and the toolbar returns.
+                self.finish_to_idle();
+                if already_committed {
+                    return self.make_response(SessionEffect::None);
+                }
 
                 let mut resp = self.make_response(SessionEffect::Replace);
                 resp.text = Some(text);
@@ -762,18 +763,21 @@ mod tests {
     }
 
     #[test]
-    fn auto_commit_keeps_candidates_for_replacement_until_invalidated() {
+    fn auto_commit_keeps_candidates_until_one_is_tapped_or_invalidated() {
         let _guard = crate::test_generation_shared();
         let mut s = Session::new();
-        s.stroke_down();
-        let gen = s.stroke_up().state.generation;
-        s.recognition_result(
-            gen,
-            vec![c("明天见", 0.92), c("明天見", 0.85), c("明夭见", 0.40)],
-            0,
-        );
+        let auto_commit = |s: &mut Session| {
+            s.stroke_down();
+            let gen = s.stroke_up().state.generation;
+            s.recognition_result(
+                gen,
+                vec![c("明天见", 0.92), c("明天見", 0.85), c("明夭见", 0.40)],
+                0,
+            );
+            s.timer_fired(gen)
+        };
 
-        let committed = s.timer_fired(gen);
+        let committed = auto_commit(&mut s);
         assert_eq!(committed.effect, SessionEffect::Commit);
         assert_eq!(committed.text.as_deref(), Some("明天见"));
         assert!(committed.strokes_cleared);
@@ -781,21 +785,28 @@ mod tests {
         assert!(committed.state.replaceable);
         assert_eq!(committed.state.candidates.len(), 3);
 
-        // Tapping same candidate is a no-op
+        // Tapping the committed candidate writes nothing and closes the list
         let same = s.select_candidate(0);
         assert_eq!(same.effect, SessionEffect::None);
+        assert!(same.consumed);
+        assert_eq!(same.state.phase, SessionPhase::Idle);
+        assert!(same.state.candidates.is_empty());
 
-        // Tapping candidate 1 replaces committed text
+        // Tapping another candidate replaces the committed text and closes the list
+        auto_commit(&mut s);
         let rep = s.select_candidate(1);
         assert_eq!(rep.effect, SessionEffect::Replace);
         assert_eq!(rep.previous_text.as_deref(), Some("明天见"));
         assert_eq!(rep.delete_chars, 3);
         assert_eq!(rep.delete_utf16, 3);
         assert_eq!(rep.text.as_deref(), Some("明天見"));
-        assert_eq!(rep.state.selected_index, 1);
-        assert!(rep.state.replaceable);
+        assert_eq!(rep.state.phase, SessionPhase::Idle);
+        assert!(!rep.state.replaceable);
+        assert!(rep.state.candidates.is_empty());
+        assert!(!s.select_candidate(0).consumed);
 
         // Cursor move clears the replacement window
+        auto_commit(&mut s);
         let inv = s.invalidate_replace();
         assert_eq!(inv.state.phase, SessionPhase::Idle);
         assert!(inv.state.candidates.is_empty());
