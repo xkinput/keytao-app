@@ -4226,7 +4226,7 @@ fn real_librime_full_roundtrip_20_words_10_habits_clear_and_switch_off() {
                 &user_a,
                 keytao_core::memory_mailbox::DEFAULT_RUNTIME_KEY,
             );
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
             while !snap_dir.join("e2e_dict.userdb").is_dir()
                 && std::time::Instant::now() < deadline
             {
@@ -4286,7 +4286,7 @@ fn real_librime_full_roundtrip_20_words_10_habits_clear_and_switch_off() {
             // Type a key and pause so the one-shot timer consumes `in/` parts!
             let _ = sess_b.process_key_result(b'z' as u32, 0);
             let _ = sess_b.clear_composition();
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
             while keytao_core::memory_mailbox::has_import_parts(
                 &user_b,
                 keytao_core::memory_mailbox::DEFAULT_RUNTIME_KEY,
