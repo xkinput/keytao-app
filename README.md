@@ -173,6 +173,17 @@ App 内置的方案、附加方案、模型和推荐的 Git 方案，以及 App 
 - 平台概览：[Linux IME](crates/keytao-linux-ime/README.md)、[macOS IME](crates/keytao-macos-ime/README.md)、[Windows IME](crates/keytao-windows-ime/README.md)、[主题](crates/keytao-theme/README.md)
 - 实现说明：[Linux](crates/keytao-linux-ime/IMPL.md)、[macOS](crates/keytao-macos-ime/IMPL.md)、[Windows](crates/keytao-windows-ime/IMPL.md)、[Android](flutter_app/android/app/IMPL.md)、[iOS](crates/keytao-ios-ime/IMPL.md)
 
+## Code signing policy
+
+Windows 安装包正在向 [SignPath Foundation](https://signpath.org/) 申请免费代码签名，通过之前安装包没有签名。
+
+We are applying to the [SignPath Foundation](https://signpath.org/) for free code signing of the Windows packages through [SignPath.io](https://about.signpath.io/). Until the application is approved, these packages are not signed.
+
+- Committers and reviewers: [members of xkinput](https://github.com/orgs/xkinput/people)
+- Approvers: [owners of xkinput](https://github.com/orgs/xkinput/people?query=role%3Aowner)
+- Builds: every release is built from this repository by [GitHub Actions](.github/workflows/release.yml).
+- Privacy: [privacy policy](https://keytao.rea.ink/privacy)
+
 ## 许可证
 
 本项目以 [MIT](LICENSE) 许可证发布。第三方组件：
