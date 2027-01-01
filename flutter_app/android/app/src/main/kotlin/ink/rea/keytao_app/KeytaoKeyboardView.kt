@@ -6579,15 +6579,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             add(
                 CandidateDrawItem(
                     index = nextIndex(),
-                    label = "快捷加词",
-                    text = "",
-                    command = KeyCommand(KeyCommandTypes.OPEN_PAGE, "add-word"),
-                    style = PanelItemStyle.OPTION,
-                )
-            )
-            add(
-                CandidateDrawItem(
-                    index = nextIndex(),
                     label = "更多设置 App",
                     text = "",
                     command = KeyCommand(KeyCommandTypes.OPEN_PAGE, "settings"),
