@@ -1636,7 +1636,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (next.isPackageSwitcher && functionPanelActive) closeCandidatePanel()
         val started = if (candidatePanelExpanded) System.nanoTime() else 0L
         val nextSignature = candidateSignature(next)
-        if (nextSignature != candidateSignature) {
+        val candidatesChanged = nextSignature != candidateSignature
+        if (candidatesChanged) {
             candidateSignature = nextSignature
             if (pressedToolbar?.isPageButton == true) pressedToolbar = null
             candidateMenu = null
@@ -1668,6 +1669,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         state = next
         lastFullImeState = fullState
+        if (candidatesChanged && emojiSearchQuery != null) {
+            // The first candidate is part of a Chinese query, so the results follow the state.
+            searchStripScrollX = 0f
+            refreshUnifiedSearchResults()
+        }
         if (next.hasComposition || next.candidatePanel.candidates.isNotEmpty()) {
             if (schemaReady) clearStatusMessageState()
             clearRecentClipboardSuggestion()

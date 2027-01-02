@@ -627,17 +627,15 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
     private val hostInputGate = KeytaoHostInputGate(
         isSearchActive = { emojiSearchQuery != null },
-        onSearchAppend = { text ->
-            emojiSearchQuery = emojiSearchQuery.orEmpty() + text
-            keyboardView?.updateUnifiedSearch(emojiSearchQuery, searchLanguageSession.searchEnglishMode)
-        },
+        // The view is told by the caller once it also has the new engine state. Before that
+        // its first candidate is the word just committed, and "笑" would be searched as "笑笑".
+        onSearchAppend = { text -> emojiSearchQuery = emojiSearchQuery.orEmpty() + text },
         onSearchDeleteBefore = { deleteCodePoints, replaceOriginal ->
             emojiSearchQuery = KeytaoHostInputGate.applyDeleteBeforeToQuery(
                 query = emojiSearchQuery.orEmpty(),
                 deleteCodePoints = deleteCodePoints,
                 replaceOriginal = replaceOriginal,
             )
-            keyboardView?.updateUnifiedSearch(emojiSearchQuery, searchLanguageSession.searchEnglishMode)
         },
         isWordCardActive = { isWordCardVisible() },
         onWordCardAppend = { text -> quickAddPopup?.appendText(text) },
@@ -6551,6 +6549,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             if (editorConnection == null) {
                 commitCompositionBeforeDirectInput()
                 hostInputGate.commitText(null, text, routeToSearch = true)
+                keyboardView?.updateUnifiedSearch(emojiSearchQuery, searchLanguageSession.searchEnglishMode)
             }
             return
         }

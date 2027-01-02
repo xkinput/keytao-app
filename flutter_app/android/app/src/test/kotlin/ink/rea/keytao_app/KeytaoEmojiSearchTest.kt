@@ -90,4 +90,22 @@ class KeytaoEmojiSearchTest {
         assertEquals(emptyList<String>(), KeytaoUnifiedSearch.rank(entries, "smile", emptyList(), limit = -1))
         assertEquals(emptyList<String>(), KeytaoUnifiedSearch.rank(entries, "", listOf("😄"), limit = 0))
     }
+
+    /**
+     * The view adds its first candidate to a Chinese query. Told about the query before it has the
+     * new state, it searched "笑笑" after "笑" was committed and never searched again.
+     */
+    @Test
+    fun `a committed word is searched with the engine state that follows it`() {
+        val source = java.io.File("src/main/kotlin/ink/rea/keytao_app")
+        val service = source.resolve("KeytaoInputMethodService.kt").readText()
+        val gate = service.substringAfter("private val hostInputGate = KeytaoHostInputGate(")
+            .substringBefore("isWordCardActive = ")
+        assertEquals(false, gate.contains("updateUnifiedSearch"))
+
+        val updateState = source.resolve("KeytaoKeyboardView.kt").readText()
+            .substringAfter("fun updateState(").substringBefore("\n    fun ")
+        val newState = updateState.indexOf("state = next\n")
+        assertEquals(true, newState >= 0 && updateState.indexOf("refreshUnifiedSearchResults()") > newState)
+    }
 }
