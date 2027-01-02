@@ -2133,6 +2133,181 @@ void main() {
     );
 
     testWidgets(
+      'failed download report retries once on reopening market, updates card count, and never delays list or shows an error',
+      (tester) async {
+        final core = MarketCore();
+        final (:app, core: _) = await _pumpMarketApp(
+          tester,
+          platform: BridgePlatform.macOs,
+          size: const Size(1200, 840),
+          core: core,
+          openMarketDirectly: true,
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+
+        // Opened once -> flushed once; switching kind does not flush again.
+        expect(core.reportPendingDownloadsCalls, 1);
+        MarketState.of(app).setKind(MarketKindDto.keyboard);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        MarketState.of(app).setKind(MarketKindDto.theme);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(core.reportPendingDownloadsCalls, 1);
+
+        // Card t-03 initially shows 1,530 downloads.
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('market-card-downloads-t-03')),
+            matching: find.text('1,530'),
+          ),
+          findsOneWidget,
+        );
+
+        // Fail the immediate download report; installation still succeeds silently and keeps pending.
+        core.downloadReportError = const MarketErrorDto(
+          code: MarketErrorCodeDto.unavailable,
+          message: '服务暂时不可用',
+        );
+        final card3 = find.byKey(const ValueKey('market-card-t-03'));
+        await tester.tap(find.descendant(of: card3, matching: find.text('下载')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 150));
+
+        expect(find.descendant(of: card3, matching: find.text('使用')), findsOneWidget);
+        expect(find.byType(NoticeBanner), findsNothing);
+        expect(core.pendingDownloadReports, contains('t-03'));
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('market-card-downloads-t-03')),
+            matching: find.text('1,530'),
+          ),
+          findsOneWidget,
+        );
+
+        // Recover server, leave market, and reopen it while holding the background flush
+        // to prove the list renders without waiting for pending reports.
+        core.downloadReportError = null;
+        final flushGate = Completer<void>();
+        var pendingBatchRuns = 0;
+        core.onReportPendingDownloads = () async {
+          pendingBatchRuns++;
+          await flushGate.future;
+          final stats = await core.noSuchMethod(
+                Invocation.method(#crateApiMarketMarketRecordDownload, const [], {
+                  #id: 't-03',
+                }),
+              )
+              as MarketItemStatsDto;
+          return {'t-03': stats};
+        };
+
+        app.selectPage(AppPage.skin);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        app.selectPage(AppPage.market);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        // Card is already visible while the background report is still in flight.
+        expect(find.byKey(const ValueKey('market-card-t-03')), findsOneWidget);
+        expect(pendingBatchRuns, 1);
+        expect(core.reportPendingDownloadsCalls, 2);
+
+        // Complete the background flush -> card download count updates to 1,531.
+        flushGate.complete();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        expect(core.pendingDownloadReports, isEmpty);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('market-card-downloads-t-03')),
+            matching: find.text('1,531'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.byType(NoticeBanner), findsNothing);
+
+        // Reopening on a fresh session after an error in reportPendingDownloads shows no error banner.
+        core.onReportPendingDownloads = () async {
+          throw const MarketErrorDto(
+            code: MarketErrorCodeDto.offline,
+            message: '网络不可用',
+          );
+        };
+        await _pumpMarketApp(
+          tester,
+          platform: BridgePlatform.macOs,
+          size: const Size(1200, 840),
+          core: core,
+          openMarketDirectly: true,
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.byKey(const ValueKey('market-card-t-03')), findsOneWidget);
+        expect(find.byType(NoticeBanner), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'download always reports even when alreadyInstalled and in marks, and own items count while keeping like hidden',
+      (tester) async {
+        final core = MarketCore();
+        core.account = const AccountUserDto(
+          id: 7,
+          nickname: '键友',
+          email: 'user@example.invalid',
+        );
+        core.seedInstalledTheme('t-01');
+        core.marks['t-01'] = false;
+        core.mineItems.add(core.themeSeeds[4].item); // t-05 is own item (874 downloads)
+
+        final (:app, core: _) = await _pumpMarketApp(
+          tester,
+          platform: BridgePlatform.macOs,
+          size: const Size(1200, 840),
+          core: core,
+          openMarketDirectly: true,
+        );
+        app.accountUser = core.account;
+        app.notifyListeners();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        // 1. Downloading an alreadyInstalled item that is also in marks still reports.
+        final state = MarketState.of(app);
+        final res = await state.download(core.themeSeeds[0].item);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(res?.disposition, 'alreadyInstalled');
+        expect(core.downloadReportCalls, contains('t-01'));
+
+        // 2. Downloading an own item reports and updates the card count, while heart stays hidden.
+        final card5 = find.byKey(const ValueKey('market-card-t-05'));
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('market-card-downloads-t-05')),
+            matching: find.text('874'),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(find.descendant(of: card5, matching: find.text('下载')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 150));
+
+        expect(core.downloadReportCalls, contains('t-05'));
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('market-card-downloads-t-05')),
+            matching: find.text('875'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('market-like-t-05')), findsNothing);
+      },
+    );
+
+    testWidgets(
       'installed and active cards with heart buttons have no overflow at 320 px and 200% text scale',
       (tester) async {
         final core = MarketCore();

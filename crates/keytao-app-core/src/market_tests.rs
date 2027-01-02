@@ -2124,6 +2124,12 @@ async fn like_without_mark_reports_download_first_and_handles_own_item_and_marks
     let dl_ref = downloaded_ids.clone();
     let body = theme.clone();
 
+    let expected_dl_path = format!(
+        "/api/market/items/item-like/download?platform={}",
+        std::env::consts::OS
+    );
+    let expected_dl_path_srv = expected_dl_path.clone();
+
     let (url, server) = start_fake_server(move |req| {
         log_ref
             .lock()
@@ -2133,7 +2139,7 @@ async fn like_without_mark_reports_download_first_and_handles_own_item_and_marks
             ("GET", "/market/themes/item-like.json") => {
                 FakeAction::text("200 OK", body.clone())
             }
-            ("POST", "/api/market/items/item-like/download") => {
+            ("POST", path) if path == expected_dl_path_srv => {
                 assert_eq!(
                     req.headers.get("authorization").map(String::as_str),
                     Some("Bearer tok-like")
@@ -2183,7 +2189,7 @@ async fn like_without_mark_reports_download_first_and_handles_own_item_and_marks
     assert!(stats.liked);
     {
         let entries = log.lock().unwrap();
-        assert_eq!(entries[0], ("POST".into(), "/api/market/items/item-like/download".into()));
+        assert_eq!(entries[0], ("POST".into(), expected_dl_path.clone()));
         assert_eq!(entries[1], ("PUT".into(), "/api/market/items/item-like/like".into()));
     }
 
@@ -2198,9 +2204,10 @@ async fn like_without_mark_reports_download_first_and_handles_own_item_and_marks
     {
         let entries = log.lock().unwrap();
         assert_eq!(entries[0], ("PUT".into(), "/api/market/items/item-like/like".into()));
-        assert_eq!(entries[1], ("POST".into(), "/api/market/items/item-like/download".into()));
+        assert_eq!(entries[1], ("POST".into(), expected_dl_path.clone()));
         assert_eq!(entries[2], ("PUT".into(), "/api/market/items/item-like/like".into()));
     }
+    assert!(!is_report_pending(&core, "item-like"));
 
     // 3. Own item returns OwnItem error code.
     let own_err = set_like_at(&core, &url, "own-1", true, false).await.unwrap_err();
@@ -2231,29 +2238,35 @@ async fn failing_download_report_leaves_installation_untouched_and_old_server_ma
     let item = sample_item("item-intact", MarketKind::Theme, &theme);
     let body = theme.clone();
 
-    let (url, server) = start_fake_server(move |req| match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/market/themes/item-intact.json") => {
-            FakeAction::text("200 OK", body.clone())
-        }
-        ("POST", "/api/market/items/item-intact/download") => FakeAction::json(
-            "503 Service Unavailable",
-            json!({ "error": "服务暂时不可用", "code": "unavailable" }),
-        ),
-        ("GET", "/api/market/marks") => FakeAction::json(
-            "404 Not Found",
-            json!({ "error": "Not Found" }),
-        ),
-        _ => FakeAction::json("404 Not Found", json!({ "error": "Not Found" })),
-    })
-    .await;
+    let expected_dl_path = format!(
+        "/api/market/items/item-intact/download?platform={}",
+        std::env::consts::OS
+    );
+    let expected_dl_path_srv = expected_dl_path.clone();
+
+    let (url, server) =
+        start_fake_server(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/market/themes/item-intact.json") => FakeAction::text("200 OK", body.clone()),
+            ("POST", path) if path == expected_dl_path_srv => FakeAction::json(
+                "503 Service Unavailable",
+                json!({ "error": "服务暂时不可用", "code": "unavailable" }),
+            ),
+            ("GET", "/api/market/marks") => {
+                FakeAction::json("404 Not Found", json!({ "error": "Not Found" }))
+            }
+            _ => FakeAction::json("404 Not Found", json!({ "error": "Not Found" })),
+        })
+        .await;
 
     let item = with_cdn_url(item, &url);
     let installed = install_at(&core, &url, &paths, &item).await.unwrap();
     assert_eq!(installed.local_id, "my.keepintact");
+    assert!(is_report_pending(&core, "item-intact"));
 
-    // Reporting download fails, but the local installation and market-state remain untouched.
+    // Reporting download fails (503), keeping both the local installation and reportPending.
     let report_err = record_download_at(&core, &url, "item-intact").await.unwrap_err();
     assert_eq!(report_err.code, MarketErrorCode::Unavailable);
+    assert!(is_report_pending(&core, "item-intact"));
 
     let live = installed_items_in(&core, &paths).unwrap();
     assert_eq!(live["item-intact"].local_id, "my.keepintact");
@@ -2270,16 +2283,17 @@ async fn failing_download_report_leaves_installation_untouched_and_old_server_ma
 
     server.abort();
 
-    // Expired login on POST /download answers 401 and must NOT retry anonymously.
+    // Expired login on POST /download answers 401, must NOT retry anonymously, and keeps reportPending.
     let dl_hits = Arc::new(StdMutex::new(0usize));
     let dl_hits_ref = dl_hits.clone();
+    let expected_dl_path_401 = expected_dl_path.clone();
     core.update_state(|state| {
         state.auth_token = Some("expired-tok".into());
         state.user = Some(json!({"id": 7}));
     })
     .unwrap();
     let (url401, server401) = start_fake_server(move |req| {
-        if req.method == "POST" && req.path == "/api/market/items/item-intact/download" {
+        if req.method == "POST" && req.path == expected_dl_path_401 {
             *dl_hits_ref.lock().unwrap() += 1;
             assert!(
                 req.headers.contains_key("authorization"),
@@ -2300,9 +2314,231 @@ async fn failing_download_report_leaves_installation_untouched_and_old_server_ma
         .unwrap_err();
     assert_eq!(unauth_err.code, MarketErrorCode::Unauthorized);
     assert_eq!(*dl_hits.lock().unwrap(), 1);
+    assert!(is_report_pending(&core, "item-intact"));
     assert_eq!(installed_items_in(&core, &paths).unwrap()["item-intact"].local_id, "my.keepintact");
 
     server401.abort();
+}
+
+#[tokio::test]
+async fn pending_download_reports_retry_clear_and_stop_according_to_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    let platform = std::env::consts::OS;
+
+    // 1. Old market-state.json without `reportPending` sends nothing.
+    let legacy_state = json!({
+        "installed": {
+            "legacy-1": {
+                "kind": "theme",
+                "localId": "my.legacy",
+                "contentHash": "a".repeat(64)
+            }
+        },
+        "blockedAuthors": []
+    });
+    fs::create_dir_all(&core.env().data_dir).unwrap();
+    fs::write(
+        core.env().data_dir.join(MARKET_STATE_FILE),
+        serde_json::to_vec_pretty(&legacy_state).unwrap(),
+    )
+    .unwrap();
+    let legacy_hits = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let legacy_hits_ref = legacy_hits.clone();
+    let (legacy_url, legacy_server) = start_fake_server(move |req| {
+        legacy_hits_ref.lock().unwrap().push(req.path);
+        FakeAction::json(
+            "200 OK",
+            json!({ "downloadCount": 1, "likeCount": 0, "liked": false }),
+        )
+    })
+    .await;
+    let legacy_res = report_pending_downloads_at(&core, &legacy_url).await;
+    assert!(legacy_res.is_empty());
+    assert!(legacy_hits.lock().unwrap().is_empty());
+    legacy_server.abort();
+
+    // 2. Install sets reportPending, failure keeps it, later report_pending_downloads clears it and omits field from disk.
+    let theme_a = sample_theme_json("my.pendinga", "Pending A", "#113355");
+    let item_a = sample_item("item-a", MarketKind::Theme, &theme_a);
+    let body_a = theme_a.clone();
+    let (cdn_url, cdn_server) = start_fake_server(move |req| {
+        if req.method == "GET" && req.path == "/market/themes/item-a.json" {
+            FakeAction::text("200 OK", body_a.clone())
+        } else {
+            FakeAction::json("404 Not Found", json!({ "error": "Not Found" }))
+        }
+    })
+    .await;
+    let item_a = with_cdn_url(item_a, &cdn_url);
+    install_at(&core, &cdn_url, &paths, &item_a).await.unwrap();
+    assert!(is_report_pending(&core, "item-a"));
+
+    // Offline error keeps reportPending.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+    drop(dead_listener);
+    let offline_err = record_download_at(&core, &dead_url, "item-a")
+        .await
+        .unwrap_err();
+    assert_eq!(offline_err.code, MarketErrorCode::Offline);
+    assert!(is_report_pending(&core, "item-a"));
+
+    // Later report_pending_downloads sends with ?platform= and clears reportPending.
+    let ok_paths = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let ok_paths_ref = ok_paths.clone();
+    let (ok_url, ok_server) = start_fake_server(move |req| {
+        ok_paths_ref.lock().unwrap().push(req.path.clone());
+        FakeAction::json(
+            "200 OK",
+            json!({ "downloadCount": 42, "likeCount": 7, "liked": false }),
+        )
+    })
+    .await;
+    let flushed = report_pending_downloads_at(&core, &ok_url).await;
+    assert_eq!(
+        flushed.get("item-a"),
+        Some(&MarketItemStats {
+            download_count: 42,
+            like_count: 7,
+            liked: false,
+        })
+    );
+    assert_eq!(
+        *ok_paths.lock().unwrap(),
+        vec![format!(
+            "/api/market/items/item-a/download?platform={platform}"
+        )]
+    );
+    assert!(!is_report_pending(&core, "item-a"));
+    // When false, reportPending is omitted from market-state.json.
+    let disk_json: Value =
+        serde_json::from_slice(&fs::read(core.env().data_dir.join(MARKET_STATE_FILE)).unwrap())
+            .unwrap();
+    assert!(
+        disk_json["installed"]["item-a"]
+            .get("reportPending")
+            .is_none()
+    );
+
+    // Re-pressing 下载 on an already-installed item sets reportPending again.
+    let again = install_at(&core, &cdn_url, &paths, &item_a).await.unwrap();
+    assert_eq!(again.disposition, "alreadyInstalled");
+    assert!(is_report_pending(&core, "item-a"));
+    // Even if the user deletes the local theme before reporting, the pending report is preserved and flushed.
+    theme_store::delete_theme(&paths.theme_path, &again.local_id).unwrap();
+    assert!(
+        !installed_items_in(&core, &paths)
+            .unwrap()
+            .contains_key("item-a")
+    );
+    let flushed_after_delete = report_pending_downloads_at(&core, &ok_url).await;
+    assert!(flushed_after_delete.contains_key("item-a"));
+    assert!(!is_report_pending(&core, "item-a"));
+    ok_server.abort();
+    cdn_server.abort();
+
+    // 3. 404 clears reportPending and continues; 429 keeps reportPending and stops before later items.
+    update_local_state(&core, |state| {
+        state.installed.clear();
+        for (id, hash_ch) in [
+            ("item-1-gone", '1'),
+            ("item-2-limit", '2'),
+            ("item-3-after", '3'),
+        ] {
+            state.installed.insert(
+                id.into(),
+                InstalledMarketItem {
+                    kind: MarketKind::Theme,
+                    local_id: format!("my.{id}"),
+                    content_hash: hash_ch.to_string().repeat(64),
+                    report_pending: true,
+                },
+            );
+        }
+    })
+    .unwrap();
+    let seen = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let seen_ref = seen.clone();
+    let (limit_url, limit_server) = start_fake_server(move |req| {
+        seen_ref.lock().unwrap().push(req.path.clone());
+        if req
+            .path
+            .starts_with("/api/market/items/item-1-gone/download")
+        {
+            FakeAction::json(
+                "404 Not Found",
+                json!({ "error": "未找到该市场内容", "code": "not_found" }),
+            )
+        } else if req
+            .path
+            .starts_with("/api/market/items/item-2-limit/download")
+        {
+            FakeAction::Response {
+                status: "429 Too Many Requests",
+                headers: vec![
+                    ("Content-Type", "application/json".into()),
+                    ("Retry-After", "60".into()),
+                ],
+                body: json!({ "error": "操作过于频繁", "code": "rate_limited" })
+                    .to_string()
+                    .into_bytes(),
+            }
+        } else {
+            FakeAction::json(
+                "200 OK",
+                json!({ "downloadCount": 9, "likeCount": 1, "liked": false }),
+            )
+        }
+    })
+    .await;
+
+    let res = report_pending_downloads_at(&core, &limit_url).await;
+    assert!(res.is_empty());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            format!("/api/market/items/item-1-gone/download?platform={platform}"),
+            format!("/api/market/items/item-2-limit/download?platform={platform}"),
+        ]
+    );
+    assert!(!is_report_pending(&core, "item-1-gone"));
+    assert!(is_report_pending(&core, "item-2-limit"));
+    assert!(is_report_pending(&core, "item-3-after"));
+    limit_server.abort();
+
+    // 4. 5xx keeps reportPending and continues; offline stops immediately and keeps remaining pending.
+    let srv5xx_seen = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let srv5xx_seen_ref = srv5xx_seen.clone();
+    let (url5xx, server5xx) = start_fake_server(move |req| {
+        srv5xx_seen_ref.lock().unwrap().push(req.path.clone());
+        if req
+            .path
+            .starts_with("/api/market/items/item-2-limit/download")
+        {
+            FakeAction::json(
+                "503 Service Unavailable",
+                json!({ "error": "服务暂时不可用", "code": "unavailable" }),
+            )
+        } else {
+            FakeAction::json(
+                "200 OK",
+                json!({ "downloadCount": 9, "likeCount": 1, "liked": false }),
+            )
+        }
+    })
+    .await;
+    let res5xx = report_pending_downloads_at(&core, &url5xx).await;
+    assert_eq!(res5xx.len(), 1);
+    assert_eq!(res5xx["item-3-after"].download_count, 9);
+    assert!(is_report_pending(&core, "item-2-limit"));
+    assert!(!is_report_pending(&core, "item-3-after"));
+    server5xx.abort();
+
+    let dead_res = report_pending_downloads_at(&core, &dead_url).await;
+    assert!(dead_res.is_empty());
+    assert!(is_report_pending(&core, "item-2-limit"));
 }
 
 struct RecordingSink {

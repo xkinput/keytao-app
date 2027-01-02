@@ -83,6 +83,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Map<String, List<String>> dco_decode_Map_String_list_String_None(dynamic raw);
 
   @protected
+  Map<String, MarketItemStatsDto>
+  dco_decode_Map_String_market_item_stats_dto_None(dynamic raw);
+
+  @protected
   Map<String, BigInt> dco_decode_Map_String_u_64_None(dynamic raw);
 
   @protected
@@ -556,6 +560,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   dco_decode_list_record_string_map_string_string_none(dynamic raw);
 
   @protected
+  List<(String, MarketItemStatsDto)>
+  dco_decode_list_record_string_market_item_stats_dto(dynamic raw);
+
+  @protected
   List<(String, String)> dco_decode_list_record_string_string(dynamic raw);
 
   @protected
@@ -886,6 +894,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  (String, MarketItemStatsDto) dco_decode_record_string_market_item_stats_dto(
+    dynamic raw,
+  );
+
+  @protected
   (String, String) dco_decode_record_string_string(dynamic raw);
 
   @protected
@@ -1064,6 +1077,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Map<String, List<String>> sse_decode_Map_String_list_String_None(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  Map<String, MarketItemStatsDto>
+  sse_decode_Map_String_market_item_stats_dto_None(
     SseDeserializer deserializer,
   );
 
@@ -1677,6 +1696,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<(String, MarketItemStatsDto)>
+  sse_decode_list_record_string_market_item_stats_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<(String, String)> sse_decode_list_record_string_string(
     SseDeserializer deserializer,
   );
@@ -2091,6 +2116,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  (String, MarketItemStatsDto) sse_decode_record_string_market_item_stats_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   (String, String) sse_decode_record_string_string(
     SseDeserializer deserializer,
   );
@@ -2333,6 +2363,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_Map_String_list_String_None(
     Map<String, List<String>> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_Map_String_market_item_stats_dto_None(
+    Map<String, MarketItemStatsDto> self,
     SseSerializer serializer,
   );
 
@@ -3090,6 +3126,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_record_string_market_item_stats_dto(
+    List<(String, MarketItemStatsDto)> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_record_string_string(
     List<(String, String)> self,
     SseSerializer serializer,
@@ -3590,6 +3632,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_record_string_map_string_string_none(
     (String, Map<String, String>) self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_record_string_market_item_stats_dto(
+    (String, MarketItemStatsDto) self,
     SseSerializer serializer,
   );
 

@@ -778,6 +778,9 @@ class MarketCore extends SkinCore {
   final List<String> schemeInfoCalls = [];
   final List<String> installCalls = [];
   final List<String> downloadReportCalls = [];
+  int reportPendingDownloadsCalls = 0;
+  final Set<String> pendingDownloadReports = {};
+  final Set<String> countedDownloads = {};
   final List<({String id, bool liked, bool reportDownloadFirst})> likeCalls =
       [];
   int marksCalls = 0;
@@ -830,6 +833,7 @@ class MarketCore extends SkinCore {
   )?
   onListSorted;
   Future<MarketItemStatsDto> Function(String id)? onRecordDownload;
+  Future<Map<String, MarketItemStatsDto>> Function()? onReportPendingDownloads;
   Future<MarketItemStatsDto> Function(
     String id,
     bool liked,
@@ -1120,6 +1124,7 @@ class MarketCore extends SkinCore {
 
   Future<MarketItemStatsDto> _defaultRecordDownload(String id) async {
     if (!statsSupported) {
+      pendingDownloadReports.remove(id);
       throw const MarketErrorDto(
         code: MarketErrorCodeDto.notFound,
         message: '未找到该市场内容',
@@ -1131,20 +1136,30 @@ class MarketCore extends SkinCore {
         message: '网络不可用，请检查网络连接',
       );
     }
-    if (downloadReportError != null) throw downloadReportError!;
+    if (downloadReportError != null) {
+      final err = downloadReportError!;
+      if (err is MarketErrorDto && err.code == MarketErrorCodeDto.notFound) {
+        pendingDownloadReports.remove(id);
+      }
+      throw err;
+    }
     final seed = _findSeed(id);
     if (seed == null) {
+      pendingDownloadReports.remove(id);
       throw const MarketErrorDto(
         code: MarketErrorCodeDto.notFound,
         message: '未找到该市场内容',
       );
     }
+    pendingDownloadReports.remove(id);
     final c = _countsFor(seed.item);
-    final isOwn = mineItems.any((m) => m.id == id || m.author.id == seed.item.author.id);
-    if (!isOwn && !marks.containsKey(id)) {
+    final isOwn = mineItems.any(
+      (m) => m.id == id || m.author.id == seed.item.author.id,
+    );
+    if (countedDownloads.add(id)) {
       final next = (downloadCount: c.downloadCount + 1, likeCount: c.likeCount);
       serverCounts[id] = next;
-      if (account != null) marks[id] = false;
+      if (account != null && !isOwn) marks.putIfAbsent(id, () => false);
       return MarketItemStatsDto(
         downloadCount: next.downloadCount,
         likeCount: next.likeCount,
@@ -1156,6 +1171,23 @@ class MarketCore extends SkinCore {
       likeCount: c.likeCount,
       liked: marks[id] ?? false,
     );
+  }
+
+  Future<Map<String, MarketItemStatsDto>> _defaultReportPendingDownloads() async {
+    final ids = pendingDownloadReports.toList(growable: false);
+    final results = <String, MarketItemStatsDto>{};
+    for (final id in ids) {
+      downloadReportCalls.add(id);
+      try {
+        results[id] = await _defaultRecordDownload(id);
+      } on MarketErrorDto catch (err) {
+        if (err.code == MarketErrorCodeDto.offline ||
+            err.code == MarketErrorCodeDto.rateLimited) {
+          break;
+        }
+      } catch (_) {}
+    }
+    return results;
   }
 
   Future<MarketItemStatsDto> _defaultSetLike(
@@ -1363,6 +1395,7 @@ class MarketCore extends SkinCore {
       if (item.kind == MarketKindDto.theme) {
         final local = themes.where((t) => t.id == existing.localId).firstOrNull;
         if (local != null) {
+          pendingDownloadReports.add(item.id);
           return MarketInstallResultDto(
             itemId: item.id,
             kind: MarketKindDto.theme,
@@ -1378,6 +1411,7 @@ class MarketCore extends SkinCore {
             .where((p) => p.schemeKey == existing.localId)
             .firstOrNull;
         if (local != null) {
+          pendingDownloadReports.add(item.id);
           return MarketInstallResultDto(
             itemId: item.id,
             kind: MarketKindDto.scheme,
@@ -1393,6 +1427,7 @@ class MarketCore extends SkinCore {
             .where((k) => k.id == existing.localId)
             .firstOrNull;
         if (local != null) {
+          pendingDownloadReports.add(item.id);
           return MarketInstallResultDto(
             itemId: item.id,
             kind: MarketKindDto.keyboard,
@@ -1414,6 +1449,7 @@ class MarketCore extends SkinCore {
         localId: copy.id,
         contentHash: item.contentHash,
       );
+      pendingDownloadReports.add(item.id);
       return MarketInstallResultDto(
         itemId: item.id,
         kind: MarketKindDto.theme,
@@ -1442,6 +1478,7 @@ class MarketCore extends SkinCore {
         localId: localId,
         contentHash: item.contentHash,
       );
+      pendingDownloadReports.add(item.id);
       return MarketInstallResultDto(
         itemId: item.id,
         kind: MarketKindDto.scheme,
@@ -1474,6 +1511,7 @@ class MarketCore extends SkinCore {
         localId: localId,
         contentHash: item.contentHash,
       );
+      pendingDownloadReports.add(item.id);
       return MarketInstallResultDto(
         itemId: item.id,
         kind: MarketKindDto.keyboard,
@@ -1525,6 +1563,11 @@ class MarketCore extends SkinCore {
         return onRecordDownload != null
             ? onRecordDownload!(id)
             : _defaultRecordDownload(id);
+      case #crateApiMarketMarketReportPendingDownloads:
+        reportPendingDownloadsCalls++;
+        return onReportPendingDownloads != null
+            ? onReportPendingDownloads!()
+            : _defaultReportPendingDownloads();
       case #crateApiMarketMarketSetLike:
         final id = args[#id] as String;
         final liked = args[#liked] as bool;

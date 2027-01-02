@@ -726,6 +726,16 @@ pub async fn market_record_download(id: String) -> Result<MarketItemStatsDto, Ma
         .map_err(Into::into)
 }
 
+pub async fn market_report_pending_downloads(
+) -> Result<HashMap<String, MarketItemStatsDto>, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    Ok(market::report_pending_downloads(&core)
+        .await
+        .into_iter()
+        .map(|(id, stats)| (id, stats.into()))
+        .collect())
+}
+
 pub async fn market_set_like(
     id: String,
     liked: bool,

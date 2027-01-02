@@ -183,6 +183,7 @@ class MarketState extends ChangeNotifier {
   final Map<String, bool> _desiredLike = {};
   final Set<String> _likeActive = {};
   final Map<String, Future<void>> _pendingDownloadReports = {};
+  Future<void>? _pendingReportsFlush;
 
   // Bounded LRU preview cache keyed by '$itemId:$contentHash'.
   final LinkedHashMap<String, MarketPreviewEntry> _previewCache =
@@ -226,6 +227,17 @@ class MarketState extends ChangeNotifier {
     if (controller.accountUser == null) return false;
     return _ownItemIds.contains(item.id) ||
         (_ownAuthorId != null && item.author.id == _ownAuthorId);
+  }
+
+  bool _isOwnItemId(String id) {
+    if (controller.accountUser == null) return false;
+    if (_ownItemIds.contains(id)) return true;
+    if (_ownAuthorId != null) {
+      for (final item in _items) {
+        if (item.id == id && item.author.id == _ownAuthorId) return true;
+      }
+    }
+    return false;
   }
 
   bool hasMark(String itemId) => _marks.containsKey(itemId);
@@ -507,11 +519,17 @@ class MarketState extends ChangeNotifier {
     }
     if (_initialized) {
       await refreshIfCatalogChanged();
+      if (!_disposed && _hasLoaded && !_offline && _error == null) {
+        unawaited(_reportPendingDownloadsInBackground());
+      }
       return;
     }
     _initialized = true;
     _catalogDirty = false;
     await _fetchFirstPage(showSkeleton: true);
+    if (!_disposed && _hasLoaded && !_offline && _error == null) {
+      unawaited(_reportPendingDownloadsInBackground());
+    }
   }
 
   /// Reloads the public list if the share/mine slice signaled a catalog change.
@@ -698,6 +716,9 @@ class MarketState extends ChangeNotifier {
       if (controller.accountUser != null) syncAccountMarketState(force: true),
       _fetchFirstPage(showSkeleton: _items.isEmpty),
     ]);
+    if (!_disposed && _hasLoaded && !_offline && _error == null) {
+      unawaited(_reportPendingDownloadsInBackground());
+    }
   }
 
   bool _isOfflineError(Object failure) =>
@@ -1270,10 +1291,7 @@ class MarketState extends ChangeNotifier {
       _activationErrors.remove(item.id);
       _downloads.remove(item.id);
       _notify();
-      if (result.disposition != 'alreadyInstalled' ||
-          !_marks.containsKey(item.id)) {
-        unawaited(_reportDownloadInBackground(item));
-      }
+      unawaited(_reportDownloadInBackground(item));
       return result;
     } catch (failure) {
       if (_disposed) rethrow;
@@ -1370,6 +1388,33 @@ class MarketState extends ChangeNotifier {
       }
     }();
     _pendingDownloadReports[item.id] = future;
+    return future;
+  }
+
+  Future<void> _reportPendingDownloadsInBackground() {
+    if (!statsSupported || _disposed) return Future<void>.value();
+    final existing = _pendingReportsFlush;
+    if (existing != null) return existing;
+    final authSeq = _authSeq;
+    final signedIn = controller.accountUser != null;
+    final future = () async {
+      try {
+        final updated = await market.marketReportPendingDownloads();
+        if (_disposed || updated.isEmpty) return;
+        for (final entry in updated.entries) {
+          _statsOverrides[entry.key] = entry.value;
+          if (signedIn && authSeq == _authSeq && !_isOwnItemId(entry.key)) {
+            _marks[entry.key] = entry.value.liked;
+          }
+        }
+        _notify();
+      } catch (_) {
+        // Silent failure: pending download reporting never shows an error.
+      } finally {
+        _pendingReportsFlush = null;
+      }
+    }();
+    _pendingReportsFlush = future;
     return future;
   }
 

@@ -27,6 +27,9 @@ Future<MarketListPageDto> marketList({
 Future<MarketItemStatsDto> marketRecordDownload({required String id}) =>
     RustLib.instance.api.crateApiMarketMarketRecordDownload(id: id);
 
+Future<Map<String, MarketItemStatsDto>> marketReportPendingDownloads() =>
+    RustLib.instance.api.crateApiMarketMarketReportPendingDownloads();
+
 Future<MarketItemStatsDto> marketSetLike({
   required String id,
   required bool liked,

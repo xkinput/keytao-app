@@ -551,12 +551,18 @@ pub struct MarketInstallResult {
     pub warnings: Vec<String>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstalledMarketItem {
     pub kind: MarketKind,
     pub local_id: String,
     pub content_hash: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub report_pending: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1142,6 +1148,34 @@ async fn list_at(
     })
 }
 
+fn download_report_path(encoded_id: &str) -> String {
+    format!(
+        "/api/market/items/{encoded_id}/download?platform={}",
+        percent_encode(std::env::consts::OS)
+    )
+}
+
+async fn finish_download_report(
+    core: &Core,
+    id: &str,
+    response: Response,
+) -> Result<MarketItemStats, MarketError> {
+    match read_json_value(response).await {
+        Ok(value) => {
+            let stats: MarketItemStats = serde_json::from_value(value)
+                .map_err(|_| MarketError::invalid("解析下载统计响应失败"))?;
+            clear_report_pending(core, id);
+            Ok(stats)
+        }
+        Err(err) => {
+            if err.code == MarketErrorCode::NotFound {
+                clear_report_pending(core, id);
+            }
+            Err(err)
+        }
+    }
+}
+
 pub async fn record_download(core: &Core, id: &str) -> Result<MarketItemStats, MarketError> {
     record_download_at(core, API_BASE, id).await
 }
@@ -1152,14 +1186,60 @@ async fn record_download_at(
     id: &str,
 ) -> Result<MarketItemStats, MarketError> {
     let encoded_id = validate_item_id(id)?;
-    let path = format!("/api/market/items/{encoded_id}/download");
+    let path = download_report_path(&encoded_id);
     let response = if core.state().authenticated_account_id().is_some() {
         send_authenticated(core, api_base, Method::POST, &path, None).await?
     } else {
         send_public(core, api_base, Method::POST, &path, None).await?
     };
-    let value = read_json_value(response).await?;
-    serde_json::from_value(value).map_err(|_| MarketError::invalid("解析下载统计响应失败"))
+    finish_download_report(core, id, response).await
+}
+
+pub async fn report_pending_downloads(core: &Core) -> BTreeMap<String, MarketItemStats> {
+    report_pending_downloads_at(core, API_BASE).await
+}
+
+async fn report_pending_downloads_at(
+    core: &Core,
+    api_base: &str,
+) -> BTreeMap<String, MarketItemStats> {
+    let pending_ids: Vec<String> = {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        load_state_lossy(&core.env().data_dir)
+            .installed
+            .into_iter()
+            .filter_map(|(id, entry)| entry.report_pending.then_some(id))
+            .collect()
+    };
+    let mut results = BTreeMap::new();
+    let started_authenticated = core.state().authenticated_account_id().is_some();
+    for id in pending_ids {
+        if !is_report_pending(core, &id) {
+            continue;
+        }
+        match record_download_at(core, api_base, &id).await {
+            Ok(stats) => {
+                results.insert(id, stats);
+            }
+            Err(err)
+                if matches!(
+                    err.code,
+                    MarketErrorCode::Offline | MarketErrorCode::RateLimited
+                ) =>
+            {
+                break;
+            }
+            Err(err)
+                if err.code == MarketErrorCode::Unauthorized
+                    && started_authenticated
+                    && core.state().authenticated_account_id().is_none() =>
+            {
+                break;
+            }
+            Err(_) => {}
+        }
+    }
+    results
 }
 
 pub async fn set_like(
@@ -1185,14 +1265,14 @@ async fn set_like_at(
             "请先登录 KeyTao 账号",
         ));
     }
-    let download_path = format!("/api/market/items/{encoded_id}/download");
+    let download_path = download_report_path(&encoded_id);
     let like_path = format!("/api/market/items/{encoded_id}/like");
     let payload = json!({ "liked": liked });
 
     if report_download_first {
         let dl_resp =
             send_authenticated(core, api_base, Method::POST, &download_path, None).await?;
-        let _ = read_json_value(dl_resp).await?;
+        let _ = finish_download_report(core, id, dl_resp).await?;
     }
 
     let response =
@@ -1205,7 +1285,7 @@ async fn set_like_at(
         {
             let dl_resp =
                 send_authenticated(core, api_base, Method::POST, &download_path, None).await?;
-            let _ = read_json_value(dl_resp).await?;
+            let _ = finish_download_report(core, id, dl_resp).await?;
             let retry_resp =
                 send_authenticated(core, api_base, Method::PUT, &like_path, Some(&payload))
                     .await?;
@@ -1521,6 +1601,45 @@ fn is_item_recorded_installed(core: &Core, id: &str) -> bool {
     load_state_lossy(&core.env().data_dir)
         .installed
         .contains_key(id)
+}
+
+fn is_report_pending(core: &Core, id: &str) -> bool {
+    let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_state_lossy(&core.env().data_dir)
+        .installed
+        .get(id)
+        .is_some_and(|entry| entry.report_pending)
+}
+
+fn clear_report_pending(core: &Core, id: &str) {
+    let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let data_dir = &core.env().data_dir;
+    let mut root = read_state_object_lossy(data_dir);
+    let (mut state, mut installed_map) = parse_state_from_object(&root);
+    let Some(entry) = state.installed.get_mut(id) else {
+        return;
+    };
+    if !entry.report_pending {
+        return;
+    }
+    entry.report_pending = false;
+    for (item_id, item) in state.installed {
+        let Ok(serialized) = serde_json::to_value(item) else {
+            return;
+        };
+        installed_map.insert(item_id, serialized);
+    }
+    root.insert("installed".into(), Value::Object(installed_map));
+    root.insert(
+        "blockedAuthors".into(),
+        match serde_json::to_value(&state.blocked_authors) {
+            Ok(v) => v,
+            Err(_) => return,
+        },
+    );
+    if let Err(error) = save_state_value_atomic(data_dir, &Value::Object(root)) {
+        tracing::warn!(%error, id, "Failed to clear pending market download report");
+    }
 }
 
 pub fn block_author(core: &Core, author_id: &str) -> Result<(), MarketError> {
@@ -3498,6 +3617,19 @@ async fn install_at_with_notifier(
     if let Some((local_id, local_name)) =
         find_live_installed_item(core, paths, &item.id, item.kind, &expected_hash)?
     {
+        if let Err(error) = update_local_state(core, |state| {
+            state.installed.insert(
+                item.id.clone(),
+                InstalledMarketItem {
+                    kind: item.kind,
+                    local_id: local_id.clone(),
+                    content_hash: expected_hash.clone(),
+                    report_pending: true,
+                },
+            );
+        }) {
+            tracing::warn!(%error, id = %item.id, "Failed to mark pending market download report");
+        }
         return Ok(MarketInstallResult {
             item_id: item.id.clone(),
             kind: item.kind,
@@ -3575,6 +3707,7 @@ async fn install_at_with_notifier(
                     kind: MarketKind::Scheme,
                     local_id: local_id.clone(),
                     content_hash: expected_hash.clone(),
+                    report_pending: true,
                 },
             );
         });
@@ -3677,6 +3810,7 @@ async fn install_at_with_notifier(
                 kind: item.kind,
                 local_id: local_id.clone(),
                 content_hash: content_hash.clone(),
+                report_pending: true,
             },
         );
     });
