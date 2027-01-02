@@ -621,6 +621,7 @@ class MarketState extends ChangeNotifier {
   void setKind(MarketKindDto next) {
     if (_kind == next) return;
     _searchTimer?.cancel();
+    _initialized = true;
     _kind = next;
     _items = [];
     _nextCursor = null;

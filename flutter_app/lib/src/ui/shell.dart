@@ -12,6 +12,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app/controller.dart';
 import '../app/options.dart';
+import '../rust/api/market.dart' as market;
+import '../rust/api/market.dart' show MarketErrorCodeDto, MarketErrorDto;
 import 'features/ai/ai_page.dart';
 import 'features/ai/plans.dart';
 import 'components/components.dart';
@@ -19,7 +21,10 @@ import 'features/about/about_page.dart';
 import 'features/input/input_page.dart';
 import 'features/keyboard/recommended_keyboard_dialog.dart';
 import 'features/library/library_page.dart';
+import 'features/market/market_detail.dart' show openMarketDetail;
 import 'features/market/market_page.dart';
+import 'features/market/market_share_support.dart' show classifyMarketError;
+import 'features/market/market_state.dart' show MarketState;
 import 'features/search/search_reveal.dart' show SearchReveal;
 import 'features/settings/settings_page.dart';
 import 'features/settings/tools_page.dart';
@@ -48,6 +53,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   bool _aiDialogScheduled = false;
   bool _loginDialogScheduled = false;
   bool _routeDrainInFlight = false;
+  int _marketLinkSeq = 0;
+  int _marketLinkInFlight = 0;
   bool _cloudDialogOpen = false;
   bool _recommendedKeyboardDialogOpen = false;
   bool _consentDialogOpen = false;
@@ -96,6 +103,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       widget.controller.setWindowTitle();
       widget.controller.addListener(_controllerChanged);
       widget.controller.activePageChanges.addListener(_controllerChanged);
+      _marketLinkSeq++;
       _shown = widget.controller.activePage;
       _builtBridgeReady = widget.controller.bridgeReady;
       _controllerChanged();
@@ -106,6 +114,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _marketLinkSeq++;
     if (_cloudDialogOpen) {
       widget.controller.setCloudProfileDialogOpen(false, notify: false);
     }
@@ -300,6 +309,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       !_aiDialogScheduled &&
       !_loginDialogScheduled &&
       !_routeDrainInFlight &&
+      _marketLinkInFlight == 0 &&
       !_cloudDialogOpen &&
       !_recommendedKeyboardDialogOpen &&
       !hasFloatingLayer &&
@@ -324,6 +334,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           !_aiDialogScheduled &&
           !_loginDialogScheduled &&
           !_routeDrainInFlight &&
+          _marketLinkInFlight == 0 &&
           !_cloudDialogOpen &&
           !_recommendedKeyboardDialogOpen &&
           !hasFloatingLayer &&
@@ -374,6 +385,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   void _schedulePendingRoute() {
     final c = widget.controller;
+    if (c.hasPendingRoute) {
+      _marketLinkSeq++;
+    }
     if (_routeDrainInFlight ||
         _cloudDialogOpen ||
         c.applyingCloudProfile ||
@@ -429,12 +443,63 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         case PendingAppRouteKind.handwritingModel:
           openSkin(c, SkinTab.keyboard);
           unawaited(c.openHandwritingModelDownload());
+        case PendingAppRouteKind.market:
+          c.selectPage(AppPage.market);
+          if (route.marketItemId case final itemId?) {
+            final seq = ++_marketLinkSeq;
+            unawaited(_openMarketLinkItem(c, itemId, seq: seq));
+          } else if (route.marketKind case final kind?) {
+            MarketState.of(c).setKind(kind);
+          }
         case PendingAppRouteKind.page:
           c.selectPage(route.page);
       }
     } finally {
       _routeDrainInFlight = false;
       if (mounted) _controllerChanged();
+    }
+  }
+
+  bool _marketLinkActive(AppController c, int seq) =>
+      mounted &&
+      identical(widget.controller, c) &&
+      seq == _marketLinkSeq &&
+      widget.onboardingReady &&
+      c.bridgeReady &&
+      !c.hasPendingRoute &&
+      !_cloudDialogOpen &&
+      !c.applyingCloudProfile &&
+      c.activePage == AppPage.market;
+
+  Future<void> _openMarketLinkItem(
+    AppController c,
+    String itemId, {
+    required int seq,
+  }) async {
+    _marketLinkInFlight++;
+    try {
+      final state = MarketState.of(c);
+      final localSync = state.syncLocalState();
+      final item = await market.marketGetItem(id: itemId);
+      await localSync;
+      if (!mounted || !_marketLinkActive(c, seq)) return;
+      if (state.blockedAuthors.contains(item.author.id)) {
+        showToast(context, '已屏蔽该作者');
+        return;
+      }
+      if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
+      state.setKind(item.kind);
+      unawaited(openMarketDetail(context, c, item));
+    } catch (failure) {
+      if (!mounted || !_marketLinkActive(c, seq)) return;
+      final message =
+          failure is MarketErrorDto && failure.code == MarketErrorCodeDto.notFound
+          ? '这个作品已下架'
+          : classifyMarketError(failure).message;
+      showToast(context, message);
+    } finally {
+      _marketLinkInFlight--;
+      if (mounted && _marketLinkInFlight == 0) _controllerChanged();
     }
   }
 

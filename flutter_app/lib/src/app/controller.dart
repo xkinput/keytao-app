@@ -14,6 +14,7 @@ import '../billing/billing_service.dart';
 import '../platform/android_host.dart';
 import '../platform/ios_host.dart';
 import '../rust/api/core.dart' as core;
+import '../rust/api/market.dart' show MarketKindDto;
 import '../rust/api/timing.dart' show AppOperationName;
 import '../rust/api/types.dart';
 import '../settings/android_settings.dart';
@@ -189,21 +190,34 @@ enum AiSubscriptionEntryReason {
   };
 }
 
-enum PendingAppRouteKind { page, voiceSettings, handwritingModel }
+enum PendingAppRouteKind { page, voiceSettings, handwritingModel, market }
 
 class PendingAppRoute {
   const PendingAppRoute.voiceSettings()
     : kind = PendingAppRouteKind.voiceSettings,
-      page = AppPage.settings;
+      page = AppPage.settings,
+      marketItemId = null,
+      marketKind = null;
 
   const PendingAppRoute.handwritingModel()
     : kind = PendingAppRouteKind.handwritingModel,
-      page = AppPage.skin;
+      page = AppPage.skin,
+      marketItemId = null,
+      marketKind = null;
 
-  const PendingAppRoute.page(this.page) : kind = PendingAppRouteKind.page;
+  const PendingAppRoute.market({this.marketItemId, this.marketKind})
+    : kind = PendingAppRouteKind.market,
+      page = AppPage.market;
+
+  const PendingAppRoute.page(this.page)
+    : kind = PendingAppRouteKind.page,
+      marketItemId = null,
+      marketKind = null;
 
   final PendingAppRouteKind kind;
   final AppPage page;
+  final String? marketItemId;
+  final MarketKindDto? marketKind;
 }
 
 class AiWorkbenchRequest {
@@ -887,8 +901,18 @@ class AppController extends ChangeNotifier {
     _changed();
   }
 
+  static final _marketItemIdPattern = RegExp(r'^[A-Za-z0-9_-]{8,64}$');
+
   void requestHandwritingModelRoute() {
     _pendingRoute = const PendingAppRoute.handwritingModel();
+    _changed();
+  }
+
+  void requestMarketRoute({String? itemId, MarketKindDto? kind}) {
+    _pendingRoute = PendingAppRoute.market(
+      marketItemId: itemId,
+      marketKind: kind,
+    );
     _changed();
   }
 
@@ -932,6 +956,26 @@ class AppController extends ChangeNotifier {
     final normalizedPath = uri.path.replaceAll(RegExp(r'^/+|/+$'), '');
     if (normalizedPath == 'handwriting') {
       requestHandwritingModelRoute();
+      return true;
+    }
+    if (normalizedPath == 'market') {
+      Map<String, String> params;
+      try {
+        params = uri.queryParameters;
+      } on ArgumentError {
+        params = const {};
+      }
+      final rawItem = params['item'];
+      final itemId = rawItem != null && _marketItemIdPattern.hasMatch(rawItem)
+          ? rawItem
+          : null;
+      final kind = switch (params['kind']) {
+        'theme' => MarketKindDto.theme,
+        'scheme' => MarketKindDto.scheme,
+        'keyboard' => MarketKindDto.keyboard,
+        _ => null,
+      };
+      requestMarketRoute(itemId: itemId, kind: kind);
       return true;
     }
     if (normalizedPath == 'ai') {

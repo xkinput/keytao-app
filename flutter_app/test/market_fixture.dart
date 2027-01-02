@@ -772,9 +772,11 @@ class MarketCore extends SkinCore {
     ({MarketKindDto kind, String? query, String? cursor, MarketSortDto? sort})
   >
   listCalls = [];
+  final List<String> getItemCalls = [];
   final List<String> loadCalls = [];
   final List<({String id, bool full})> loadPictureCalls = [];
   final List<String> schemeInfoCalls = [];
+  final List<String> installCalls = [];
   final List<String> downloadReportCalls = [];
   final List<({String id, bool liked, bool reportDownloadFirst})> likeCalls =
       [];
@@ -800,6 +802,7 @@ class MarketCore extends SkinCore {
   bool failInstall = false;
   String? failingInstallId;
   Object? listError;
+  Object? getItemError;
   Object? reportError;
   Object? installError;
   Object? blockError;
@@ -833,6 +836,7 @@ class MarketCore extends SkinCore {
     bool reportDownloadFirst,
   )?
   onSetLike;
+  Future<MarketItemDto> Function(String id)? onGetItem;
   Future<MarketLoadedItemDto> Function(MarketItemDto item)? onLoad;
   Future<MarketLoadedPicturesDto> Function(MarketItemDto item, bool full)?
       onLoadPictures;
@@ -1036,6 +1040,24 @@ class MarketCore extends SkinCore {
       scheme: item.scheme,
       pictures: item.pictures,
     );
+  }
+
+  Future<MarketItemDto> _defaultGetItem(String id) async {
+    if (getItemError != null) throw getItemError!;
+    if (offline) {
+      throw const MarketErrorDto(
+        code: MarketErrorCodeDto.offline,
+        message: '网络不可用，请检查网络连接',
+      );
+    }
+    final seed = _findSeed(id);
+    if (seed == null) {
+      throw const MarketErrorDto(
+        code: MarketErrorCodeDto.notFound,
+        message: '未找到该市场内容',
+      );
+    }
+    return _withLiveCounts(seed.item);
   }
 
   Future<MarketListPageDto> _defaultList(
@@ -1541,6 +1563,10 @@ class MarketCore extends SkinCore {
           for (final entry in marks.entries)
             MarketMarkDto(id: entry.key, liked: entry.value),
         ]);
+      case #crateApiMarketMarketGetItem:
+        final id = args[#id] as String;
+        getItemCalls.add(id);
+        return onGetItem != null ? onGetItem!(id) : _defaultGetItem(id);
       case #crateApiMarketMarketMine:
         mineCalls++;
         if (mineError != null) return Future<MarketMineResultDto>.error(mineError!);
@@ -1581,6 +1607,7 @@ class MarketCore extends SkinCore {
         return Future<LibjdStatusDto>.error(UnimplementedError());
       case #crateApiMarketMarketInstall:
         final item = args[#item] as MarketItemDto;
+        installCalls.add(item.id);
         return onInstall != null ? onInstall!(item) : _defaultInstall(item);
       case #crateApiMarketMarketInstalledItems:
         return Future.value(_liveInstalled());
