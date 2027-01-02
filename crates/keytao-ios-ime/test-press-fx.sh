@@ -46,6 +46,8 @@ for m in re.finditer(r'^([A-Za-z_][A-Za-z0-9_ *\t]+?)\b(keytao_[a-z0-9_]+)\s*\((
     else:
         body = 'return 0;'
     out.append(f'{ret} {name}({params}) {{ {body} }}')
+# Runners may have Reduce Motion on, which switches every effect off. The test answers for the system.
+out.append('bool UIAccessibilityIsReduceMotionEnabled(void) { return getenv("KEYTAO_TEST_REDUCE_MOTION") != NULL; }')
 open(sys.argv[2], 'w').write('\n'.join(out) + '\n')
 PY
 
