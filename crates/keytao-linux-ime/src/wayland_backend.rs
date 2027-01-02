@@ -833,7 +833,6 @@ impl App {
                     }
                 } else {
                     tracing::debug!("Wayland commit_string: {} chars", committed.chars().count());
-                    tracing::trace!("Wayland commit_string: {committed:?}");
                     im.commit_string(committed.clone());
                     self.surrounding_text.apply_commit("", committed);
                 }
@@ -1072,9 +1071,8 @@ impl App {
             return;
         }
 
-        let keycode = evdev_keycode + 8;
         tracing::trace!(
-            "key press: keycode={keycode} xkb_state={}",
+            "key press: xkb_state={}",
             if self.xkb_state.is_some() {
                 "ok"
             } else {
@@ -1082,7 +1080,11 @@ impl App {
             }
         );
         let sym_raw = key_sym(self.xkb_state.as_ref(), evdev_keycode);
-        tracing::trace!("key sym: {sym_raw:#x}");
+        tracing::trace!(
+            "key press resolved: mapped={} modifier={}",
+            sym_raw != xkb::keysyms::KEY_NoSymbol,
+            key_policy::is_modifier_keysym(sym_raw)
+        );
         if sym_raw == xkb::keysyms::KEY_NoSymbol {
             self.control_alt_tap.clear();
             tracing::warn!("unmapped key: forwarding without XKB translation");
@@ -1310,11 +1312,14 @@ impl App {
         self.update_ascii_mode(ime_state.is_english_mode(), &theme, qh);
 
         tracing::trace!(
-            "ime state: consumed={} ascii_mode={} commit={:?} preedit={:?} candidates={}",
+            "ime state: consumed={} ascii_mode={} commit_chars={} preedit_chars={} candidates={}",
             consumed,
             ime_state.ascii_mode,
-            ime_state.committed,
-            ime_state.preedit,
+            ime_state
+                .committed
+                .as_deref()
+                .map_or(0, |text| text.chars().count()),
+            ime_state.preedit.chars().count(),
             ime_state.candidates.len(),
         );
 
@@ -1360,8 +1365,7 @@ impl App {
         // its level-2 keysym (Caps_Lock) and breaks `is_shift_key`.
         let sym_raw = key_sym(self.xkb_base_state.as_ref(), evdev_keycode);
         tracing::debug!(
-            "key release: keycode={} sym={sym_raw:#x} is_shift={} composing={}",
-            evdev_keycode + 8,
+            "key release: is_shift={} composing={}",
             is_shift_key(sym_raw),
             composing
         );

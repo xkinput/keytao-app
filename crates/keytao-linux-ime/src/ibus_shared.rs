@@ -747,7 +747,8 @@ pub fn process_key_event(
                 KeyOutcome::Forward
             } else {
                 tracing::trace!(
-                    "IBus ProcessKeyEvent keyval={keyval:#x} keycode={keycode} state={state:#x}"
+                    "IBus ProcessKeyEvent modifier={} state={state:#x}",
+                    key_policy::is_modifier_keysym(keyval)
                 );
                 let before = session.state();
                 let is_voice_shortcut =

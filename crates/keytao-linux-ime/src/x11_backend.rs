@@ -58,7 +58,6 @@ const X_BUTTON_PRIMARY: u8 = 1;
 
 fn commit_text(server: &mut MyServer, ic: &InputContext, text: &str) -> Result<(), ServerError> {
     tracing::debug!("XIM commit text: {} chars", text.chars().count());
-    tracing::trace!("XIM commit text: {text:?}");
     server.commit(ic, text)
 }
 
@@ -1936,9 +1935,9 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         };
 
         tracing::trace!(
-            "XIM ForwardEvent client_win={} keycode={} keysym={keysym:#x} mods={mods:#x}",
+            "XIM ForwardEvent client_win={} modifier={} mods={mods:#x}",
             user_ic.ic.client_win(),
-            xev.detail
+            key_policy::is_modifier_keysym(keysym)
         );
 
         // Shift held down while typing is a normal modifier; Shift on its own

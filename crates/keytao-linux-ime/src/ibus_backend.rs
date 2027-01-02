@@ -482,7 +482,6 @@ impl InputContext {
         if let Some(ref text) = ime_state.committed {
             if !text.is_empty() {
                 tracing::debug!("IBus CommitText: {} chars", text.chars().count());
-                tracing::trace!("IBus CommitText: {text:?}");
                 clear_preedit(ctxt, kimpanel_ctxt).await;
                 if ime_state.delete_before > 0 {
                     if !allow_inline_replacement {

@@ -692,7 +692,6 @@ impl IBusEngine {
         if let Some(ref text) = ime_state.committed {
             if !text.is_empty() {
                 tracing::debug!("IBus Engine CommitText: {} chars", text.chars().count());
-                tracing::trace!("IBus Engine CommitText: {text:?}");
                 let _ = IBusEngine::update_preedit_text(
                     ctxt,
                     ibus_text_variant(""),

@@ -991,7 +991,6 @@ impl App {
                     }
                 } else {
                     tracing::debug!("KDE commit_string: {} chars", committed.chars().count());
-                    tracing::trace!("KDE commit_string: {committed:?}");
                     ctx.commit_string(self.serial, committed.clone());
                     self.surrounding_text.apply_commit("", committed);
                 }
@@ -1035,7 +1034,7 @@ impl App {
     /// originating `wl_keyboard::key` event, so this uses the key serial and
     /// not the `commit_state` serial that tracks the text-input state.
     fn forward_key(&self, evdev_keycode: u32, state: u32) {
-        tracing::trace!("KDE forwarding key: key={evdev_keycode}, state={state}");
+        tracing::trace!("KDE forwarding key: state={state}");
         if let Some(ctx) = &self.context {
             ctx.key(
                 self.last_key_serial,
@@ -1086,7 +1085,7 @@ impl App {
     ) {
         let started = Instant::now();
         tracing::trace!(
-            "KDE handling key event: key={evdev_keycode}, state={key_state:?}, active={}",
+            "KDE handling key event: state={key_state:?}, active={}",
             self.active
         );
         if key_state == wl_keyboard::KeyState::Released {
@@ -1694,7 +1693,7 @@ impl Dispatch<WlKeyboard, ()> for App {
                 key,
                 state: ks,
             } => {
-                tracing::trace!("KDE keyboard Event::Key: key={key}, state={ks:?}");
+                tracing::trace!("KDE keyboard Event::Key: state={ks:?}");
                 state.last_key_time = time;
                 state.last_key_serial = serial;
                 if let WEnum::Value(key_state) = ks {
