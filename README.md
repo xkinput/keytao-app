@@ -7,6 +7,12 @@ KeyTao 是开源的系统输入法，支持 macOS、Windows、Linux、Android �
 [下载 Releases](https://github.com/xkinput/keytao-app/releases) · [安装页](https://keytao.rea.ink/install) · [主题图鉴](docs/themes/README.md) · [使用说明](docs/usage.md)
 
 <p align="center">
+  <a href="https://keytao.rea.ink/install"><img src="docs/images/film.webp" width="840" alt="KeyTao 输入法 4.0 介绍视频预览，点击打开完整视频"></a>
+</p>
+
+<p align="center"><sub><a href="https://keytao.rea.ink/install">看完整视频</a>（54 秒，有声音）</sub></p>
+
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase-dark.jpg">
     <img src="docs/images/showcase.jpg" alt="KeyTao 输入法桌面工作台、手机端与候选框预览">
@@ -73,6 +79,16 @@ App 内置 13 套主题（分纯色和定制两组，含各系统默认外观与
     <img src="docs/images/showcase/layout-editor-light.webp" width="840" alt="键盘布局编辑器，正在编辑键道6分号键盘的一个按键">
   </picture>
 </p>
+
+### 手写、语音和输入习惯
+
+- **手写**：单字和连写都可以，在手机上识别，不联网。
+- **语音输入**：五个系统都能用，下载模型后可以离线识别。
+- **输入习惯**：记住你常接着打的词，下次直接推荐，不需要登录，也不需要开 AI。
+
+### 在线市场
+
+主题、方案和键盘都可以分享出来，也可以下载别人的。网页版在 [keytao.rea.ink/market](https://keytao.rea.ink/market)，看中了就在 App 里打开。
 
 ### 引擎和方案自己选
 
