@@ -11,7 +11,7 @@ import {
 } from "./lib/r2-storage.mjs"
 
 // Raise this number when preview rendering changes to redraw all items.
-export const RENDERER_VERSION = 1
+export const RENDERER_VERSION = 2
 
 export const DEFAULT_MARKET_API_BASE = "https://keytao.rea.ink"
 export const PREVIEW_PREFIX = "market/previews/"

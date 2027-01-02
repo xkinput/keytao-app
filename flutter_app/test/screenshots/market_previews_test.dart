@@ -37,6 +37,7 @@ import 'package:keytao/src/ui/features/skin/theme_background_preview.dart';
 import 'package:keytao/src/ui/features/skin/theme_thumbnail.dart';
 import 'package:keytao/src/ui/mobile_keyboard_preview.dart';
 import 'package:keytao/src/ui/theme.dart';
+import 'package:material_ui/material_ui.dart' show Theme;
 
 import 'shots.dart';
 
@@ -191,8 +192,25 @@ Future<void> _loadPreviewFonts() async {
           .catchError((_) {});
     }
   }
+  // Characters of users' key hints that the fonts of the App do not have.
+  for (final (family, file) in _symbolFonts) {
+    final path = '/System/Library/Fonts/Supplemental/$file';
+    if (File(path).existsSync()) {
+      await (FontLoader(family)..addFont(
+            File(path).readAsBytes().then(ByteData.sublistView),
+          ))
+          .load()
+          .catchError((_) {});
+    }
+  }
   await loadShotFonts();
 }
+
+/// A system finds these by itself, a Flutter test does not.
+const _symbolFonts = [
+  ('Arial Unicode MS', 'Arial Unicode.ttf'),
+  ('STIX Two Math', 'STIXTwoMath.otf'),
+];
 
 String _resolveFontFamily(String? raw) {
   final family = (raw ?? '').trim();
@@ -460,7 +478,19 @@ Future<Map<String, List<int>>> _renderTarget(
     glass: false,
     home: Align(
       alignment: Alignment.topLeft,
-      child: wrapFrame ? RepaintBoundary(key: _frame, child: child) : child,
+      child: Builder(
+        builder: (context) => Theme(
+          data: Theme.of(context).copyWith(
+            textTheme: Theme.of(context).textTheme.apply(
+              fontFamilyFallback: [
+                ...appFontFallback(context),
+                for (final (family, _) in _symbolFonts) family,
+              ],
+            ),
+          ),
+          child: wrapFrame ? RepaintBoundary(key: _frame, child: child) : child,
+        ),
+      ),
     ),
   );
 
