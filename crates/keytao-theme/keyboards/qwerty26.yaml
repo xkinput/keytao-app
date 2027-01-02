@@ -71,19 +71,19 @@ rows: &qwerty26Rows
       { label: "p", hint: "0", value: "p", longPress: { type: input, value: "0" }, alternates: [ { label: "0", value: "0" }, { label: ")", value: ")" } ] }
     ]
   - [
-      { label: "a", hint: "☑", value: "a", swipeUp: { type: input, value: "@" }, longPress: { type: edit, value: selectAll }, asciiAlternates: [ { label: "全选", action: { type: edit, value: selectAll } }, { label: "@", value: "@" }, { label: "á", value: "á" }, { label: "à", value: "à" }, { label: "â", value: "â" }, { label: "ä", value: "ä" }, { label: "ã", value: "ã" }, { label: "å", value: "å" } ] },
-      { label: "s", hint: "#", value: "s", longPress: { type: input, value: "#" } },
-      { label: "d", hint: "$", value: "d", longPress: { type: input, value: "$" } },
-      { label: "f", hint: "%", value: "f", longPress: { type: input, value: "%" } },
-      { label: "g", hint: "&", value: "g", longPress: { type: input, value: "&" } },
-      { label: "h", hint: "*", value: "h", longPress: { type: input, value: "*" } },
+      { label: "a", hint: "@", value: "a", longPress: { type: directInput, value: "@" }, alternates: [ { label: "@", action: { type: directInput, value: "@" } }, { label: "全选", action: { type: edit, value: selectAll } } ], asciiAlternates: [ { label: "@", action: { type: directInput, value: "@" } }, { label: "全选", action: { type: edit, value: selectAll } }, { label: "á", value: "á" }, { label: "à", value: "à" }, { label: "â", value: "â" }, { label: "ä", value: "ä" }, { label: "ã", value: "ã" }, { label: "å", value: "å" } ] },
+      { label: "s", hint: "#", value: "s", longPress: { type: directInput, value: "#" } },
+      { label: "d", hint: "%", value: "d", longPress: { type: directInput, value: "%" } },
+      { label: "f", hint: "/", value: "f", longPress: { type: directInput, value: "/" } },
+      { label: "g", hint: ":", value: "g", longPress: { type: directInput, value: ":" } },
+      { label: "h", hint: "~", value: "h", longPress: { type: directInput, value: "~" } },
       { label: "j", hint: "(", value: "j", longPress: { type: input, value: "(" } },
       { label: "k", hint: ")", value: "k", longPress: { type: input, value: ")" } },
       { label: "l", hint: "_", value: "l", longPress: { type: input, value: "_" } }
     ]
   - [
       { label: "⇧", weight: 1.3, action: { type: shift } },
-      { label: "z", hint: "-", value: "z", longPress: { type: input, value: "-" } },
+      { label: "z", hint: "-", value: "z", longPress: { type: directInput, value: "-" } },
       { label: "x", hint: "✂", value: "x", swipeUp: { type: input, value: "/" }, longPress: { type: edit, value: cut } },
       { label: "c", hint: "❐", value: "c", swipeUp: { type: input, value: ":" }, longPress: { type: edit, value: copy }, asciiAlternates: [ { label: "复制", action: { type: edit, value: copy } }, { label: ":", value: ":" }, { label: "ç", value: "ç" } ] },
       { label: "v", hint: "▣", value: "v", swipeUp: { type: input, value: ";" }, longPress: { type: edit, value: paste } },

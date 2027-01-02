@@ -6150,6 +6150,16 @@ mod tests {
             ("c", "❐", "copy", ":"),
             ("v", "▣", "paste", ";"),
         ];
+        // Common symbols on the 26-key boards: what the key shows is typed as it is, also in Chinese mode.
+        let expected_symbols = [
+            ("a", "@"),
+            ("s", "#"),
+            ("d", "%"),
+            ("f", "/"),
+            ("g", ":"),
+            ("h", "~"),
+            ("z", "-"),
+        ];
 
         fn find_key<'a>(rows: &'a [Vec<MobileKey>], value: &str) -> &'a MobileKey {
             rows.iter()
@@ -6158,11 +6168,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing key {value}"))
         }
 
-        let strip_acxv = |rows: &[Vec<MobileKey>]| -> Vec<Vec<Value>> {
+        let strip_changed = |rows: &[Vec<MobileKey>]| -> Vec<Vec<Value>> {
             rows.iter()
                 .map(|row| {
                     row.iter()
-                        .filter(|k| !matches!(k.label.as_str(), "a" | "c" | "x" | "v"))
+                        .filter(|k| {
+                            !matches!(k.label.as_str(), "a" | "c" | "x" | "v")
+                                && !expected_symbols.iter().any(|(label, _)| k.label == *label)
+                        })
                         .map(|k| serde_json::to_value(k).unwrap())
                         .collect()
                 })
@@ -6197,62 +6210,86 @@ mod tests {
             "table must cover every bundled keyboard and variant"
         );
 
-        let check_acxv_edit = |id: &str, mode: &str, rows: &[Vec<MobileKey>], swipe_is_symbol: bool| {
-            for &(letter, hint, verb, symbol) in expected_edit_specs {
-                let key = find_key(rows, letter);
-                assert_eq!(key.hint.as_deref(), Some(hint), "{id} {mode} {letter} hint");
-                assert_eq!(
-                    key.long_press.as_deref(),
-                    Some(&edit_cmd(verb)),
-                    "{id} {mode} {letter} longPress"
-                );
-                let expected_swipe = if swipe_is_symbol {
-                    input_cmd(symbol)
-                } else {
-                    edit_cmd(verb)
-                };
-                assert_eq!(
-                    key.swipe_up.as_deref(),
-                    Some(&expected_swipe),
-                    "{id} {mode} {letter} swipeUp"
-                );
-            }
-            if swipe_is_symbol {
-                let a = find_key(rows, "a");
-                assert_eq!(a.ascii_alternates.len(), 8, "{id} {mode} a asciiAlternates len");
-                assert_eq!(a.ascii_alternates[0].label, "全选");
-                assert_eq!(a.ascii_alternates[0].action.as_ref(), Some(&edit_cmd("selectAll")));
-                assert_eq!(
-                    a.ascii_alternates[1..]
-                        .iter()
-                        .map(|alt| (alt.label.as_str(), alt.value.as_deref()))
-                        .collect::<Vec<_>>(),
-                    vec![
-                        ("@", Some("@")),
-                        ("á", Some("á")),
-                        ("à", Some("à")),
-                        ("â", Some("â")),
-                        ("ä", Some("ä")),
-                        ("ã", Some("ã")),
-                        ("å", Some("å")),
-                    ],
-                    "{id} {mode} a asciiAlternates tail"
-                );
+        let check_acxv_edit =
+            |id: &str, mode: &str, rows: &[Vec<MobileKey>], swipe_is_symbol: bool| {
+                for &(letter, hint, verb, symbol) in expected_edit_specs {
+                    if swipe_is_symbol && letter == "a" {
+                        continue;
+                    }
+                    let key = find_key(rows, letter);
+                    assert_eq!(key.hint.as_deref(), Some(hint), "{id} {mode} {letter} hint");
+                    assert_eq!(
+                        key.long_press.as_deref(),
+                        Some(&edit_cmd(verb)),
+                        "{id} {mode} {letter} longPress"
+                    );
+                    let expected_swipe = if swipe_is_symbol {
+                        input_cmd(symbol)
+                    } else {
+                        edit_cmd(verb)
+                    };
+                    assert_eq!(
+                        key.swipe_up.as_deref(),
+                        Some(&expected_swipe),
+                        "{id} {mode} {letter} swipeUp"
+                    );
+                }
+                if swipe_is_symbol {
+                    for (letter, symbol) in expected_symbols {
+                        let key = find_key(rows, letter);
+                        assert_eq!(
+                            key.hint.as_deref(),
+                            Some(symbol),
+                            "{id} {mode} {letter} hint"
+                        );
+                        let command = key.long_press.as_deref().unwrap();
+                        assert_eq!(
+                            (command.command_type.as_str(), command.value.as_deref()),
+                            ("directInput", Some(symbol)),
+                            "{id} {mode} {letter} longPress"
+                        );
+                    }
+                    let a = find_key(rows, "a");
+                    assert!(
+                        a.swipe_up.is_none(),
+                        "{id} {mode} a swipe follows the long press"
+                    );
+                    for choices in [&a.alternates, &a.ascii_alternates] {
+                        assert_eq!(choices[0].label, "@");
+                        assert_eq!(choices[0].action.as_ref(), a.long_press.as_deref());
+                        assert_eq!(choices[1].label, "全选");
+                        assert_eq!(choices[1].action.as_ref(), Some(&edit_cmd("selectAll")));
+                    }
+                    assert_eq!(
+                        a.ascii_alternates[2..]
+                            .iter()
+                            .map(|alt| (alt.label.as_str(), alt.value.as_deref()))
+                            .collect::<Vec<_>>(),
+                        ["á", "à", "â", "ä", "ã", "å"].map(|c| (c, Some(c))),
+                        "{id} {mode} a asciiAlternates tail"
+                    );
 
-                let c = find_key(rows, "c");
-                assert_eq!(c.ascii_alternates.len(), 3, "{id} {mode} c asciiAlternates len");
-                assert_eq!(c.ascii_alternates[0].label, "复制");
-                assert_eq!(c.ascii_alternates[0].action.as_ref(), Some(&edit_cmd("copy")));
-                assert_eq!(
-                    c.ascii_alternates[1..]
-                        .iter()
-                        .map(|alt| (alt.label.as_str(), alt.value.as_deref()))
-                        .collect::<Vec<_>>(),
-                    vec![(":", Some(":")), ("ç", Some("ç"))],
-                    "{id} {mode} c asciiAlternates tail"
-                );
-            }
-        };
+                    let c = find_key(rows, "c");
+                    assert_eq!(
+                        c.ascii_alternates.len(),
+                        3,
+                        "{id} {mode} c asciiAlternates len"
+                    );
+                    assert_eq!(c.ascii_alternates[0].label, "复制");
+                    assert_eq!(
+                        c.ascii_alternates[0].action.as_ref(),
+                        Some(&edit_cmd("copy"))
+                    );
+                    assert_eq!(
+                        c.ascii_alternates[1..]
+                            .iter()
+                            .map(|alt| (alt.label.as_str(), alt.value.as_deref()))
+                            .collect::<Vec<_>>(),
+                        vec![(":", Some(":")), ("ç", Some("ç"))],
+                        "{id} {mode} c asciiAlternates tail"
+                    );
+                }
+            };
 
         for &(ref_id, zh_edit, en_edit, zh_swipe_is_symbol) in cases {
             apply_keyboard(&path, ref_id).unwrap();
@@ -6273,15 +6310,15 @@ mod tests {
             if en_edit {
                 check_acxv_edit(ref_id, "en", &from_yaml.ascii_rows, true);
                 assert_eq!(
-                    strip_acxv(&from_yaml.ascii_rows),
-                    strip_acxv(&shared_default.rows),
-                    "{ref_id}: non-a/c/x/v keys in asciiRows must match shared default"
+                    strip_changed(&from_yaml.ascii_rows),
+                    strip_changed(&shared_default.rows),
+                    "{ref_id}: all other keys in asciiRows must match shared default"
                 );
                 if ref_id == "keytao.qwerty26" {
                     assert_eq!(
-                        strip_acxv(&from_yaml.rows),
-                        strip_acxv(&shared_default.rows),
-                        "{ref_id}: non-a/c/x/v keys in rows must match shared default"
+                        strip_changed(&from_yaml.rows),
+                        strip_changed(&shared_default.rows),
+                        "{ref_id}: all other keys in rows must match shared default"
                     );
                 }
             } else {
@@ -6347,7 +6384,6 @@ mod tests {
             );
             for (mode, rows) in [("zh", &resolved.rows), ("en", &resolved.ascii_rows)] {
                 for (letter, verb) in [
-                    ("a", "selectAll"),
                     ("x", "cut"),
                     ("c", "copy"),
                     ("v", "paste"),

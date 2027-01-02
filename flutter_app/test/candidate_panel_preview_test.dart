@@ -608,7 +608,7 @@ void main() {
       findsOneWidget,
     );
     expect(
-      find.descendant(of: keyboard, matching: find.text('☑')),
+      find.descendant(of: keyboard, matching: find.text('@')),
       findsOneWidget,
     );
     expect(find.bySemanticsLabel('KeyTao 键盘预览，键道6，静态展示'), findsOneWidget);

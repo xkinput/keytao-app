@@ -887,7 +887,7 @@ class KeytaoAndroidImeConfigTest {
     }
 
     @Test
-    fun `bundled and default qwerty rows map a c x v long press to edit commands and keep symbol swipe up`() {
+    fun `bundled and default qwerty rows map x c v long press to edit commands and show common symbols`() {
         val configs = listOf(
             "bundled" to KeytaoAndroidImeConfig.parse(
                 java.io.File("src/main/res/raw/keytao_android_ime.json").readText(),
@@ -895,7 +895,6 @@ class KeytaoAndroidImeConfigTest {
             "defaultRows" to KeytaoAndroidImeConfig.parse("""{ "rows": [] }"""),
         )
         val expected = listOf(
-            Triple("a", "☑", "selectAll" to "@"),
             Triple("x", "✂", "cut" to "/"),
             Triple("c", "❐", "copy" to ":"),
             Triple("v", "▣", "paste" to ";"),
@@ -909,11 +908,21 @@ class KeytaoAndroidImeConfigTest {
                 assertEquals("$source $label longPress", KeyCommand.edit(verb), key.longPress)
                 assertEquals("$source $label swipeUp", KeyCommand.input(symbol), key.swipeUp)
             }
-            val aAlt = keys.getValue("a").asciiAlternates
-            assertEquals("$source a first asciiAlternate label", "全选", aAlt.first().label)
-            assertTrue("$source a first asciiAlternate explicit", aAlt.first().hasExplicitAction)
-            assertEquals("$source a first asciiAlternate action", KeyCommand.edit("selectAll"), aAlt.first().action)
-            assertEquals("$source a second asciiAlternate", "@", aAlt[1].value)
+            for ((label, symbol) in listOf("a" to "@", "s" to "#", "d" to "%", "f" to "/", "g" to ":", "h" to "~", "z" to "-")) {
+                val key = keys.getValue(label)
+                assertEquals("$source $label hint", symbol, key.hint)
+                assertEquals("$source $label longPress", KeyCommand.directInput(symbol), key.longPress)
+                assertNull("$source $label swipeUp follows the long press", key.swipeUp)
+            }
+            for (choices in listOf(keys.getValue("a").alternates, keys.getValue("a").asciiAlternates)) {
+                assertEquals("$source a choices", listOf("@", "全选"), choices.take(2).map { it.label })
+                assertEquals(
+                    "$source a commands",
+                    listOf(KeyCommand.directInput("@"), KeyCommand.edit("selectAll")),
+                    choices.take(2).map { it.action },
+                )
+                assertTrue("$source a explicit", choices.take(2).all { it.hasExplicitAction })
+            }
 
             val cAlt = keys.getValue("c").asciiAlternates
             assertEquals("$source c first asciiAlternate label", "复制", cAlt.first().label)

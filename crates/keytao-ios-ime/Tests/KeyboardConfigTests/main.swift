@@ -117,7 +117,7 @@ expect(tallerEnglish.keyboardHeightDp, five.keyboardHeightDp, "a taller English 
 expect(tallerEnglish.verticalGapDp, five.verticalGapDp, "a taller English layer sets the landscape gaps")
 expect(tallerChinese.keyboardHeightDp, five.keyboardHeightDp, "a taller Chinese layer still sizes it")
 
-// Bundled keytao_ios_ime.json agrees on a/x/c/v edit longPress, symbol swipeUp, and English alternates.
+// Bundled keytao_ios_ime.json agrees on x/c/v edit longPress, symbols that type what the key shows, and alternates.
 let bundledURL = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
     .deletingLastPathComponent()
@@ -129,7 +129,6 @@ expect(bundled != nil, true, "bundled keytao_ios_ime.json decodes")
 if let bundled {
     let keys = Dictionary(uniqueKeysWithValues: bundled.rows.flatMap { $0 }.map { ($0.label, $0) })
     let specs: [(String, String, String, String)] = [
-        ("a", "☑", "selectAll", "@"),
         ("x", "✂", "cut", "/"),
         ("c", "❐", "copy", ":"),
         ("v", "▣", "paste", ";"),
@@ -140,9 +139,14 @@ if let bundled {
         expect(key?.longPress, KeyTaoKeyCommand.edit(verb), "bundled \(label) longPress")
         expect(key?.swipeUp, KeyTaoKeyCommand.input(symbol), "bundled \(label) swipeUp")
     }
-    expect(keys["a"]?.asciiAlternates?.first?.label, "全选", "bundled a first asciiAlternate label")
-    expect(keys["a"]?.asciiAlternates?.first?.action, KeyTaoKeyCommand.edit("selectAll"), "bundled a first asciiAlternate action")
-    expect(keys["a"]?.asciiAlternates?.dropFirst().first?.value, "@", "bundled a second asciiAlternate value")
+    for (label, symbol) in [("a", "@"), ("s", "#"), ("d", "%"), ("f", "/"), ("g", ":"), ("h", "~"), ("z", "-")] {
+        expect(keys[label]?.hint, symbol, "bundled \(label) hint")
+        expect(keys[label]?.longPress, KeyTaoKeyCommand.directInput(symbol), "bundled \(label) longPress")
+    }
+    for (mode, choices) in [("zh", keys["a"]?.alternates), ("en", keys["a"]?.asciiAlternates)] {
+        expect(choices?.prefix(2).map(\.label), ["@", "全选"], "bundled a \(mode) choices")
+        expect(choices?.prefix(2).map(\.action), [KeyTaoKeyCommand.directInput("@"), KeyTaoKeyCommand.edit("selectAll")], "bundled a \(mode) commands")
+    }
     expect(keys["c"]?.asciiAlternates?.first?.label, "复制", "bundled c first asciiAlternate label")
     expect(keys["c"]?.asciiAlternates?.first?.action, KeyTaoKeyCommand.edit("copy"), "bundled c first asciiAlternate action")
     expect(keys["c"]?.asciiAlternates?.dropFirst().first?.value, ":", "bundled c second asciiAlternate value")

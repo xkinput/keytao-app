@@ -318,7 +318,7 @@ void main() {
       find.byKey(const ValueKey('keyboard-preview-key-g')),
     );
     expect((pressed.foregroundDecoration! as BoxDecoration).border, isNull);
-    for (final hint in const ['☑', '✂', '❐', '▣']) {
+    for (final hint in const ['✂', '❐', '▣']) {
       final finder = find.text(hint);
       expect(finder, findsOneWidget, reason: 'built-in edit hint $hint');
       final text = tester.widget<Text>(finder);

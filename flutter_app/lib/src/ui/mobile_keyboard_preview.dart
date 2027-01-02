@@ -758,7 +758,7 @@ class MobileKeyboardPreview extends StatelessWidget {
 
   static const _letterRows = [
     ('qwertyuiop', '1234567890'),
-    ('asdfghjkl', r'☑#$%&*()_'),
+    ('asdfghjkl', '@#%/:~()_'),
     ('zxcvbnm', "-✂❐▣\"'="),
   ];
   static const _candidates = [
@@ -787,7 +787,6 @@ class MobileKeyboardPreview extends StatelessWidget {
   static void clearLayoutCache() => _overrideLayoutCache.clear();
 
   static const _bundledEditActions = <String, String>{
-    'a': 'selectAll',
     'x': 'cut',
     'c': 'copy',
     'v': 'paste',

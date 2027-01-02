@@ -20,8 +20,8 @@
           [
             {
               "label": "q",
-              "hint": "1",
               "value": "q",
+              "hint": "1",
               "longPress": {
                 "type": "input",
                 "value": "1"
@@ -39,8 +39,8 @@
             },
             {
               "label": "w",
-              "hint": "2",
               "value": "w",
+              "hint": "2",
               "longPress": {
                 "type": "input",
                 "value": "2"
@@ -58,8 +58,8 @@
             },
             {
               "label": "e",
-              "hint": "3",
               "value": "e",
+              "hint": "3",
               "longPress": {
                 "type": "input",
                 "value": "3"
@@ -103,8 +103,8 @@
             },
             {
               "label": "r",
-              "hint": "4",
               "value": "r",
+              "hint": "4",
               "longPress": {
                 "type": "input",
                 "value": "4"
@@ -122,8 +122,8 @@
             },
             {
               "label": "t",
-              "hint": "5",
               "value": "t",
+              "hint": "5",
               "longPress": {
                 "type": "input",
                 "value": "5"
@@ -141,8 +141,8 @@
             },
             {
               "label": "y",
-              "hint": "6",
               "value": "y",
+              "hint": "6",
               "longPress": {
                 "type": "input",
                 "value": "6"
@@ -160,8 +160,8 @@
             },
             {
               "label": "u",
-              "hint": "7",
               "value": "u",
+              "hint": "7",
               "longPress": {
                 "type": "input",
                 "value": "7"
@@ -205,8 +205,8 @@
             },
             {
               "label": "i",
-              "hint": "8",
               "value": "i",
+              "hint": "8",
               "longPress": {
                 "type": "input",
                 "value": "8"
@@ -250,8 +250,8 @@
             },
             {
               "label": "o",
-              "hint": "9",
               "value": "o",
+              "hint": "9",
               "longPress": {
                 "type": "input",
                 "value": "9"
@@ -295,8 +295,8 @@
             },
             {
               "label": "p",
-              "hint": "0",
               "value": "p",
+              "hint": "0",
               "longPress": {
                 "type": "input",
                 "value": "0"
@@ -316,27 +316,42 @@
           [
             {
               "label": "a",
-              "hint": "☑",
               "value": "a",
-              "swipeUp": {
-                "type": "input",
+              "hint": "@",
+              "longPress": {
+                "type": "directInput",
                 "value": "@"
               },
-              "longPress": {
-                "type": "edit",
-                "value": "selectAll"
-              },
-              "asciiAlternates": [
+              "alternates": [
+                {
+                  "label": "@",
+                  "action": {
+                    "type": "directInput",
+                    "value": "@"
+                  }
+                },
                 {
                   "label": "全选",
                   "action": {
                     "type": "edit",
                     "value": "selectAll"
                   }
-                },
+                }
+              ],
+              "asciiAlternates": [
                 {
                   "label": "@",
-                  "value": "@"
+                  "action": {
+                    "type": "directInput",
+                    "value": "@"
+                  }
+                },
+                {
+                  "label": "全选",
+                  "action": {
+                    "type": "edit",
+                    "value": "selectAll"
+                  }
                 },
                 {
                   "label": "á",
@@ -366,53 +381,53 @@
             },
             {
               "label": "s",
-              "hint": "#",
               "value": "s",
+              "hint": "#",
               "longPress": {
-                "type": "input",
+                "type": "directInput",
                 "value": "#"
               }
             },
             {
               "label": "d",
-              "hint": "$",
               "value": "d",
-              "longPress": {
-                "type": "input",
-                "value": "$"
-              }
-            },
-            {
-              "label": "f",
               "hint": "%",
-              "value": "f",
               "longPress": {
-                "type": "input",
+                "type": "directInput",
                 "value": "%"
               }
             },
             {
-              "label": "g",
-              "hint": "&",
-              "value": "g",
+              "label": "f",
+              "value": "f",
+              "hint": "/",
               "longPress": {
-                "type": "input",
-                "value": "&"
+                "type": "directInput",
+                "value": "/"
+              }
+            },
+            {
+              "label": "g",
+              "value": "g",
+              "hint": ":",
+              "longPress": {
+                "type": "directInput",
+                "value": ":"
               }
             },
             {
               "label": "h",
-              "hint": "*",
               "value": "h",
+              "hint": "~",
               "longPress": {
-                "type": "input",
-                "value": "*"
+                "type": "directInput",
+                "value": "~"
               }
             },
             {
               "label": "j",
-              "hint": "(",
               "value": "j",
+              "hint": "(",
               "longPress": {
                 "type": "input",
                 "value": "("
@@ -420,8 +435,8 @@
             },
             {
               "label": "k",
-              "hint": ")",
               "value": "k",
+              "hint": ")",
               "longPress": {
                 "type": "input",
                 "value": ")"
@@ -429,8 +444,8 @@
             },
             {
               "label": "l",
-              "hint": "_",
               "value": "l",
+              "hint": "_",
               "longPress": {
                 "type": "input",
                 "value": "_"
@@ -447,17 +462,17 @@
             },
             {
               "label": "z",
-              "hint": "-",
               "value": "z",
+              "hint": "-",
               "longPress": {
-                "type": "input",
+                "type": "directInput",
                 "value": "-"
               }
             },
             {
               "label": "x",
-              "hint": "✂",
               "value": "x",
+              "hint": "✂",
               "swipeUp": {
                 "type": "input",
                 "value": "/"
@@ -469,8 +484,8 @@
             },
             {
               "label": "c",
-              "hint": "❐",
               "value": "c",
+              "hint": "❐",
               "swipeUp": {
                 "type": "input",
                 "value": ":"
@@ -499,8 +514,8 @@
             },
             {
               "label": "v",
-              "hint": "▣",
               "value": "v",
+              "hint": "▣",
               "swipeUp": {
                 "type": "input",
                 "value": ";"
@@ -512,8 +527,8 @@
             },
             {
               "label": "b",
-              "hint": "\"",
               "value": "b",
+              "hint": "\"",
               "longPress": {
                 "type": "input",
                 "value": "\""
@@ -521,8 +536,8 @@
             },
             {
               "label": "n",
-              "hint": "'",
               "value": "n",
+              "hint": "'",
               "longPress": {
                 "type": "input",
                 "value": "'"
@@ -540,8 +555,8 @@
             },
             {
               "label": "m",
-              "hint": "=",
               "value": "m",
+              "hint": "=",
               "longPress": {
                 "type": "input",
                 "value": "="
@@ -840,9 +855,7 @@
         "wubi06_tygfhzb_dz",
         "wubi06_unicodecjk"
       ],
-      "variants": [
-
-      ]
+      "variants": []
     },
     {
       "builtIn": true,
@@ -864,8 +877,16 @@
           [
             {
               "label": "q",
-              "hint": "1",
               "value": "q",
+              "hint": "1",
+              "mnemonic": {
+                "top": "zh",
+                "bottomLines": [
+                  "iu ua"
+                ],
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
               "longPress": {
                 "type": "input",
                 "value": "1"
@@ -879,19 +900,20 @@
                   "label": "!",
                   "value": "!"
                 }
-              ],
-              "mnemonic": {
-                "top": "zh",
-                "bottomLines": [
-                  "iu ua"
-                ],
-                "tone": "outer"
-              }
+              ]
             },
             {
               "label": "w",
-              "hint": "2",
               "value": "w",
+              "hint": "2",
+              "mnemonic": {
+                "top": "ch",
+                "bottomLines": [
+                  "ei un"
+                ],
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
               "longPress": {
                 "type": "input",
                 "value": "2"
@@ -905,19 +927,20 @@
                   "label": "@",
                   "value": "@"
                 }
-              ],
-              "mnemonic": {
-                "top": "ch",
-                "bottomLines": [
-                  "ei un"
-                ],
-                "tone": "outer"
-              }
+              ]
             },
             {
               "label": "e",
-              "hint": "3",
               "value": "e",
+              "hint": "3",
+              "mnemonic": {
+                "top": "sh",
+                "bottomLines": [
+                  "e"
+                ],
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
               "longPress": {
                 "type": "input",
                 "value": "3"
@@ -957,19 +980,19 @@
                   "label": "ë",
                   "value": "ë"
                 }
-              ],
-              "mnemonic": {
-                "top": "sh",
-                "bottomLines": [
-                  "e"
-                ],
-                "tone": "outer"
-              }
+              ]
             },
             {
               "label": "r",
-              "hint": "4",
               "value": "r",
+              "hint": "4",
+              "mnemonic": {
+                "bottomLines": [
+                  "eng"
+                ],
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
               "longPress": {
                 "type": "input",
                 "value": "4"
@@ -983,18 +1006,19 @@
                   "label": "$",
                   "value": "$"
                 }
-              ],
-              "mnemonic": {
-                "bottomLines": [
-                  "eng"
-                ],
-                "tone": "outer"
-              }
+              ]
             },
             {
               "label": "t",
-              "hint": "5",
               "value": "t",
+              "hint": "5",
+              "mnemonic": {
+                "bottomLines": [
+                  "uan"
+                ],
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
               "longPress": {
                 "type": "input",
                 "value": "5"
@@ -1008,18 +1032,19 @@
                   "label": "%",
                   "value": "%"
                 }
-              ],
-              "mnemonic": {
-                "bottomLines": [
-                  "uan"
-                ],
-                "tone": "outer"
-              }
+              ]
             },
             {
               "label": "y",
-              "hint": "6",
               "value": "y",
+              "hint": "6",
+              "mnemonic": {
+                "bottomLines": [
+                  "iong ong"
+                ],
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
               "longPress": {
                 "type": "input",
                 "value": "6"
@@ -1033,18 +1058,21 @@
                   "label": "^",
                   "value": "^"
                 }
-              ],
-              "mnemonic": {
-                "bottomLines": [
-                  "iong ong"
-                ],
-                "tone": "outer"
-              }
+              ]
             },
             {
               "label": "u",
-              "hint": "7",
               "value": "u",
+              "hint": "7",
+              "mnemonic": {
+                "top": "丿",
+                "bottomLines": [
+                  "月 十o"
+                ],
+                "tone": "special",
+                "group": "stroke",
+                "hideRegularSlots": true
+              },
               "longPress": {
                 "type": "input",
                 "value": "7"
@@ -1084,20 +1112,22 @@
                   "label": "ü",
                   "value": "ü"
                 }
-              ],
-              "mnemonic": {
-                "top": "丿",
-                "bottomLines": [
-                  "月 十o"
-                ],
-                "tone": "special",
-                "group": "stroke"
-              }
+              ]
             },
             {
               "label": "i",
-              "hint": "8",
               "value": "i",
+              "hint": "8",
+              "mnemonic": {
+                "top": "丨",
+                "bottomLines": [
+                  "人 手u",
+                  "草i 金o"
+                ],
+                "tone": "special",
+                "group": "stroke",
+                "hideRegularSlots": true
+              },
               "longPress": {
                 "type": "input",
                 "value": "8"
@@ -1137,21 +1167,21 @@
                   "label": "ï",
                   "value": "ï"
                 }
-              ],
-              "mnemonic": {
-                "top": "丨",
-                "bottomLines": [
-                  "人 手u",
-                  "草i 金o"
-                ],
-                "tone": "special",
-                "group": "stroke"
-              }
+              ]
             },
             {
               "label": "o",
-              "hint": "9",
               "value": "o",
+              "hint": "9",
+              "mnemonic": {
+                "top": "丶",
+                "bottomLines": [
+                  "口 日i"
+                ],
+                "tone": "special",
+                "group": "stroke",
+                "hideRegularSlots": true
+              },
               "longPress": {
                 "type": "input",
                 "value": "9"
@@ -1191,20 +1221,19 @@
                   "label": "ö",
                   "value": "ö"
                 }
-              ],
-              "mnemonic": {
-                "top": "丶",
-                "bottomLines": [
-                  "口 日i"
-                ],
-                "tone": "special",
-                "group": "stroke"
-              }
+              ]
             },
             {
               "label": "p",
-              "hint": "0",
               "value": "p",
+              "hint": "0",
+              "mnemonic": {
+                "bottomLines": [
+                  "ang"
+                ],
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
               "longPress": {
                 "type": "input",
                 "value": "0"
@@ -1218,39 +1247,57 @@
                   "label": ")",
                   "value": ")"
                 }
-              ],
-              "mnemonic": {
-                "bottomLines": [
-                  "ang"
-                ],
-                "tone": "outer"
-              }
+              ]
             }
           ],
           [
             {
               "label": "a",
-              "hint": "☑",
               "value": "a",
-              "swipeUp": {
-                "type": "input",
-                "value": "@"
+              "hint": "@",
+              "mnemonic": {
+                "top": "㇕",
+                "bottomLines": [
+                  "水 贝o"
+                ],
+                "tone": "special",
+                "group": "stroke",
+                "hideRegularSlots": true
               },
               "longPress": {
-                "type": "edit",
-                "value": "selectAll"
+                "type": "directInput",
+                "value": "@"
               },
-              "asciiAlternates": [
+              "alternates": [
+                {
+                  "label": "@",
+                  "action": {
+                    "type": "directInput",
+                    "value": "@"
+                  }
+                },
                 {
                   "label": "全选",
                   "action": {
                     "type": "edit",
                     "value": "selectAll"
                   }
-                },
+                }
+              ],
+              "asciiAlternates": [
                 {
                   "label": "@",
-                  "value": "@"
+                  "action": {
+                    "type": "directInput",
+                    "value": "@"
+                  }
+                },
+                {
+                  "label": "全选",
+                  "action": {
+                    "type": "edit",
+                    "value": "selectAll"
+                  }
                 },
                 {
                   "label": "á",
@@ -1276,137 +1323,137 @@
                   "label": "å",
                   "value": "å"
                 }
-              ],
-              "mnemonic": {
-                "top": "㇕",
-                "bottomLines": [
-                  "水 贝o"
-                ],
-                "tone": "special",
-                "group": "stroke"
-              }
+              ]
             },
             {
               "label": "s",
-              "hint": "#",
               "value": "s",
-              "longPress": {
-                "type": "input",
-                "value": "#"
-              },
+              "hint": "#",
               "mnemonic": {
                 "bottomLines": [
                   "a ia"
                 ],
-                "tone": "outer"
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
+              "longPress": {
+                "type": "directInput",
+                "value": "#"
               }
             },
             {
               "label": "d",
-              "hint": "$",
               "value": "d",
-              "longPress": {
-                "type": "input",
-                "value": "$"
-              },
+              "hint": "%",
               "mnemonic": {
                 "bottomLines": [
                   "ie ou"
                 ],
-                "tone": "outer"
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
+              "longPress": {
+                "type": "directInput",
+                "value": "%"
               }
             },
             {
               "label": "f",
-              "hint": "%",
               "value": "f",
-              "longPress": {
-                "type": "input",
-                "value": "%"
-              },
+              "hint": "/",
               "mnemonic": {
                 "top": "zh",
                 "bottomLines": [
                   "an"
                 ],
-                "tone": "outer"
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
+              "longPress": {
+                "type": "directInput",
+                "value": "/"
               }
             },
             {
               "label": "g",
-              "hint": "&",
               "value": "g",
-              "longPress": {
-                "type": "input",
-                "value": "&"
-              },
+              "hint": ":",
               "mnemonic": {
                 "bottomLines": [
                   "ing uai"
                 ],
-                "tone": "outer"
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
+              "longPress": {
+                "type": "directInput",
+                "value": ":"
               }
             },
             {
               "label": "h",
-              "hint": "*",
               "value": "h",
-              "longPress": {
-                "type": "input",
-                "value": "*"
-              },
+              "hint": "~",
               "mnemonic": {
                 "bottomLines": [
                   "ai üe"
                 ],
-                "tone": "outer"
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
+              "longPress": {
+                "type": "directInput",
+                "value": "~"
               }
             },
             {
               "label": "j",
-              "hint": "(",
               "value": "j",
-              "longPress": {
-                "type": "input",
-                "value": "("
-              },
+              "hint": "(",
               "mnemonic": {
                 "top": "ch",
                 "bottomLines": [
                   "er u"
                 ],
-                "tone": "outer"
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
+              "longPress": {
+                "type": "input",
+                "value": "("
               }
             },
             {
               "label": "k",
-              "hint": ")",
               "value": "k",
-              "longPress": {
-                "type": "input",
-                "value": ")"
-              },
+              "hint": ")",
               "mnemonic": {
                 "bottomLines": [
                   "i"
                 ],
-                "tone": "outer"
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
+              "longPress": {
+                "type": "input",
+                "value": ")"
               }
             },
             {
               "label": "l",
-              "hint": "_",
               "value": "l",
-              "longPress": {
-                "type": "input",
-                "value": "_"
-              },
+              "hint": "_",
               "mnemonic": {
                 "bottomLines": [
                   "o uo",
                   "ü"
                 ],
-                "tone": "outer"
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
+              "longPress": {
+                "type": "input",
+                "value": "_"
               }
             }
           ],
@@ -1420,23 +1467,32 @@
             },
             {
               "label": "z",
-              "hint": "-",
               "value": "z",
-              "longPress": {
-                "type": "input",
-                "value": "-"
-              },
+              "hint": "-",
               "mnemonic": {
                 "bottomLines": [
                   "ao"
                 ],
-                "tone": "outer"
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
+              "longPress": {
+                "type": "directInput",
+                "value": "-"
               }
             },
             {
               "label": "x",
-              "hint": "✂",
               "value": "x",
+              "hint": "✂",
+              "mnemonic": {
+                "top": "~",
+                "bottomLines": [
+                  "iang uang"
+                ],
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
               "swipeUp": {
                 "type": "input",
                 "value": "/"
@@ -1444,19 +1500,19 @@
               "longPress": {
                 "type": "edit",
                 "value": "cut"
-              },
-              "mnemonic": {
-                "top": "~",
-                "bottomLines": [
-                  "iang uang"
-                ],
-                "tone": "outer"
               }
             },
             {
               "label": "c",
-              "hint": "❐",
               "value": "c",
+              "hint": "❐",
+              "mnemonic": {
+                "bottomLines": [
+                  "iao"
+                ],
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
               "swipeUp": {
                 "type": "input",
                 "value": ":"
@@ -1481,18 +1537,21 @@
                   "label": "ç",
                   "value": "ç"
                 }
-              ],
-              "mnemonic": {
-                "bottomLines": [
-                  "iao"
-                ],
-                "tone": "outer"
-              }
+              ]
             },
             {
               "label": "v",
-              "hint": "▣",
               "value": "v",
+              "hint": "▣",
+              "mnemonic": {
+                "top": "一",
+                "bottomLines": [
+                  "木 土o"
+                ],
+                "tone": "special",
+                "group": "stroke",
+                "hideRegularSlots": true
+              },
               "swipeUp": {
                 "type": "input",
                 "value": ";"
@@ -1500,35 +1559,35 @@
               "longPress": {
                 "type": "edit",
                 "value": "paste"
-              },
-              "mnemonic": {
-                "top": "一",
-                "bottomLines": [
-                  "木 土o"
-                ],
-                "tone": "special",
-                "group": "stroke"
               }
             },
             {
               "label": "b",
-              "hint": "\"",
               "value": "b",
-              "longPress": {
-                "type": "input",
-                "value": "\""
-              },
+              "hint": "\"",
               "mnemonic": {
                 "bottomLines": [
                   "in ui"
                 ],
-                "tone": "outer"
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
+              "longPress": {
+                "type": "input",
+                "value": "\""
               }
             },
             {
               "label": "n",
-              "hint": "'",
               "value": "n",
+              "hint": "'",
+              "mnemonic": {
+                "bottomLines": [
+                  "en"
+                ],
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
               "longPress": {
                 "type": "input",
                 "value": "'"
@@ -1542,27 +1601,22 @@
                   "label": "ñ",
                   "value": "ñ"
                 }
-              ],
-              "mnemonic": {
-                "bottomLines": [
-                  "en"
-                ],
-                "tone": "outer"
-              }
+              ]
             },
             {
               "label": "m",
-              "hint": "=",
               "value": "m",
-              "longPress": {
-                "type": "input",
-                "value": "="
-              },
+              "hint": "=",
               "mnemonic": {
                 "bottomLines": [
                   "ian uang"
                 ],
-                "tone": "outer"
+                "tone": "outer",
+                "hideRegularSlots": true
+              },
+              "longPress": {
+                "type": "input",
+                "value": "="
               }
             },
             {
@@ -1862,8 +1916,16 @@
               [
                 {
                   "label": "q",
-                  "hint": "1",
                   "value": "q",
+                  "hint": "1",
+                  "mnemonic": {
+                    "top": "zh",
+                    "bottomLines": [
+                      "iu ua"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "longPress": {
                     "type": "input",
                     "value": "1"
@@ -1877,19 +1939,20 @@
                       "label": "!",
                       "value": "!"
                     }
-                  ],
-                  "mnemonic": {
-                    "top": "zh",
-                    "bottomLines": [
-                      "iu ua"
-                    ],
-                    "tone": "outer"
-                  }
+                  ]
                 },
                 {
                   "label": "w",
-                  "hint": "2",
                   "value": "w",
+                  "hint": "2",
+                  "mnemonic": {
+                    "top": "ch",
+                    "bottomLines": [
+                      "ei un"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "longPress": {
                     "type": "input",
                     "value": "2"
@@ -1903,19 +1966,20 @@
                       "label": "@",
                       "value": "@"
                     }
-                  ],
-                  "mnemonic": {
-                    "top": "ch",
-                    "bottomLines": [
-                      "ei un"
-                    ],
-                    "tone": "outer"
-                  }
+                  ]
                 },
                 {
                   "label": "e",
-                  "hint": "3",
                   "value": "e",
+                  "hint": "3",
+                  "mnemonic": {
+                    "top": "sh",
+                    "bottomLines": [
+                      "e"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "longPress": {
                     "type": "input",
                     "value": "3"
@@ -1955,19 +2019,19 @@
                       "label": "ë",
                       "value": "ë"
                     }
-                  ],
-                  "mnemonic": {
-                    "top": "sh",
-                    "bottomLines": [
-                      "e"
-                    ],
-                    "tone": "outer"
-                  }
+                  ]
                 },
                 {
                   "label": "r",
-                  "hint": "4",
                   "value": "r",
+                  "hint": "4",
+                  "mnemonic": {
+                    "bottomLines": [
+                      "eng"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "longPress": {
                     "type": "input",
                     "value": "4"
@@ -1981,18 +2045,19 @@
                       "label": "$",
                       "value": "$"
                     }
-                  ],
-                  "mnemonic": {
-                    "bottomLines": [
-                      "eng"
-                    ],
-                    "tone": "outer"
-                  }
+                  ]
                 },
                 {
                   "label": "t",
-                  "hint": "5",
                   "value": "t",
+                  "hint": "5",
+                  "mnemonic": {
+                    "bottomLines": [
+                      "uan"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "longPress": {
                     "type": "input",
                     "value": "5"
@@ -2006,18 +2071,19 @@
                       "label": "%",
                       "value": "%"
                     }
-                  ],
-                  "mnemonic": {
-                    "bottomLines": [
-                      "uan"
-                    ],
-                    "tone": "outer"
-                  }
+                  ]
                 },
                 {
                   "label": "y",
-                  "hint": "6",
                   "value": "y",
+                  "hint": "6",
+                  "mnemonic": {
+                    "bottomLines": [
+                      "iong ong"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "longPress": {
                     "type": "input",
                     "value": "6"
@@ -2031,18 +2097,21 @@
                       "label": "^",
                       "value": "^"
                     }
-                  ],
-                  "mnemonic": {
-                    "bottomLines": [
-                      "iong ong"
-                    ],
-                    "tone": "outer"
-                  }
+                  ]
                 },
                 {
                   "label": "u",
-                  "hint": "7",
                   "value": "u",
+                  "hint": "7",
+                  "mnemonic": {
+                    "top": "丿",
+                    "bottomLines": [
+                      "月 十o"
+                    ],
+                    "tone": "special",
+                    "group": "stroke",
+                    "hideRegularSlots": true
+                  },
                   "longPress": {
                     "type": "input",
                     "value": "7"
@@ -2082,20 +2151,22 @@
                       "label": "ü",
                       "value": "ü"
                     }
-                  ],
-                  "mnemonic": {
-                    "top": "丿",
-                    "bottomLines": [
-                      "月 十o"
-                    ],
-                    "tone": "special",
-                    "group": "stroke"
-                  }
+                  ]
                 },
                 {
                   "label": "i",
-                  "hint": "8",
                   "value": "i",
+                  "hint": "8",
+                  "mnemonic": {
+                    "top": "丨",
+                    "bottomLines": [
+                      "人 手u",
+                      "草i 金o"
+                    ],
+                    "tone": "special",
+                    "group": "stroke",
+                    "hideRegularSlots": true
+                  },
                   "longPress": {
                     "type": "input",
                     "value": "8"
@@ -2135,21 +2206,21 @@
                       "label": "ï",
                       "value": "ï"
                     }
-                  ],
-                  "mnemonic": {
-                    "top": "丨",
-                    "bottomLines": [
-                      "人 手u",
-                      "草i 金o"
-                    ],
-                    "tone": "special",
-                    "group": "stroke"
-                  }
+                  ]
                 },
                 {
                   "label": "o",
-                  "hint": "9",
                   "value": "o",
+                  "hint": "9",
+                  "mnemonic": {
+                    "top": "丶",
+                    "bottomLines": [
+                      "口 日i"
+                    ],
+                    "tone": "special",
+                    "group": "stroke",
+                    "hideRegularSlots": true
+                  },
                   "longPress": {
                     "type": "input",
                     "value": "9"
@@ -2189,20 +2260,19 @@
                       "label": "ö",
                       "value": "ö"
                     }
-                  ],
-                  "mnemonic": {
-                    "top": "丶",
-                    "bottomLines": [
-                      "口 日i"
-                    ],
-                    "tone": "special",
-                    "group": "stroke"
-                  }
+                  ]
                 },
                 {
                   "label": "p",
-                  "hint": "0",
                   "value": "p",
+                  "hint": "0",
+                  "mnemonic": {
+                    "bottomLines": [
+                      "ang"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "longPress": {
                     "type": "input",
                     "value": "0"
@@ -2216,39 +2286,57 @@
                       "label": ")",
                       "value": ")"
                     }
-                  ],
-                  "mnemonic": {
-                    "bottomLines": [
-                      "ang"
-                    ],
-                    "tone": "outer"
-                  }
+                  ]
                 }
               ],
               [
                 {
                   "label": "a",
-                  "hint": "☑",
                   "value": "a",
-                  "swipeUp": {
-                    "type": "input",
-                    "value": "@"
+                  "hint": "@",
+                  "mnemonic": {
+                    "top": "㇕",
+                    "bottomLines": [
+                      "水 贝o"
+                    ],
+                    "tone": "special",
+                    "group": "stroke",
+                    "hideRegularSlots": true
                   },
                   "longPress": {
-                    "type": "edit",
-                    "value": "selectAll"
+                    "type": "directInput",
+                    "value": "@"
                   },
-                  "asciiAlternates": [
+                  "alternates": [
+                    {
+                      "label": "@",
+                      "action": {
+                        "type": "directInput",
+                        "value": "@"
+                      }
+                    },
                     {
                       "label": "全选",
                       "action": {
                         "type": "edit",
                         "value": "selectAll"
                       }
-                    },
+                    }
+                  ],
+                  "asciiAlternates": [
                     {
                       "label": "@",
-                      "value": "@"
+                      "action": {
+                        "type": "directInput",
+                        "value": "@"
+                      }
+                    },
+                    {
+                      "label": "全选",
+                      "action": {
+                        "type": "edit",
+                        "value": "selectAll"
+                      }
                     },
                     {
                       "label": "á",
@@ -2274,137 +2362,137 @@
                       "label": "å",
                       "value": "å"
                     }
-                  ],
-                  "mnemonic": {
-                    "top": "㇕",
-                    "bottomLines": [
-                      "水 贝o"
-                    ],
-                    "tone": "special",
-                    "group": "stroke"
-                  }
+                  ]
                 },
                 {
                   "label": "s",
-                  "hint": "#",
                   "value": "s",
-                  "longPress": {
-                    "type": "input",
-                    "value": "#"
-                  },
+                  "hint": "#",
                   "mnemonic": {
                     "bottomLines": [
                       "a ia"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "longPress": {
+                    "type": "directInput",
+                    "value": "#"
                   }
                 },
                 {
                   "label": "d",
-                  "hint": "$",
                   "value": "d",
-                  "longPress": {
-                    "type": "input",
-                    "value": "$"
-                  },
+                  "hint": "%",
                   "mnemonic": {
                     "bottomLines": [
                       "ie ou"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "longPress": {
+                    "type": "directInput",
+                    "value": "%"
                   }
                 },
                 {
                   "label": "f",
-                  "hint": "%",
                   "value": "f",
-                  "longPress": {
-                    "type": "input",
-                    "value": "%"
-                  },
+                  "hint": "/",
                   "mnemonic": {
                     "top": "zh",
                     "bottomLines": [
                       "an"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "longPress": {
+                    "type": "directInput",
+                    "value": "/"
                   }
                 },
                 {
                   "label": "g",
-                  "hint": "&",
                   "value": "g",
-                  "longPress": {
-                    "type": "input",
-                    "value": "&"
-                  },
+                  "hint": ":",
                   "mnemonic": {
                     "bottomLines": [
                       "ing uai"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "longPress": {
+                    "type": "directInput",
+                    "value": ":"
                   }
                 },
                 {
                   "label": "h",
-                  "hint": "*",
                   "value": "h",
-                  "longPress": {
-                    "type": "input",
-                    "value": "*"
-                  },
+                  "hint": "~",
                   "mnemonic": {
                     "bottomLines": [
                       "ai üe"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "longPress": {
+                    "type": "directInput",
+                    "value": "~"
                   }
                 },
                 {
                   "label": "j",
-                  "hint": "(",
                   "value": "j",
-                  "longPress": {
-                    "type": "input",
-                    "value": "("
-                  },
+                  "hint": "(",
                   "mnemonic": {
                     "top": "ch",
                     "bottomLines": [
                       "er u"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "longPress": {
+                    "type": "input",
+                    "value": "("
                   }
                 },
                 {
                   "label": "k",
-                  "hint": ")",
                   "value": "k",
-                  "longPress": {
-                    "type": "input",
-                    "value": ")"
-                  },
+                  "hint": ")",
                   "mnemonic": {
                     "bottomLines": [
                       "i"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "longPress": {
+                    "type": "input",
+                    "value": ")"
                   }
                 },
                 {
                   "label": "l",
-                  "hint": "_",
                   "value": "l",
-                  "longPress": {
-                    "type": "input",
-                    "value": "_"
-                  },
+                  "hint": "_",
                   "mnemonic": {
                     "bottomLines": [
                       "o uo",
                       "ü"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "longPress": {
+                    "type": "input",
+                    "value": "_"
                   }
                 }
               ],
@@ -2418,23 +2506,32 @@
                 },
                 {
                   "label": "z",
-                  "hint": "-",
                   "value": "z",
-                  "longPress": {
-                    "type": "input",
-                    "value": "-"
-                  },
+                  "hint": "-",
                   "mnemonic": {
                     "bottomLines": [
                       "ao"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "longPress": {
+                    "type": "directInput",
+                    "value": "-"
                   }
                 },
                 {
                   "label": "x",
-                  "hint": "✂",
                   "value": "x",
+                  "hint": "✂",
+                  "mnemonic": {
+                    "top": "~",
+                    "bottomLines": [
+                      "iang uang"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "swipeUp": {
                     "type": "input",
                     "value": "/"
@@ -2442,19 +2539,19 @@
                   "longPress": {
                     "type": "edit",
                     "value": "cut"
-                  },
-                  "mnemonic": {
-                    "top": "~",
-                    "bottomLines": [
-                      "iang uang"
-                    ],
-                    "tone": "outer"
                   }
                 },
                 {
                   "label": "c",
-                  "hint": "❐",
                   "value": "c",
+                  "hint": "❐",
+                  "mnemonic": {
+                    "bottomLines": [
+                      "iao"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "swipeUp": {
                     "type": "input",
                     "value": ":"
@@ -2479,18 +2576,21 @@
                       "label": "ç",
                       "value": "ç"
                     }
-                  ],
-                  "mnemonic": {
-                    "bottomLines": [
-                      "iao"
-                    ],
-                    "tone": "outer"
-                  }
+                  ]
                 },
                 {
                   "label": "v",
-                  "hint": "▣",
                   "value": "v",
+                  "hint": "▣",
+                  "mnemonic": {
+                    "top": "一",
+                    "bottomLines": [
+                      "木 土o"
+                    ],
+                    "tone": "special",
+                    "group": "stroke",
+                    "hideRegularSlots": true
+                  },
                   "swipeUp": {
                     "type": "input",
                     "value": ";"
@@ -2498,35 +2598,35 @@
                   "longPress": {
                     "type": "edit",
                     "value": "paste"
-                  },
-                  "mnemonic": {
-                    "top": "一",
-                    "bottomLines": [
-                      "木 土o"
-                    ],
-                    "tone": "special",
-                    "group": "stroke"
                   }
                 },
                 {
                   "label": "b",
-                  "hint": "\"",
                   "value": "b",
-                  "longPress": {
-                    "type": "input",
-                    "value": "\""
-                  },
+                  "hint": "\"",
                   "mnemonic": {
                     "bottomLines": [
                       "in ui"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "longPress": {
+                    "type": "input",
+                    "value": "\""
                   }
                 },
                 {
                   "label": "n",
-                  "hint": "'",
                   "value": "n",
+                  "hint": "'",
+                  "mnemonic": {
+                    "bottomLines": [
+                      "en"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "longPress": {
                     "type": "input",
                     "value": "'"
@@ -2540,27 +2640,22 @@
                       "label": "ñ",
                       "value": "ñ"
                     }
-                  ],
-                  "mnemonic": {
-                    "bottomLines": [
-                      "en"
-                    ],
-                    "tone": "outer"
-                  }
+                  ]
                 },
                 {
                   "label": "m",
-                  "hint": "=",
                   "value": "m",
-                  "longPress": {
-                    "type": "input",
-                    "value": "="
-                  },
+                  "hint": "=",
                   "mnemonic": {
                     "bottomLines": [
                       "ian uang"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "longPress": {
+                    "type": "input",
+                    "value": "="
                   }
                 },
                 {
@@ -2850,8 +2945,16 @@
               [
                 {
                   "label": "q",
-                  "hint": "1",
                   "value": "q",
+                  "hint": "1",
+                  "mnemonic": {
+                    "top": "zh",
+                    "bottomLines": [
+                      "iu ua"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "swipeUp": {
                     "type": "input",
                     "value": "1"
@@ -2869,19 +2972,20 @@
                       "label": "!",
                       "value": "!"
                     }
-                  ],
-                  "mnemonic": {
-                    "top": "zh",
-                    "bottomLines": [
-                      "iu ua"
-                    ],
-                    "tone": "outer"
-                  }
+                  ]
                 },
                 {
                   "label": "w",
-                  "hint": "2",
                   "value": "w",
+                  "hint": "2",
+                  "mnemonic": {
+                    "top": "ch",
+                    "bottomLines": [
+                      "ei un"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "swipeUp": {
                     "type": "input",
                     "value": "2"
@@ -2899,19 +3003,20 @@
                       "label": "@",
                       "value": "@"
                     }
-                  ],
-                  "mnemonic": {
-                    "top": "ch",
-                    "bottomLines": [
-                      "ei un"
-                    ],
-                    "tone": "outer"
-                  }
+                  ]
                 },
                 {
                   "label": "e",
-                  "hint": "3",
                   "value": "e",
+                  "hint": "3",
+                  "mnemonic": {
+                    "top": "sh",
+                    "bottomLines": [
+                      "e"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "swipeUp": {
                     "type": "input",
                     "value": "3"
@@ -2929,19 +3034,19 @@
                       "label": "#",
                       "value": "#"
                     }
-                  ],
-                  "mnemonic": {
-                    "top": "sh",
-                    "bottomLines": [
-                      "e"
-                    ],
-                    "tone": "outer"
-                  }
+                  ]
                 },
                 {
                   "label": "r",
-                  "hint": "4",
                   "value": "r",
+                  "hint": "4",
+                  "mnemonic": {
+                    "bottomLines": [
+                      "eng"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "swipeUp": {
                     "type": "input",
                     "value": "4"
@@ -2959,18 +3064,19 @@
                       "label": "$",
                       "value": "$"
                     }
-                  ],
-                  "mnemonic": {
-                    "bottomLines": [
-                      "eng"
-                    ],
-                    "tone": "outer"
-                  }
+                  ]
                 },
                 {
                   "label": "t",
-                  "hint": "5",
                   "value": "t",
+                  "hint": "5",
+                  "mnemonic": {
+                    "bottomLines": [
+                      "uan"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "swipeUp": {
                     "type": "input",
                     "value": "5"
@@ -2988,18 +3094,19 @@
                       "label": "%",
                       "value": "%"
                     }
-                  ],
-                  "mnemonic": {
-                    "bottomLines": [
-                      "uan"
-                    ],
-                    "tone": "outer"
-                  }
+                  ]
                 },
                 {
                   "label": "y",
-                  "hint": "6",
                   "value": "y",
+                  "hint": "6",
+                  "mnemonic": {
+                    "bottomLines": [
+                      "iong ong"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "swipeUp": {
                     "type": "input",
                     "value": "6"
@@ -3017,18 +3124,21 @@
                       "label": "^",
                       "value": "^"
                     }
-                  ],
-                  "mnemonic": {
-                    "bottomLines": [
-                      "iong ong"
-                    ],
-                    "tone": "outer"
-                  }
+                  ]
                 },
                 {
                   "label": "u",
-                  "hint": "7",
                   "value": "u",
+                  "hint": "7",
+                  "mnemonic": {
+                    "top": "丿",
+                    "bottomLines": [
+                      "月 十o"
+                    ],
+                    "tone": "special",
+                    "group": "stroke",
+                    "hideRegularSlots": true
+                  },
                   "swipeUp": {
                     "type": "input",
                     "value": "7"
@@ -3046,20 +3156,22 @@
                       "label": "&",
                       "value": "&"
                     }
-                  ],
-                  "mnemonic": {
-                    "top": "丿",
-                    "bottomLines": [
-                      "月 十o"
-                    ],
-                    "tone": "special",
-                    "group": "stroke"
-                  }
+                  ]
                 },
                 {
                   "label": "i",
-                  "hint": "8",
                   "value": "i",
+                  "hint": "8",
+                  "mnemonic": {
+                    "top": "丨",
+                    "bottomLines": [
+                      "人 手u",
+                      "草i 金o"
+                    ],
+                    "tone": "special",
+                    "group": "stroke",
+                    "hideRegularSlots": true
+                  },
                   "swipeUp": {
                     "type": "input",
                     "value": "8"
@@ -3077,21 +3189,21 @@
                       "label": "*",
                       "value": "*"
                     }
-                  ],
-                  "mnemonic": {
-                    "top": "丨",
-                    "bottomLines": [
-                      "人 手u",
-                      "草i 金o"
-                    ],
-                    "tone": "special",
-                    "group": "stroke"
-                  }
+                  ]
                 },
                 {
                   "label": "o",
-                  "hint": "9",
                   "value": "o",
+                  "hint": "9",
+                  "mnemonic": {
+                    "top": "丶",
+                    "bottomLines": [
+                      "口 日i"
+                    ],
+                    "tone": "special",
+                    "group": "stroke",
+                    "hideRegularSlots": true
+                  },
                   "swipeUp": {
                     "type": "input",
                     "value": "9"
@@ -3109,20 +3221,19 @@
                       "label": "(",
                       "value": "("
                     }
-                  ],
-                  "mnemonic": {
-                    "top": "丶",
-                    "bottomLines": [
-                      "口 日i"
-                    ],
-                    "tone": "special",
-                    "group": "stroke"
-                  }
+                  ]
                 },
                 {
                   "label": "p",
-                  "hint": "0",
                   "value": "p",
+                  "hint": "0",
+                  "mnemonic": {
+                    "bottomLines": [
+                      "ang"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "swipeUp": {
                     "type": "input",
                     "value": "0"
@@ -3140,198 +3251,209 @@
                       "label": ")",
                       "value": ")"
                     }
-                  ],
-                  "mnemonic": {
-                    "bottomLines": [
-                      "ang"
-                    ],
-                    "tone": "outer"
-                  }
+                  ]
                 }
               ],
               [
                 {
                   "label": "a",
-                  "hint": "☑",
                   "value": "a",
-                  "swipeUp": {
-                    "type": "edit",
-                    "value": "selectAll"
-                  },
-                  "longPress": {
-                    "type": "edit",
-                    "value": "selectAll"
-                  },
+                  "hint": "☑",
                   "mnemonic": {
                     "top": "㇕",
                     "bottomLines": [
                       "水 贝o"
                     ],
                     "tone": "special",
-                    "group": "stroke"
+                    "group": "stroke",
+                    "hideRegularSlots": true
+                  },
+                  "swipeUp": {
+                    "type": "edit",
+                    "value": "selectAll"
+                  },
+                  "longPress": {
+                    "type": "edit",
+                    "value": "selectAll"
                   }
                 },
                 {
                   "label": "s",
-                  "hint": "|←",
                   "value": "s",
-                  "swipeUp": {
-                    "type": "edit",
-                    "value": "lineStart"
-                  },
-                  "longPress": {
-                    "type": "edit",
-                    "value": "lineStart"
-                  },
+                  "hint": "|←",
                   "mnemonic": {
                     "bottomLines": [
                       "a ia"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "swipeUp": {
+                    "type": "edit",
+                    "value": "lineStart"
+                  },
+                  "longPress": {
+                    "type": "edit",
+                    "value": "lineStart"
                   }
                 },
                 {
                   "label": "d",
-                  "hint": "→|",
                   "value": "d",
-                  "swipeUp": {
-                    "type": "edit",
-                    "value": "lineEnd"
-                  },
-                  "longPress": {
-                    "type": "edit",
-                    "value": "lineEnd"
-                  },
+                  "hint": "→|",
                   "mnemonic": {
                     "bottomLines": [
                       "ie ou"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "swipeUp": {
+                    "type": "edit",
+                    "value": "lineEnd"
+                  },
+                  "longPress": {
+                    "type": "edit",
+                    "value": "lineEnd"
                   }
                 },
                 {
                   "label": "f",
-                  "hint": "?",
                   "value": "f",
-                  "swipeUp": {
-                    "type": "input",
-                    "value": "?"
-                  },
-                  "longPress": {
-                    "type": "input",
-                    "value": "?"
-                  },
+                  "hint": "?",
                   "mnemonic": {
                     "top": "zh",
                     "bottomLines": [
                       "an"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "swipeUp": {
+                    "type": "input",
+                    "value": "?"
+                  },
+                  "longPress": {
+                    "type": "input",
+                    "value": "?"
                   }
                 },
                 {
                   "label": "g",
-                  "hint": "`",
                   "value": "g",
-                  "swipeUp": {
-                    "type": "input",
-                    "value": "`"
-                  },
-                  "longPress": {
-                    "type": "input",
-                    "value": "`"
-                  },
+                  "hint": "`",
                   "mnemonic": {
                     "bottomLines": [
                       "ing uai"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "swipeUp": {
+                    "type": "input",
+                    "value": "`"
+                  },
+                  "longPress": {
+                    "type": "input",
+                    "value": "`"
                   }
                 },
                 {
                   "label": "h",
-                  "hint": "⇥",
                   "value": "h",
-                  "swipeUp": {
-                    "type": "edit",
-                    "value": "cursorRight"
-                  },
-                  "longPress": {
-                    "type": "edit",
-                    "value": "cursorRight"
-                  },
+                  "hint": "⇥",
                   "mnemonic": {
                     "bottomLines": [
                       "ai üe"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "swipeUp": {
+                    "type": "edit",
+                    "value": "cursorRight"
+                  },
+                  "longPress": {
+                    "type": "edit",
+                    "value": "cursorRight"
                   }
                 },
                 {
                   "label": "j",
-                  "hint": "✓",
                   "value": "j",
-                  "swipeUp": {
-                    "type": "edit",
-                    "value": "toggleSelection"
-                  },
-                  "longPress": {
-                    "type": "edit",
-                    "value": "toggleSelection"
-                  },
+                  "hint": "✓",
                   "mnemonic": {
                     "top": "ch",
                     "bottomLines": [
                       "er u"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "swipeUp": {
+                    "type": "edit",
+                    "value": "toggleSelection"
+                  },
+                  "longPress": {
+                    "type": "edit",
+                    "value": "toggleSelection"
                   }
                 },
                 {
                   "label": "k",
-                  "hint": "[",
                   "value": "k",
-                  "swipeUp": {
-                    "type": "input",
-                    "value": "["
-                  },
-                  "longPress": {
-                    "type": "input",
-                    "value": "["
-                  },
+                  "hint": "[",
                   "mnemonic": {
                     "bottomLines": [
                       "i"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "swipeUp": {
+                    "type": "input",
+                    "value": "["
+                  },
+                  "longPress": {
+                    "type": "input",
+                    "value": "["
                   }
                 },
                 {
                   "label": "l",
-                  "hint": "]",
                   "value": "l",
-                  "swipeUp": {
-                    "type": "input",
-                    "value": "]"
-                  },
-                  "longPress": {
-                    "type": "input",
-                    "value": "]"
-                  },
+                  "hint": "]",
                   "mnemonic": {
                     "bottomLines": [
                       "o uo",
                       "ü"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "swipeUp": {
+                    "type": "input",
+                    "value": "]"
+                  },
+                  "longPress": {
+                    "type": "input",
+                    "value": "]"
                   }
                 },
                 {
                   "label": ";",
-                  "hint": ":",
                   "value": ";",
                   "asciiLabel": ";",
                   "asciiValue": ";",
+                  "hint": ":",
+                  "mnemonic": {
+                    "bottomLines": [
+                      "引导"
+                    ],
+                    "tone": "guide",
+                    "group": "guide",
+                    "hideRegularSlots": true
+                  },
                   "swipeUp": {
                     "type": "input",
                     "value": ":"
@@ -3339,13 +3461,6 @@
                   "longPress": {
                     "type": "input",
                     "value": ":"
-                  },
-                  "mnemonic": {
-                    "bottomLines": [
-                      "引导"
-                    ],
-                    "tone": "guide",
-                    "group": "guide"
                   }
                 }
               ],
@@ -3368,125 +3483,138 @@
                 },
                 {
                   "label": "z",
-                  "hint": "`",
                   "value": "z",
-                  "swipeUp": {
-                    "type": "input",
-                    "value": "`"
-                  },
-                  "longPress": {
-                    "type": "input",
-                    "value": "`"
-                  },
+                  "hint": "`",
                   "mnemonic": {
                     "bottomLines": [
                       "ao"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "swipeUp": {
+                    "type": "input",
+                    "value": "`"
+                  },
+                  "longPress": {
+                    "type": "input",
+                    "value": "`"
                   }
                 },
                 {
                   "label": "x",
-                  "hint": "✂",
                   "value": "x",
-                  "swipeUp": {
-                    "type": "edit",
-                    "value": "cut"
-                  },
-                  "longPress": {
-                    "type": "edit",
-                    "value": "cut"
-                  },
+                  "hint": "✂",
                   "mnemonic": {
                     "top": "~",
                     "bottomLines": [
                       "iang uang"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "swipeUp": {
+                    "type": "edit",
+                    "value": "cut"
+                  },
+                  "longPress": {
+                    "type": "edit",
+                    "value": "cut"
                   }
                 },
                 {
                   "label": "c",
-                  "hint": "❐",
                   "value": "c",
-                  "swipeUp": {
-                    "type": "edit",
-                    "value": "copy"
-                  },
-                  "longPress": {
-                    "type": "edit",
-                    "value": "copy"
-                  },
+                  "hint": "❐",
                   "mnemonic": {
                     "bottomLines": [
                       "iao"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "swipeUp": {
+                    "type": "edit",
+                    "value": "copy"
+                  },
+                  "longPress": {
+                    "type": "edit",
+                    "value": "copy"
                   }
                 },
                 {
                   "label": "v",
-                  "hint": "▣",
                   "value": "v",
-                  "swipeUp": {
-                    "type": "edit",
-                    "value": "paste"
-                  },
-                  "longPress": {
-                    "type": "edit",
-                    "value": "paste"
-                  },
+                  "hint": "▣",
                   "mnemonic": {
                     "top": "一",
                     "bottomLines": [
                       "木 土o"
                     ],
                     "tone": "special",
-                    "group": "stroke"
+                    "group": "stroke",
+                    "hideRegularSlots": true
+                  },
+                  "swipeUp": {
+                    "type": "edit",
+                    "value": "paste"
+                  },
+                  "longPress": {
+                    "type": "edit",
+                    "value": "paste"
                   }
                 },
                 {
                   "label": "b",
-                  "hint": "~",
                   "value": "b",
-                  "swipeUp": {
-                    "type": "input",
-                    "value": "~"
-                  },
-                  "longPress": {
-                    "type": "input",
-                    "value": "~"
-                  },
+                  "hint": "~",
                   "mnemonic": {
                     "bottomLines": [
                       "in ui"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "swipeUp": {
+                    "type": "input",
+                    "value": "~"
+                  },
+                  "longPress": {
+                    "type": "input",
+                    "value": "~"
                   }
                 },
                 {
                   "label": "n",
-                  "hint": "\"",
                   "value": "n",
-                  "swipeUp": {
-                    "type": "input",
-                    "value": "\""
-                  },
-                  "longPress": {
-                    "type": "input",
-                    "value": "\""
-                  },
+                  "hint": "\"",
                   "mnemonic": {
                     "bottomLines": [
                       "en"
                     ],
-                    "tone": "outer"
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
+                  "swipeUp": {
+                    "type": "input",
+                    "value": "\""
+                  },
+                  "longPress": {
+                    "type": "input",
+                    "value": "\""
                   }
                 },
                 {
                   "label": "m",
-                  "hint": "'",
                   "value": "m",
+                  "hint": "'",
+                  "mnemonic": {
+                    "bottomLines": [
+                      "ian uang"
+                    ],
+                    "tone": "outer",
+                    "hideRegularSlots": true
+                  },
                   "swipeUp": {
                     "type": "input",
                     "value": "'"
@@ -3494,12 +3622,6 @@
                   "longPress": {
                     "type": "input",
                     "value": "'"
-                  },
-                  "mnemonic": {
-                    "bottomLines": [
-                      "ian uang"
-                    ],
-                    "tone": "outer"
                   }
                 },
                 {
@@ -3510,10 +3632,6 @@
                     "type": "backspace"
                   },
                   "swipeUp": {
-                    "type": "edit",
-                    "value": "clearAll"
-                  },
-                  "longPress": {
                     "type": "edit",
                     "value": "clearAll"
                   }
@@ -3561,11 +3679,19 @@
                 },
                 {
                   "label": "/",
-                  "hint": "\\",
                   "value": "/",
                   "asciiLabel": "/",
                   "asciiValue": "/",
+                  "hint": "\\",
                   "weight": 1.0,
+                  "mnemonic": {
+                    "bottomLines": [
+                      "键道6"
+                    ],
+                    "tone": "brand",
+                    "group": "guide",
+                    "hideRegularSlots": true
+                  },
                   "swipeUp": {
                     "type": "input",
                     "value": "\\"
@@ -3573,13 +3699,6 @@
                   "longPress": {
                     "type": "input",
                     "value": "\\"
-                  },
-                  "mnemonic": {
-                    "bottomLines": [
-                      "键道6"
-                    ],
-                    "tone": "brand",
-                    "group": "guide"
                   }
                 },
                 {
@@ -3594,10 +3713,10 @@
                 },
                 {
                   "label": "，",
-                  "hint": "<",
                   "value": "，",
                   "asciiLabel": ",",
                   "asciiValue": ",",
+                  "hint": "<",
                   "weight": 1.0,
                   "swipeUp": {
                     "type": "input",
@@ -3610,10 +3729,10 @@
                 },
                 {
                   "label": "。",
-                  "hint": ">",
                   "value": "。",
                   "asciiLabel": ".",
                   "asciiValue": ".",
+                  "hint": ">",
                   "weight": 1.0,
                   "swipeUp": {
                     "type": "input",
@@ -4481,9 +4600,7 @@
       "recommendedSchemas": [
         "keydo"
       ],
-      "variants": [
-
-      ]
+      "variants": []
     },
     {
       "builtIn": true,
@@ -4742,9 +4859,7 @@
         "rime_frost_t9",
         "wanxiang_t9"
       ],
-      "variants": [
-
-      ]
+      "variants": []
     },
     {
       "builtIn": true,
@@ -7441,9 +7556,7 @@
         "bopomofo",
         "bopomofo_tw"
       ],
-      "variants": [
-
-      ]
+      "variants": []
     },
     {
       "builtIn": true,
@@ -7721,9 +7834,7 @@
       "recommendedSchemas": [
         "stroke"
       ],
-      "variants": [
-
-      ]
+      "variants": []
     },
     {
       "builtIn": true,

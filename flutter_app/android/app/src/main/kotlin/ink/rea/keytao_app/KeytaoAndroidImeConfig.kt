@@ -1789,12 +1789,15 @@ data class KeytaoAndroidImeConfig(
             listOf(
                 letterKey(
                     label = "a",
-                    hint = "☑",
-                    swipeUp = KeyCommand.input("@"),
-                    longPress = KeyCommand.edit("selectAll"),
-                    asciiAlternates = listOf(
+                    hint = "@",
+                    longPress = KeyCommand.directInput("@"),
+                    alternates = listOf(
+                        KeyAlternate("@", action = KeyCommand.directInput("@"), hasExplicitAction = true),
                         KeyAlternate("全选", action = KeyCommand.edit("selectAll"), hasExplicitAction = true),
-                        KeyAlternate("@", "@"),
+                    ),
+                    asciiAlternates = listOf(
+                        KeyAlternate("@", action = KeyCommand.directInput("@"), hasExplicitAction = true),
+                        KeyAlternate("全选", action = KeyCommand.edit("selectAll"), hasExplicitAction = true),
                         KeyAlternate("á", "á"),
                         KeyAlternate("à", "à"),
                         KeyAlternate("â", "â"),
@@ -1803,17 +1806,17 @@ data class KeytaoAndroidImeConfig(
                         KeyAlternate("å", "å"),
                     ),
                 ),
-                letterKey("s", "#"),
-                letterKey("d", "$"),
-                letterKey("f", "%"),
-                letterKey("g", "&"),
-                letterKey("h", "*"),
+                letterKey("s", "#", longPress = KeyCommand.directInput("#")),
+                letterKey("d", "%", longPress = KeyCommand.directInput("%")),
+                letterKey("f", "/", longPress = KeyCommand.directInput("/")),
+                letterKey("g", ":", longPress = KeyCommand.directInput(":")),
+                letterKey("h", "~", longPress = KeyCommand.directInput("~")),
                 letterKey("j", "("),
                 letterKey("k", ")"),
                 letterKey("l", "_"),
             ),
             listOf(
-                letterKey("z", "-"),
+                letterKey("z", "-", longPress = KeyCommand.directInput("-")),
                 letterKey("x", "✂", swipeUp = KeyCommand.input("/"), longPress = KeyCommand.edit("cut")),
                 letterKey(
                     label = "c",
@@ -1967,6 +1970,7 @@ data class KeytaoAndroidImeConfig(
             hint: String,
             swipeUp: KeyCommand? = null,
             longPress: KeyCommand = KeyCommand.input(hint),
+            alternates: List<KeyAlternate> = emptyList(),
             asciiAlternates: List<KeyAlternate> = emptyList(),
         ) = KeySpec(
             label = label,
@@ -1974,6 +1978,7 @@ data class KeytaoAndroidImeConfig(
             hint = hint,
             swipeUp = swipeUp,
             longPress = longPress,
+            alternates = alternates,
             asciiAlternates = asciiAlternates,
         )
 
