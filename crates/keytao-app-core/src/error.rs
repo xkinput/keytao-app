@@ -16,9 +16,9 @@ impl fmt::Display for CoreError {
             Self::Io(error) => write!(f, "I/O error: {error}"),
             Self::Network(message) => write!(f, "Network error: {message}"),
             Self::Parse(error) => write!(f, "Parse error: {error}"),
-            Self::Permission(message) => write!(f, "Permission denied: {message}"),
             Self::Unsupported(message) => write!(f, "Unsupported: {message}"),
-            Self::Other(message) => f.write_str(message),
+            // Written for the user as whole sentences; shown as they are.
+            Self::Permission(message) | Self::Other(message) => f.write_str(message),
         }
     }
 }

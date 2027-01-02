@@ -1530,6 +1530,66 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('还没有自定义键盘。'), findsOneWidget);
     });
+
+    testWidgets('switching on without cloud consent asks first, then syncs the item', (
+      tester,
+    ) async {
+      core.sessionUser = const AccountUserDto(id: 42, nickname: '测试用户');
+      core.inputMemoryState = const InputMemoryStateDto(
+        enabled: true,
+        localCount: 7,
+        consent: 'no',
+        otherAccount: false,
+        syncing: false,
+      );
+      core.cloudItems['theme'] = [
+        CloudItemDto(
+          kind: 'theme',
+          key: 'mine',
+          name: '自设',
+          local: true,
+          cloud: false,
+          synced: false,
+          size: BigInt.from(8192),
+          hasImage: false,
+          state: 'off',
+        ),
+      ];
+      final c = _makeController()
+        ..accountUser = core.sessionUser
+        ..inputMemoryState = core.inputMemoryState;
+      addTearDown(c.dispose);
+      await _pumpApp(
+        tester,
+        Builder(
+          builder: (context) => Center(
+            child: AppButton(
+              'open-themes',
+              onPress: () => showCloudItemsDialog(context, c, kind: 'theme'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('open-themes'));
+      await tester.pumpAndSettle();
+      final toggle = find.byKey(const ValueKey('cloud-item-switch-mine'));
+
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(find.byType(CloudConsentDialog), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('cloud-consent-decline')));
+      await tester.pumpAndSettle();
+      expect(core.calls.where((call) => call.startsWith('setCloudItem')), isEmpty);
+      expect(core.inputMemoryState.consent, 'no');
+
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('cloud-consent-accept')));
+      await tester.pumpAndSettle();
+      expect(core.inputMemoryState.consent, 'yes');
+      expect(core.calls, contains('setCloudItemSynced:theme:mine:true'));
+      expect(find.byType(NoticeBanner), findsNothing);
+    });
   });
 
   group('Consent dialog priority and reminder banner in AppShell', () {

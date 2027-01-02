@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
+import '../../cloud_consent_dialog.dart';
 import '../../cloud_sync_format.dart';
 import '../../components/components.dart';
 import '../ai/plans.dart';
@@ -147,8 +148,37 @@ class _CloudItemsPaneState extends State<CloudItemsPane> {
     }
   }
 
+  /// The core refuses every upload before the account has agreed to cloud sync,
+  /// so a switch turned on asks for it instead of failing.
+  Future<bool> _ensureConsent() async {
+    final state = c.inputMemoryState;
+    if (state == null || (state.consent != 'ask' && state.consent != 'no')) {
+      return true;
+    }
+    final counts = await c.loadLocalCloudItemCounts();
+    if (!mounted) return false;
+    final allow = await showCloudConsentDialog(
+      context,
+      otherAccount: state.otherAccount,
+      memoryCount: state.localCount,
+      themesCount: counts.themes,
+      keyboardsCount: counts.keyboards,
+    );
+    if (allow != true || !mounted) return false;
+    if (await c.answerCloudConsent(true)) return mounted;
+    if (mounted) setState(() => _error = c.inputMemoryError);
+    return false;
+  }
+
   Future<void> _toggleSync(CloudItemDto item, bool next) async {
     if (_busyKeys.contains(item.key)) return;
+    if (next) {
+      setState(() => _busyKeys.add(item.key));
+      final allowed = await _ensureConsent();
+      if (!mounted) return;
+      setState(() => _busyKeys.remove(item.key));
+      if (!allowed) return;
+    }
     if (next && item.state == 'full') {
       await _explainFull();
       return;
