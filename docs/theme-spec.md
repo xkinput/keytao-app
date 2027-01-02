@@ -122,9 +122,9 @@ Lk 列全部为 —，表中省略。
 | 阴影模糊 | `key.shadowBlur` | 0–8 | 0 | ✓（API 28+） | ✓ | 垂直偏移为 0 时可绘制环绕键帽的发光 | P1 |
 | 按下阴影色 | `key.pressedShadowColor` | color | 沿用 `shadowColor` | ✓ | ✓ | 按住时切换为此阴影色 | P1 |
 | 键帽高光 | `key.highlightColor`、`highlightOffsetX`、`highlightOffsetY`、`highlightBlur` | color、-4–4、-4–4、0–8 | 无高光 | ○ | ○ | 按下换色时不绘制（含下沉、缩放）；上浮、光晕等不换色的按键特效保留高光，见 B.7 | P1 |
-| 键帽特效 | `pressEffect` | string，区分大小写，11 种效果及 `none`，见 B.7 | `sink` | ○ | ○ | `key`、`keyTypes.*`、`keyClasses.*` | P1 |
-| 叠加特效 | `pressOverlay` | string，区分大小写，8 种效果及 `none`，见 B.7 | `none` | ○ | ○ | `key`、`keyTypes.*`、`keyClasses.*` | P1 |
-| 邻键特效 | `pressNeighbors` | string，区分大小写，4 种效果及 `none`，见 B.7 | `none` | ○ | ○ | `key`、`keyTypes.*`、`keyClasses.*` | P1 |
+| 键帽特效 | `pressEffect` | string，区分大小写，13 种效果及 `none`，见 B.7 | `sink` | ○ | ○ | `key`、`keyTypes.*`、`keyClasses.*` | P1 |
+| 叠加特效 | `pressOverlay` | string，区分大小写，16 种效果及 `none`，见 B.7 | `none` | ○ | ○ | `key`、`keyTypes.*`、`keyClasses.*` | P1 |
+| 邻键特效 | `pressNeighbors` | string，区分大小写，6 种效果及 `none`，见 B.7 | `none` | ○ | ○ | `key`、`keyTypes.*`、`keyClasses.*` | P1 |
 | 按压时长 | `pressDuration` | number，0–200 ms | 80 ms | ○ | ○ | `key`、`keyTypes.*`、`keyClasses.*` | P1 |
 | 特效色 | `pressEffectColor` | color，见 B.7 | 启用特效时取当前外观的强调色 | ○ | ○ | `key`、`keyTypes.*`、`keyClasses.*`、`keyStates.*` | P1 |
 | 字号缩放 | `key.fontScale`、`hintFontScale` | 0.8–1.3 | 1.0 | ✓ | ✓ | 分别缩放键字和提示字 | P1 |
@@ -309,9 +309,9 @@ dark:
 | `highlightBlur` | 0–8 dp/pt，默认 0。Android 需 API 28 或更高版本才绘制模糊 |
 | `fontScale`、`hintFontScale` | 0.8–1.3 |
 | `fontWeight` | 9 档字重 |
-| `pressEffect` | string，`none`、`sink`、`scale`、`bounce`、`jelly`、`lift`、`glow`、`flash`、`ripple`、`outline`、`labelPop`、`colorCycle`，默认 `sink`。可设在 `key`、`keyTypes.*`、`keyClasses.*` |
-| `pressOverlay` | string，`none`、`ring`、`sparkle`、`confetti`、`stars`、`bubble`、`wave`、`ink`、`charFly`，默认 `none`。可设在 `key`、`keyTypes.*`、`keyClasses.*` |
-| `pressNeighbors` | string，`none`、`avoid`、`shrink`、`domino`、`shake`，默认 `none`。可设在 `key`、`keyTypes.*`、`keyClasses.*` |
+| `pressEffect` | string，`none`、`sink`、`scale`、`bounce`、`jelly`、`lift`、`glow`、`flash`、`ripple`、`outline`、`labelPop`、`colorCycle`、`shine`、`swing`，默认 `sink`。可设在 `key`、`keyTypes.*`、`keyClasses.*` |
+| `pressOverlay` | string，`none`、`ring`、`sparkle`、`confetti`、`stars`、`bubble`、`wave`、`ink`、`charFly`、`firework`、`snow`、`petals`、`hearts`、`coins`、`lanterns`、`bolt`、`pixels`，默认 `none`。可设在 `key`、`keyTypes.*`、`keyClasses.*` |
+| `pressNeighbors` | string，`none`、`avoid`、`shrink`、`domino`、`shake`、`lightWave`、`rainbowWave`，默认 `none`。可设在 `key`、`keyTypes.*`、`keyClasses.*` |
 | `pressDuration` | number，0–200 ms，默认 80 ms，超出范围时取最近边界。可设在 `key`、`keyTypes.*`、`keyClasses.*` |
 | `pressEffectColor` | color，采用 [B.8](#b8-颜色尺寸字体) 的颜色格式，解析为 RGBA。启用特效时默认取当前外观的强调色。可设在 `key`、`keyTypes.*`、`keyClasses.*`、`keyStates.*` |
 | `motion.keyPressDuration` | number，0–250 ms，默认 95 ms（0 为关闭）。按键按压/抬起过渡时长，采用非线性缓动 `cubic-bezier(0.22, 1.0, 0.36, 1.0)` |
@@ -354,16 +354,17 @@ dark:
 
 设置 `pressDuration: 0` 或开启系统「减少动态效果」时，已配置特效的键按住时即刻换色，全部动画停用。Android 动画时长缩放为 0 时行为相同，非零缩放乘到时长后仍受特效时长上限约束。没有配置四个动画字段的主题沿用原来的反馈。Flutter 只在键盘编辑器的测试模式播放特效。
 
-特效不作用于堆叠键、工具栏、候选、按键预览气泡或备用键面板。叠加特效画在键盘内容上方，包括预览气泡和备用键面板。分类符号层只禁用邻键特效和 `wave` 的键帽下沉，展开候选面板或打开功能面板时暂停全部特效。
+特效不作用于堆叠键、工具栏、候选、按键预览气泡或备用键面板。叠加特效画在键盘内容上方。安卓上还盖过预览气泡和备用键面板，iPhone 上在它们下面。分类符号层只禁用邻键特效和 `wave` 的键帽下沉，展开候选面板或打开功能面板时暂停全部特效。
 
 `bubble` 和 `charFly` 在普通输入命令派发后显示命令解析所得的单个字素簇，取值包含滑动等操作对键值的影响。它们不显示选中候选后由 Rime 上屏的文本，组合键和备用键面板也不触发。Flutter 测试模式使用松手时的单字素键面标签。`charFly` 需要可见的候选栏。
 
-iOS 26 玻璃键的绘制约定保留 `ripple`（玻璃着色强度乘 0.48）、`colorCycle`（玻璃着色）、`flash`、`outline`、`labelPop`、叠加特效和 `shake`。`sink`、`scale`、`bounce`、`jelly`、`lift`、`glow` 及邻键位移或缩放（包括 `wave` 下沉）在玻璃键上不生效。
+iOS 26 玻璃键的绘制约定保留 `ripple`（玻璃着色强度乘 0.48）、`colorCycle`（玻璃着色）、`flash`、`outline`、`labelPop`、`shine`、全部叠加特效、`shake`、`lightWave` 和 `rainbowWave`。`sink`、`scale`、`bounce`、`jelly`、`lift`、`glow`、`swing` 及邻键位移或缩放（包括 `wave` 下沉）在玻璃键上不生效。
 
 以下尺寸为逻辑像素，`D` 为按压时长，单位是毫秒。`p` 为按压进度，`r` 为释放进度，`t` 为对应特效的动画进度，三个进度均取 0–1。
 
-- 缓出函数为 `e(t) = 1 − (1 − t)³`，回弹函数为 `back(t) = 1 + 2.70158(t − 1)³ + 1.70158(t − 1)²`。
-- 单次动画通用时长为 `L(m) = clamp(m × D, 120, 600)`，`m ≤ 3`。`domino` 的下限为 160 ms，其他专用时长见表。零时长关闭动画，所有时长下限都不生效。
+- 缓出函数 `e(t)` 为 `cubic-bezier(0.22, 1.0, 0.36, 1.0)`（iPhone 上原有的键帽和邻键特效用 `1 − (1 − t)³`），回弹函数为 `back(t) = 1 + 2.70158(t − 1)³ + 1.70158(t − 1)²`。
+- 单次动画通用时长为 `L(m) = clamp(m × D, 120, 600)`，`m ≤ 3`；飞行类叠加粒子时长为 `F = clamp(5D, 480, 900)`。`domino` 的下限为 160 ms，其他专用时长见表。零时长关闭动画，所有时长下限都不生效。
+- 调色函数 `tone(c, Δh, w)`：将特效色 `c` 的色相旋转 `Δh°`（按正模落入 `[0, 360)`，保留原 alpha），再向纯白 `#FFFFFFFF` 线性插值比例 `w`（缺省 `w = 0`）。
 - 固定抖动表 `J = [.12, .83, .45, .67, .29, .91, .05, .58, .36, .74, .18, .97]`，粒子 `i` 使用索引 `(i + pressCounter) % 12`。`pressCounter` 是该键盘视图的按压计数。
 - 原点是触点，滑到另一个键时取重新命中时的触点。`d` 是原点到目标键中心的距离，`R_kb` 是原点到键盘最远角的距离，`w`、`h` 是触发键的宽、高。键帽每侧最多扩张 6 个逻辑像素，附加阴影另计。
 
@@ -381,6 +382,8 @@ iOS 26 玻璃键的绘制约定保留 `ripple`（玻璃着色强度乘 0.48）�
 | `outline` | 特效色内描边宽 `2.5 × e(p)`，松手后在 `D` 内淡出 |
 | `labelPop` | 仅标签缩放 `1 + k × (min(1.45, 1 + 12/w) − 1)` 并上移 `3k`，`k = sin(πt)`，时长 `clamp(2D, 120, 400)` |
 | `colorCycle` | 按住时将特效色色相旋转 `47° × pressCounter` 后作为底色，松开后在 `clamp(3D, 300, 600)` 内插值回底色 |
+| `shine` | 宽 `band = max(14, 0.45w)`、高 `h` 的倾斜光带（横向斜切 `−0.35`）裁切在键帽圆角轮廓内，中心横坐标由 `−band` 按 `e(t)` 扫至 `w + band`；水平渐变色标为特效色 alpha 依次乘 `0`、`0.75`、`0`，时长 `L(2.6)` |
+| `swing` | 绕键心按等距关键帧 `[0, −6, 5, −3, 1.5, 0]°` 摇摆，时长 `clamp(3D, 240, 480)`，iPhone 上长键两端位移最多约 12 逻辑像素 |
 
 | 叠加特效 | 绘制规则 |
 |---|---|
@@ -393,6 +396,14 @@ iOS 26 玻璃键的绘制约定保留 `ripple`（玻璃着色强度乘 0.48）�
 | `wave` | 以触点为圆心，线宽 3，半径从 0 线性增至 `R_kb`，alpha 从 0.8 降到 0，时长 `L = L(3)`。其他键在 `(d/R_kb) × max(0, L − 180 ms)` 后开始缩至 0.94 倍，缩小与恢复各用 90 ms |
 | `ink` | 3 个旋转的椭圆，尺寸 `w × (0.9 + 0.7J)`，长宽比 0.8–1.2。缩放在 `L(2.4)` 内从 0.2 到 1.3，alpha 在 `L(3)` 内从 0.35 淡出 |
 | `charFly` | 特效色字形用 `e(t)` 从键心飞到候选栏固定位置 `(20, barH/2)`，其中 `barH` 是候选栏高度。缩至 0.6 倍并淡出，时长 `L(2.5)` |
+| `firework` | 顶点为 `(x₀, max(18, y₀ − 54))`，时长 `F`。前 26% 进度内按 `up = e(t/0.26)` 上升绘制 `tone(c, 0, 0.4)` 尾迹线，线宽 `2.4`、尾长 `14(1 − up) + 3`（圆头圆角）；后 74%（`q = (t − 0.26)/0.74`）从顶点沿 `i × π/6 + 0.35J[i]` 炸开 12 条射线，最远距离 `(30 + 20J[i]) × e(q)`，尾端取 `mix(0.25, 0.8, q)` 倍距离，下落 `12q²`，线宽由 `2.8` 线性降至 `1`，颜色按 `i % 3` 取 `tone(c, [0, 0, 42], [0, 0.5, 0.1])`，alpha 乘 `1 − q²` |
+| `snow` | 8 片 6 瓣分叉雪花（主枝长 1，在半径 0.5 处向两侧分叉至 `(0.76, ±0.26)`），时长 `F`。第 `i` 片进度 `p = (t − 0.05 × ((3i) % 8)) / 0.65`（仅 `0 < p < 1` 绘制），尺寸 `s = 5 + 7J[3i + 4]`，偏移 `((i/7 − 0.5) × 104 + 12(J[i] − 0.5) + 5 sin(2π(p + J[i])), −34 + 26J[2i + 5] + (40 + 26J[i])p)`，旋转 `J[i]π + 1.2p` 弧度，特效色圆头描边宽 `1.5`（局部 `1.5/s`），alpha 在 `p < 0.2` 从 0 增至 1，其余取 `min(1, (1 − p)/0.4)` |
+| `petals` | 8 片顶端带缺口的花瓣路径（底尖 `(0, 0.5)`，左右三次贝塞尔控制点 `(±0.62, 0.15)`、`(±0.5, −0.45)`，顶缺口 `(−0.14, −0.5) → (0, −0.36) → (0.14, −0.5)`），时长 `F`。尺寸 `s = 10 + 5J[3i + 4]`，先沿 `i × π/4 + 0.6J[i]` 飞出 `(20 + 22J[i]) × e(min(1, 2.2t))`，再叠加 `(26t, 46t² + 4 sin(2π(t + J[i])))`；翻转 `f = cos(2π(1.1t + J[i]))`，横缩放取 `|f| < 0.3 ? 0.3s : fs`、纵缩放 `s`，旋转 `2πJ[i] + 2.6t` 弧度；颜色按 `i % 3` 取 `tone(c, 0, [0, 0.35, 0.15])`，`t ≥ 0.6` 后按 `(1 − t)/0.4` 淡出 |
+| `hearts` | 6 颗心形路径（底尖 `(0, 0.46)`，左右对称双段三次贝塞尔经 `(±0.75, −0.06)`、`(±0.48, −0.56)`、`(±0.2, −0.46)`、`(±0.08, −0.42)`、`(0, −0.3)` 汇至顶凹 `(0, −0.22)`），时长 `F`。每颗延迟 `40i` ms、持续 `F − 200` ms（仅 `0 < p < 1` 绘制），尺寸 `(11 + 8J[3i + 4]) × clamp(back(min(1, p/0.3)), 0, 1.3)`，偏移 `((i/5 − 0.5) × 70 + 5 sin(2π(p + J[i])), −6 − (34 + 30J[i])e(p))`，旋转 `0.8(J[i] − 0.5)` 弧度；颜色按 `i % 2` 取 `tone(c, 0, [0, 0.3])`，`p ≥ 0.55` 后按 `(1 − p)/0.45` 淡出 |
+| `coins` | 5 枚方孔古铜钱（奇偶填充：半径 `0.5`、`0.41`、`0.36` 三个同心圆加 `[−0.13, 0.13]²` 中心方孔），时长 `F`。尺寸 `s = 17 + 5J[3i + 4]`，抛物线 `arc = (t − 0.4)/0.4`，偏移 `(((i/4 − 0.5) × 128 + 14(J[i] − 0.5))e(min(1, 1.3t)), −(30 + 30J[i])(1 − arc²))`；翻转 `f = cos(2π(1.6t + J[i]))`，横缩放 `s × max(0.18, |f|)`、纵缩放 `s`，旋转 `0.7(J[i] − 0.5)` 弧度；`f > 0` 用 `tone(c, 0, 0.25)` 否则用原色，`t ≥ 0.65` 后按 `(1 − t)/0.35` 淡出 |
+| `lanterns` | 3 盏灯笼（顶盖 `[−0.2, −0.5, 0.2, −0.38]`、灯身椭圆 `[−0.5, −0.4, 0.5, 0.32]`、底托 `[−0.2, 0.3, 0.2, 0.42]`、穗子 `[−0.04, 0.42, 0.04, 0.72]`），时长 `F`。尺寸 `s = 19 + 7J[3i + 4]`，偏移 `((i/2 − 0.5) × 78 + 3 sin(2π(t + J[i])), −4 − (30 + 32J[i])e(t))`，摆角 `0.12 sin(2π(t + J[i]))` 弧度，透明度 `a` 在 `t < 0.15` 淡入、`< 0.6` 为 `1`、其余 `(1 − t)/0.4`；依次绘制半径 `1.15s` 与 `0.8s` 的光晕（`tone(c, 25, 0.2)`，alpha 乘 `0.12a`）、特效色灯身（alpha 乘 `a`）与中心上移 `0.04s` 的 `0.42s × 0.5s` 亮芯椭圆（`tone(c, 30, 0.6)`，alpha 乘 `0.75a`） |
+| `bolt` | 4 条 5 段折线电光，时长 `clamp(2D, 200, 360)`。步进 `step = ⌊age/55⌋`，闪烁系数 `[1, 0.45, 0.95, 0.3, 0.7, 0.4, 0.2][min(step, 6)]`；第 `i` 条方向 `i × π/2 + 1.1J[i + step]`、长度 `34 + 26J[2i + step + 1]`，第 `k = 1..4` 节点向法向交替偏移 `(−1)^(k+1) × (3 + 6J[i + k + step])`，`k = 5` 归零；先画线宽 `6` 的特效色光晕（alpha 乘 `0.32 × flicker`），再画线宽 `2` 的 `tone(c, 0, 0.65)` 电芯（alpha 乘 `flicker`），均圆头圆角 |
+| `pixels` | 12 颗像素方块，时长 `L(3)`。边长 `J[i] > 0.5 ? 8 : 5`，沿 `i × π/6 + 0.5J[i]` 飞出 `(28 + 26J[i])e(t)` 并下落 `16t²`，中心对齐到 `4` 逻辑像素网格；颜色按 `i % 4` 取 `tone(c, [0, 60, 180, −60])`，alpha 按 4 阶递减 `1 − ⌊4t⌋/4` |
 
 | 邻键特效 | 绘制规则 |
 |---|---|
@@ -401,8 +412,10 @@ iOS 26 玻璃键的绘制约定保留 `ripple`（玻璃着色强度乘 0.48）�
 | `shrink` | 沿用 `avoid` 的范围、衰减和时间，绕各自键心缩至 `1 − 0.12f`，合成缩放至少为 0.88 |
 | `domino` | `L = clamp(3D, 160, 600)`，每个其他键延迟 `(d/R_kb) × 0.6L` 后开始，持续 `0.4L`。竖向偏移在起点、40%、终点依次为 0、−6、0 |
 | `shake` | 键盘内容横向偏移依次为 `[0, −4, 4, −3, 2, 0]`，时长 `clamp(1.6D, 180, 600)`。只在按下时启动，连发不触发 |
+| `lightWave` | 需存在特效色，时长 `L = clamp(5D, 400, 900)`，绘制在键帽之上、叠加粒子之下。对键盘全部键（含触发键）按归一化距离 `d = clamp(dist/R_kb, 0, 1)` 计算波前进度 `k = (age − 0.6Ld)/(0.4L)`（仅 `0 < k < 1` 绘制），强度 `a = sin(πk)(1 − 0.45d)`；特效色填充键帽圆角矩形（alpha 乘 `0.34a`）并内缩 `0.75` 绘制线宽 `1.5` 的描边（alpha 乘 `a`） |
+| `rainbowWave` | 几何、时序与强度同 `lightWave`，基色改为按距离与按压计数 `c` 计算的满明度彩虹色 `HSV(h = (330d + 47c) % 360, s = 0.78, v = 1)`（不透明基色分别乘 `0.34a` 和 `a` 绘制填充与描边） |
 
-预览中每个键最多一个键帽状态。平台的状态上限为 iOS 4 个、Android 8 个，满时结束最早进入释放阶段的状态，全部按住时新按键使用普通 `sink`。叠加特效同时最多 6 组、72 个图元，超出时移除最早的一组。`wave` 和 `domino` 各只保留最新一次，`shake` 从头重播且位移不叠加，`avoid` 和 `shrink` 每键最多叠加两个脉冲。全键盘动效适合放在回车、空格或退格，字符键也可配置。
+预览中每个键最多一个键帽状态。平台的状态上限为 iOS 4 个、Android 8 个，满时结束最早进入释放阶段的状态，全部按住时新按键使用普通 `sink`。叠加特效同时最多 6 组、72 个图元，超出时移除最早的一组。`lightWave` 和 `rainbowWave` 共用上限，同时最多保留 2 道光浪，超出时移除最早的一道，触发时跳过 `wave` 的键帽下沉。`wave` 和 `domino` 各只保留最新一次，`shake` 从头重播且位移不叠加，`avoid` 和 `shrink` 每键最多叠加两个脉冲。全键盘动效适合放在回车、空格或退格，字符键也可配置。
 
 **角标提示内缩（圆角避让）**：当键帽圆角较大（如胶囊键帽）时，角落里的小提示字按如下公式向内缩进，避免被圆角裁切：
 
@@ -537,7 +550,12 @@ Schema 只描述类型和结构，**不写数值上下限**（范围由 `sanitiz
         "pressedShadowColor": { "$ref": "#/$defs/color" },
         "fontScale": { "type": "number" },
         "hintFontScale": { "type": "number" },
-        "fontWeight": { "$ref": "#/$defs/weight" }
+        "fontWeight": { "$ref": "#/$defs/weight" },
+        "pressEffect": { "enum": ["none", "sink", "scale", "bounce", "jelly", "lift", "glow", "flash", "ripple", "outline", "labelPop", "colorCycle", "shine", "swing"] },
+        "pressOverlay": { "enum": ["none", "ring", "sparkle", "confetti", "stars", "bubble", "wave", "ink", "charFly", "firework", "snow", "petals", "hearts", "coins", "lanterns", "bolt", "pixels"] },
+        "pressNeighbors": { "enum": ["none", "avoid", "shrink", "domino", "shake", "lightWave", "rainbowWave"] },
+        "pressDuration": { "type": "number" },
+        "pressEffectColor": { "$ref": "#/$defs/color" }
       }
     },
     "mobile": {
@@ -565,7 +583,7 @@ Schema 只描述类型和结构，**不写数值上下限**（范围由 `sanitiz
             "keyStates": { "type": "object",
               "propertyNames": { "enum": ["selected", "shiftOn"] },
               "additionalProperties": { "type": "object",
-                "propertyNames": { "enum": ["background", "foreground", "hintForeground", "pressedBackground", "pressedForeground", "borderColor", "shadowColor", "pressedShadowColor"] },
+                "propertyNames": { "enum": ["background", "foreground", "hintForeground", "pressedBackground", "pressedForeground", "borderColor", "shadowColor", "pressedShadowColor", "pressEffectColor"] },
                 "additionalProperties": { "$ref": "#/$defs/color" } } },
             "toolbar": { "type": "object" },
             "floating": { "type": "object" },

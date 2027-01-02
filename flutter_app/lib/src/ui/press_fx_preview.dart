@@ -32,6 +32,8 @@ enum _PressBody {
   outline,
   labelPop,
   colorCycle,
+  shine,
+  swing,
 }
 
 enum _PressOverlay {
@@ -44,9 +46,25 @@ enum _PressOverlay {
   wave,
   ink,
   charFly,
+  firework,
+  snow,
+  petals,
+  hearts,
+  coins,
+  lanterns,
+  bolt,
+  pixels,
 }
 
-enum _PressNeighbors { none, avoid, shrink, domino, shake }
+enum _PressNeighbors {
+  none,
+  avoid,
+  shrink,
+  domino,
+  shake,
+  lightWave,
+  rainbowWave,
+}
 
 class _PressFx {
   const _PressFx(
@@ -108,6 +126,9 @@ class _PressFx {
   final double sinkDepth;
 
   double lifetime(double multiplier) => (duration * multiplier).clamp(120, 600);
+
+  /// Particles that rise, fall or float need longer than a flash.
+  double get flight => (5 * duration).clamp(480, 900);
 }
 
 double _progress(double time, double lifetime) => (time / lifetime).clamp(0, 1);
@@ -195,6 +216,8 @@ class _PressStroke {
     _PressBody.jelly => (2 * fx.duration).clamp(200, 400),
     _PressBody.flash => fx.lifetime(1.6),
     _PressBody.labelPop => (2 * fx.duration).clamp(120, 400),
+    _PressBody.shine => fx.lifetime(2.6),
+    _PressBody.swing => (3 * fx.duration).clamp(240, 480),
     _ => 0,
   };
 
@@ -202,7 +225,9 @@ class _PressStroke {
     _PressBody.none ||
     _PressBody.jelly ||
     _PressBody.flash ||
-    _PressBody.labelPop => 0,
+    _PressBody.labelPop ||
+    _PressBody.shine ||
+    _PressBody.swing => 0,
     _PressBody.colorCycle => (3 * fx.duration).clamp(300, 600),
     _ => fx.duration,
   };
@@ -328,9 +353,18 @@ class _PressFrame {
         ),
         child: child,
       ),
+      _PressBody.shine => CustomPaint(
+        foregroundPainter: _PressShinePainter(radius, color, _run),
+        child: child,
+      ),
       _ => child,
     };
   }
+
+  /// Degrees around the centre of the key.
+  double get turn => body == _PressBody.swing
+      ? _keyframes(const [0, -6, 5, -3, 1.5, 0], _run)
+      : 0;
 
   ({double x, double y, double dy}) get transform {
     final amount = stroke.amount(now);
@@ -396,6 +430,44 @@ class _PressRipplePainter extends BoxPainter {
     fill.dispose();
     super.dispose();
   }
+}
+
+/// A slanted band of light that crosses the key once.
+class _PressShinePainter extends CustomPainter {
+  const _PressShinePainter(this.radius, this.color, this.t);
+
+  final BorderRadius radius;
+  final Color color;
+  final double t;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final band = math.max(14.0, size.width * .45);
+    final x = _mix(-band, size.width + band, _ease(t));
+    canvas.save();
+    canvas.clipRRect(radius.toRRect(Offset.zero & size));
+    canvas.translate(x, size.height / 2);
+    canvas.skew(-.35, 0);
+    final rect = Rect.fromCenter(
+      center: Offset.zero,
+      width: band,
+      height: size.height,
+    );
+    canvas.drawRect(
+      rect,
+      Paint()
+        ..shader = LinearGradient(
+          colors: [_fade(color, 0), _fade(color, .75), _fade(color, 0)],
+        ).createShader(rect),
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_PressShinePainter oldDelegate) =>
+      t != oldDelegate.t ||
+      color != oldDelegate.color ||
+      radius != oldDelegate.radius;
 }
 
 class _PressKeyPainter extends CustomPainter {
@@ -680,6 +752,7 @@ class _PressFxController extends ChangeNotifier {
   final _near = <_PressPulse>[];
   final _neighborFrames =
       <_PressFxKeyBinding, ({Offset shift, double scale})>{};
+  final _lights = <_PressLight>[];
   _PressPulse? _wave;
   _PressPulse? _domino;
   ({double started, double duration})? _shake;
@@ -858,6 +931,24 @@ class _PressFxController extends ChangeNotifier {
         duration: (1.6 * stroke.fx.duration).clamp(180, 600),
       );
     }
+    if (stroke.fx.color != null &&
+        (effect == _PressNeighbors.lightWave ||
+            effect == _PressNeighbors.rainbowWave)) {
+      if (_lights.length == 2) _lights.removeAt(0);
+      _lights.add(
+        _PressLight(
+          stroke,
+          _farthestCorner(Offset.zero & surface.size, stroke.origin),
+          [
+            for (final other in keys)
+              if (other.rectIn(surface) case final rect?)
+                RRect.fromRectAndRadius(rect, Radius.circular(other.radius)),
+          ],
+        ),
+      );
+      notifyListeners();
+      return;
+    }
     final wave =
         stroke.fx.overlay == _PressOverlay.wave && stroke.fx.color != null;
     if (!wave &&
@@ -889,12 +980,16 @@ class _PressFxController extends ChangeNotifier {
     final y = (body?.dy ?? 0) + (neighbor?.shift.dy ?? 0);
     final sx = (body?.x ?? 1) * (neighbor?.scale ?? 1);
     final sy = (body?.y ?? 1) * (neighbor?.scale ?? 1);
-    if (x == 0 && y == 0 && sx == 1 && sy == 1) return null;
-    return Matrix4.diagonal3Values(sx, sy, 1)..setTranslationRaw(x, y, 0);
+    final turn = frame?.turn ?? 0;
+    if (x == 0 && y == 0 && sx == 1 && sy == 1 && turn == 0) return null;
+    final matrix = Matrix4.diagonal3Values(sx, sy, 1)
+      ..setTranslationRaw(x, y, 0);
+    return turn == 0 ? matrix : (matrix..rotateZ(turn * math.pi / 180));
   }
 
   bool get _moving =>
       _bursts.isNotEmpty ||
+      _lights.isNotEmpty ||
       _near.isNotEmpty ||
       _wave != null ||
       _domino != null ||
@@ -919,7 +1014,8 @@ class _PressFxController extends ChangeNotifier {
       }
       return stroke.released != null && stroke.frame(_now) == null;
     });
-    final hadBursts = _bursts.isNotEmpty;
+    final hadBursts = _bursts.isNotEmpty || _lights.isNotEmpty;
+    _lights.removeWhere((light) => _now - light.started >= light.duration);
     _bursts.removeWhere((burst) => _now - burst.started >= burst.duration);
     _near.removeWhere((pulse) => pulse.isDone(_now));
     if (_wave?.isDone(_now) == true) _wave = null;
@@ -1087,6 +1183,42 @@ class _PressPulse {
   }
 }
 
+/// Light that runs from the key over the keyboard, like a backlit keyboard.
+class _PressLight {
+  _PressLight(this.stroke, this.reach, this.keys) : started = stroke.started;
+
+  final _PressStroke stroke;
+  final double reach;
+  final List<RRect> keys;
+  final double started;
+
+  double get duration => (5 * stroke.fx.duration).clamp(400, 900);
+
+  void paint(Canvas canvas, double now) {
+    final rainbow = stroke.fx.neighbors == _PressNeighbors.rainbowWave;
+    final fill = Paint();
+    final edge = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5;
+    for (final key in keys) {
+      final d = ((key.center - stroke.origin).distance / reach).clamp(0.0, 1.0);
+      final k = (now - started - d * .6 * duration) / (.4 * duration);
+      if (k <= 0 || k >= 1) continue;
+      final amount = math.sin(math.pi * k) * (1 - .45 * d);
+      final color = rainbow
+          ? HSVColor.fromAHSV(
+              1,
+              (330 * d + 47 * stroke.seed) % 360,
+              .78,
+              1,
+            ).toColor()
+          : stroke.fx.color!;
+      canvas.drawRRect(key, fill..color = _fade(color, .34 * amount));
+      canvas.drawRRect(key.deflate(.75), edge..color = _fade(color, amount));
+    }
+  }
+}
+
 const _pressJitter = [
   .12,
   .83,
@@ -1119,6 +1251,58 @@ final _fourPointStar = Path()
   ..lineTo(-.12, -.12)
   ..close();
 
+final _snowflake = () {
+  final path = Path();
+  for (var i = 0; i < 6; i++) {
+    final a = i * math.pi / 3;
+    Offset at(double r, double side) =>
+        Offset(math.cos(a), math.sin(a)) * r +
+        Offset(-math.sin(a), math.cos(a)) * side;
+    void line(Offset from, Offset to) => path
+      ..moveTo(from.dx, from.dy)
+      ..lineTo(to.dx, to.dy);
+    line(Offset.zero, at(1, 0));
+    for (final side in const [-1.0, 1.0]) {
+      line(at(.5, 0), at(.76, .26 * side));
+    }
+  }
+  return path;
+}();
+final _petal = Path()
+  ..moveTo(0, .5)
+  ..cubicTo(-.62, .15, -.5, -.45, -.14, -.5)
+  ..lineTo(0, -.36)
+  ..lineTo(.14, -.5)
+  ..cubicTo(.5, -.45, .62, .15, 0, .5)
+  ..close();
+final _heart = Path()
+  ..moveTo(0, .46)
+  ..cubicTo(-.75, -.06, -.48, -.56, -.2, -.46)
+  ..cubicTo(-.08, -.42, 0, -.3, 0, -.22)
+  ..cubicTo(0, -.3, .08, -.42, .2, -.46)
+  ..cubicTo(.48, -.56, .75, -.06, 0, .46)
+  ..close();
+// An old coin: rim, gap, face and the square hole.
+final _coin = Path()
+  ..fillType = PathFillType.evenOdd
+  ..addOval(Rect.fromCircle(center: Offset.zero, radius: .5))
+  ..addOval(Rect.fromCircle(center: Offset.zero, radius: .41))
+  ..addOval(Rect.fromCircle(center: Offset.zero, radius: .36))
+  ..addRect(const Rect.fromLTRB(-.13, -.13, .13, .13));
+final _lantern = Path()
+  ..addRect(const Rect.fromLTRB(-.2, -.5, .2, -.38))
+  ..addOval(const Rect.fromLTRB(-.5, -.4, .5, .32))
+  ..addRect(const Rect.fromLTRB(-.2, .3, .2, .42))
+  ..addRect(const Rect.fromLTRB(-.04, .42, .04, .72));
+
+Color _tone(Color color, double turn, [double white = 0]) {
+  final hsv = HSVColor.fromColor(color);
+  final turned = turn == 0
+      ? color
+      : hsv.withHue((hsv.hue + turn) % 360).toColor();
+  return Color.lerp(turned, const Color(0xffffffff), white)!;
+}
+
 class _PressBurst {
   const _PressBurst(
     this.stroke,
@@ -1143,6 +1327,14 @@ class _PressBurst {
     _PressOverlay.wave ||
     _PressOverlay.ink => stroke.fx.lifetime(3),
     _PressOverlay.charFly => stroke.fx.lifetime(2.5),
+    _PressOverlay.firework ||
+    _PressOverlay.snow ||
+    _PressOverlay.petals ||
+    _PressOverlay.hearts ||
+    _PressOverlay.coins ||
+    _PressOverlay.lanterns => stroke.fx.flight,
+    _PressOverlay.bolt => (2 * stroke.fx.duration).clamp(200, 360),
+    _PressOverlay.pixels => stroke.fx.lifetime(3),
   };
 
   double jitter(int particle) =>
@@ -1157,6 +1349,9 @@ class _PressOverlayPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    for (final light in controller._lights) {
+      light.paint(canvas, controller._now);
+    }
     for (final burst in controller._bursts) {
       _draw(canvas, size, burst, controller._now - burst.started);
     }
@@ -1282,7 +1477,235 @@ class _PressOverlayPainter extends CustomPainter {
           _paint.color,
           isEditIcon: burst.isEditIcon,
         );
+      case _PressOverlay.firework:
+        final apex = Offset(stroke.origin.dx, math.max(18, stroke.origin.dy - 54));
+        if (t < .26) {
+          final up = _ease(t / .26);
+          final head = Offset.lerp(stroke.origin, apex, up)!;
+          canvas.drawLine(
+            head + Offset(0, 14 * (1 - up) + 3),
+            head,
+            _line(2.4, _tone(color, 0, .4)),
+          );
+          break;
+        }
+        final q = (t - .26) / .74;
+        for (var i = 0; i < 12; i++) {
+          final j = burst.jitter(i);
+          final ray = Offset.fromDirection(i * math.pi / 6 + .35 * j);
+          final far = (30 + 20 * j) * _ease(q);
+          final drop = Offset(0, 12 * q * q);
+          canvas.drawLine(
+            apex + ray * far * _mix(.25, .8, q) + drop,
+            apex + ray * far + drop,
+            _line(
+              _mix(2.8, 1, q),
+              _fade(
+                _tone(color, const [0.0, 0.0, 42.0][i % 3], const [0.0, .5, .1][i % 3]),
+                1 - q * q,
+              ),
+            ),
+          );
+        }
+      case _PressOverlay.snow:
+        for (var i = 0; i < 8; i++) {
+          final j = burst.jitter(i);
+          // Flakes start one after the other, left and right in turn.
+          final p = (t - .05 * (3 * i % 8)) / .65;
+          if (p <= 0 || p >= 1) continue;
+          final size = 5 + 7 * burst.jitter(3 * i + 4);
+          _stamp(
+            canvas,
+            _snowflake,
+            stroke.origin +
+                Offset(
+                  (i / 7 - .5) * 104 + 12 * (j - .5) + 5 * math.sin(2 * math.pi * (p + j)),
+                  -34 + 26 * burst.jitter(2 * i + 5) + (40 + 26 * j) * p,
+                ),
+            size,
+            size,
+            j * math.pi + 1.2 * p,
+            _line(
+              1.5 / size,
+              _fade(color, p < .2 ? p / .2 : math.min(1, (1 - p) / .4)),
+            ),
+          );
+        }
+      case _PressOverlay.petals:
+        for (var i = 0; i < 8; i++) {
+          final j = burst.jitter(i);
+          final size = 10 + 5 * burst.jitter(3 * i + 4);
+          final flip = math.cos(2 * math.pi * (1.1 * t + j));
+          _stamp(
+            canvas,
+            _petal,
+            stroke.origin +
+                Offset.fromDirection(
+                  i * math.pi / 4 + .6 * j,
+                  (20 + 22 * j) * _ease(math.min(1, 2.2 * t)),
+                ) +
+                Offset(26 * t, 46 * t * t + 4 * math.sin(2 * math.pi * (t + j))),
+            size * (flip.abs() < .3 ? .3 : flip),
+            size,
+            j * 2 * math.pi + 2.6 * t,
+            _paint
+              ..color = _fade(
+                _tone(color, 0, const [0.0, .35, .15][i % 3]),
+                t < .6 ? 1 : (1 - t) / .4,
+              ),
+          );
+        }
+      case _PressOverlay.hearts:
+        for (var i = 0; i < 6; i++) {
+          final p = _progress(age - 40 * i, burst.duration - 200);
+          if (p <= 0 || p >= 1) continue;
+          final j = burst.jitter(i);
+          final size =
+              (11 + 8 * burst.jitter(3 * i + 4)) *
+              _back(math.min(1, p / .3)).clamp(0, 1.3);
+          _stamp(
+            canvas,
+            _heart,
+            stroke.origin +
+                Offset(
+                  (i / 5 - .5) * 70 + 5 * math.sin(2 * math.pi * (p + j)),
+                  -6 - (34 + 30 * j) * _ease(p),
+                ),
+            size,
+            size,
+            (j - .5) * .8,
+            _paint
+              ..color = _fade(
+                _tone(color, 0, const [0.0, .3][i % 2]),
+                p < .55 ? 1 : (1 - p) / .45,
+              ),
+          );
+        }
+      case _PressOverlay.coins:
+        for (var i = 0; i < 5; i++) {
+          final j = burst.jitter(i);
+          final size = 17 + 5 * burst.jitter(3 * i + 4);
+          final arc = (t - .4) / .4;
+          final flip = math.cos(2 * math.pi * (1.6 * t + j));
+          _stamp(
+            canvas,
+            _coin,
+            stroke.origin +
+                Offset(
+                  ((i / 4 - .5) * 128 + 14 * (j - .5)) * _ease(math.min(1, 1.3 * t)),
+                  -(30 + 30 * j) * (1 - arc * arc),
+                ),
+            size * (flip.abs() < .18 ? .18 : flip.abs()),
+            size,
+            (j - .5) * .7,
+            _paint
+              ..color = _fade(
+                _tone(color, 0, flip > 0 ? .25 : 0),
+                t < .65 ? 1 : (1 - t) / .35,
+              ),
+          );
+        }
+      case _PressOverlay.lanterns:
+        for (var i = 0; i < 3; i++) {
+          final j = burst.jitter(i);
+          final size = 19 + 7 * burst.jitter(3 * i + 4);
+          final alpha = t < .15 ? t / .15 : (t < .6 ? 1.0 : (1 - t) / .4);
+          final at =
+              stroke.origin +
+              Offset(
+                (i / 2 - .5) * 78 + 3 * math.sin(2 * math.pi * (t + j)),
+                -4 - (30 + 32 * j) * _ease(t),
+              );
+          final sway = .12 * math.sin(2 * math.pi * (t + j));
+          for (final radius in const [1.15, .8]) {
+            canvas.drawCircle(
+              at,
+              size * radius,
+              _paint..color = _fade(_tone(color, 25, .2), .12 * alpha),
+            );
+          }
+          _stamp(canvas, _lantern, at, size, size, sway,
+              _paint..color = _fade(color, alpha));
+          canvas.drawOval(
+            Rect.fromCenter(
+              center: at - Offset(0, size * .04),
+              width: size * .42,
+              height: size * .5,
+            ),
+            _paint..color = _fade(_tone(color, 30, .6), .75 * alpha),
+          );
+        }
+      case _PressOverlay.bolt:
+        final step = age ~/ 55;
+        final flicker = const [1.0, .45, .95, .3, .7, .4, .2][math.min(step, 6)];
+        for (var i = 0; i < 4; i++) {
+          final heading = i * math.pi / 2 + 1.1 * burst.jitter(i + step);
+          final ray = Offset.fromDirection(heading);
+          final side = Offset(-ray.dy, ray.dx);
+          final reach = 34 + 26 * burst.jitter(2 * i + step + 1);
+          final path = Path()
+            ..moveTo(stroke.origin.dx, stroke.origin.dy);
+          for (var k = 1; k <= 5; k++) {
+            final p =
+                stroke.origin +
+                ray * reach * (k / 5) +
+                side *
+                    (k == 5 ? 0 : (k.isOdd ? 1 : -1) * (3 + 6 * burst.jitter(i + k + step)));
+            path.lineTo(p.dx, p.dy);
+          }
+          canvas.drawPath(path, _line(6, _fade(color, .32 * flicker)));
+          canvas.drawPath(path, _line(2, _fade(_tone(color, 0, .65), flicker)));
+        }
+      case _PressOverlay.pixels:
+        for (var i = 0; i < 12; i++) {
+          final j = burst.jitter(i);
+          final at =
+              stroke.origin +
+              Offset.fromDirection(
+                i * math.pi / 6 + .5 * j,
+                (28 + 26 * j) * _ease(t),
+              ) +
+              Offset(0, 16 * t * t);
+          final size = j > .5 ? 8.0 : 5.0;
+          canvas.drawRect(
+            Rect.fromLTWH(
+              (at.dx / 4).round() * 4 - size / 2,
+              (at.dy / 4).round() * 4 - size / 2,
+              size,
+              size,
+            ),
+            _paint
+              ..color = _fade(
+                _tone(color, const [0.0, 60.0, 180.0, -60.0][i % 4]),
+                1 - (4 * t).floor() / 4,
+              ),
+          );
+        }
     }
+  }
+
+  Paint _line(double width, Color color) => _paint
+    ..style = PaintingStyle.stroke
+    ..strokeCap = StrokeCap.round
+    ..strokeJoin = StrokeJoin.round
+    ..strokeWidth = width
+    ..color = color;
+
+  void _stamp(
+    Canvas canvas,
+    Path shape,
+    Offset at,
+    double width,
+    double height,
+    double turn,
+    Paint paint,
+  ) {
+    canvas.save();
+    canvas.translate(at.dx, at.dy);
+    canvas.rotate(turn);
+    canvas.scale(width, height);
+    canvas.drawPath(shape, paint);
+    canvas.restore();
   }
 
   void _text(

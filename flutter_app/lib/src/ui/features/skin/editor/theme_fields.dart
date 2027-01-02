@@ -262,6 +262,8 @@ final mobileThemeCategories = [
       'outline': '描边',
       'labelPop': '字符弹出',
       'colorCycle': '变色',
+      'shine': '扫光',
+      'swing': '摇摆',
     }),
     ThemeField.choice('叠加特效', '$_key.pressOverlay', {
       'none': '无',
@@ -273,6 +275,14 @@ final mobileThemeCategories = [
       'wave': '波纹',
       'ink': '墨迹',
       'charFly': '飞字',
+      'firework': '烟花',
+      'snow': '雪花',
+      'petals': '花瓣',
+      'hearts': '爱心',
+      'coins': '铜钱',
+      'lanterns': '灯笼',
+      'bolt': '电光',
+      'pixels': '像素',
     }),
     ThemeField.choice('邻键特效', '$_key.pressNeighbors', {
       'none': '无',
@@ -280,6 +290,8 @@ final mobileThemeCategories = [
       'shrink': '收缩',
       'domino': '多米诺',
       'shake': '晃动',
+      'lightWave': '光浪',
+      'rainbowWave': '彩虹浪',
     }),
     ThemeField.color('特效色', '$_key.pressEffectColor'),
     ThemeField.number(

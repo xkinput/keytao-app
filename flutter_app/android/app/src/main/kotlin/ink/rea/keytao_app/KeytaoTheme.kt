@@ -22,7 +22,7 @@ import kotlin.math.roundToInt
 import org.json.JSONObject
 
 data class KeytaoColor(val red: Int, val green: Int, val blue: Int, val alpha: Int = 255) {
-    fun toArgb(): Int = Color.argb(alpha, red, green, blue)
+    fun toArgb(): Int = (alpha shl 24) or (red shl 16) or (green shl 8) or blue
     fun toHex(): String = "#%02X%02X%02X".format(red, green, blue)
 
     companion object {
@@ -120,15 +120,109 @@ private fun JSONObject.clampedFloat(field: String, min: Double, max: Double): Fl
 
 private val pressMotionFields = setOf("pressEffect", "pressOverlay", "pressNeighbors", "pressDuration")
 
-private fun JSONObject.hasPressMotionFields(): Boolean = pressMotionFields.any { has(it) }
+internal fun parsePressOverlayName(value: String): String = when (value) {
+    "ring", "sparkle", "confetti", "stars", "bubble", "wave", "ink", "charFly",
+    "firework", "snow", "petals", "hearts", "coins", "lanterns", "bolt", "pixels",
+    -> value
+    else -> "none"
+}
 
-private fun JSONObject.hasPressFx(): Boolean {
+internal fun parsePressNeighborsName(value: String): String = when (value) {
+    "avoid", "shrink", "domino", "shake", "lightWave", "rainbowWave" -> value
+    else -> "none"
+}
+
+internal data class KeytaoPressFxConfig(
+    val pressEffect: KeytaoPressBody = KeytaoPressBody.SINK,
+    val pressOverlay: String = "none",
+    val pressNeighbors: String = "none",
+    val pressDuration: Float = 80f,
+    val pressEffectColor: KeytaoColor? = null,
+    val hasPressFx: Boolean = false,
+)
+
+internal fun JSONObject.hasPressMotionFields(): Boolean = pressMotionFields.any { has(it) }
+
+internal fun JSONObject.hasPressFx(): Boolean {
     if (optJSONObject("key")?.hasPressMotionFields() == true) return true
     for (name in listOf("keyTypes", "keyClasses")) {
         val styles = optJSONObject(name) ?: continue
         if (styles.keys().asSequence().any { styles.optJSONObject(it)?.hasPressMotionFields() == true }) return true
     }
     return false
+}
+
+internal fun parseKeyPressFxConfig(json: JSONObject, hasPressFx: Boolean): KeytaoPressFxConfig = KeytaoPressFxConfig(
+    pressEffect = if (hasPressFx) KeytaoPressBody.parse(json.optString("pressEffect")) else KeytaoPressBody.SINK,
+    pressOverlay = if (hasPressFx) parsePressOverlayName(json.optString("pressOverlay")) else "none",
+    pressNeighbors = if (hasPressFx) parsePressNeighborsName(json.optString("pressNeighbors")) else "none",
+    pressDuration = if (hasPressFx) json.optDouble("pressDuration", 80.0).let {
+        if (it.isNaN()) 80f else it.coerceIn(0.0, 200.0).toFloat()
+    } else 80f,
+    pressEffectColor = if (hasPressFx) json.optJSONObject("pressEffectColor")?.let {
+        runCatching { it.toKeytaoColor() }.getOrNull()
+    } else null,
+    hasPressFx = hasPressFx,
+)
+
+internal fun mergeKeyStyleJson(
+    keyboard: JSONObject,
+    type: String,
+    accent: Boolean,
+    selected: Boolean,
+    shiftOn: Boolean,
+    function: Boolean,
+    hasPressFx: Boolean,
+    rowStyle: JSONObject? = null,
+    idStyle: JSONObject? = null,
+): JSONObject {
+    val style = JSONObject(keyboard.getJSONObject("key").toString())
+    fun overlay(source: JSONObject, colorsOnly: Boolean = false) {
+        source.keys().forEach { field ->
+            if (!colorsOnly ||
+                (source.opt(field) is JSONObject && (!hasPressFx || field !in pressMotionFields)) ||
+                field == "backgroundGradient" || field == "backgroundGradientAngle"
+            ) {
+                style.put(field, if (hasPressFx) source.opt(field) else source.get(field))
+            }
+        }
+    }
+    val types = keyboard.getJSONObject("keyTypes")
+    val classes = keyboard.getJSONObject("keyClasses")
+    val states = keyboard.getJSONObject("keyStates")
+    overlay(types.getJSONObject(if (function) "function" else "character"))
+    rowStyle?.let { overlay(it, colorsOnly = true) }
+    if (type in setOf("space", "enter", "backspace", "shift")) overlay(types.getJSONObject(type))
+    if (accent) overlay(classes.getJSONObject("accent"))
+    idStyle?.let { overlay(it, colorsOnly = true) }
+    if (selected) {
+        val state = states.getJSONObject("selected")
+        overlay(state, colorsOnly = true)
+        if (function || accent) style.put("background", state.getJSONObject("softBackground"))
+    }
+    if (shiftOn && type == "shift") overlay(states.getJSONObject("shiftOn"), colorsOnly = true)
+    return style
+}
+
+internal fun resolveKeyPressFxFromKeyboardJson(
+    keyboard: JSONObject,
+    type: String = "character",
+    accent: Boolean = false,
+    selected: Boolean = false,
+    shiftOn: Boolean = false,
+    row: Int? = null,
+    id: String? = null,
+    functionFallback: Boolean = false,
+    functionCommands: Set<String> = setOf("mode", "keyboardMode", "space", "enter", "backspace"),
+): KeytaoPressFxConfig {
+    val hasPressFx = keyboard.hasPressFx()
+    val function = functionFallback || type in functionCommands
+    val rowStyle = if (
+        row != null && id != null && id.length == 1 && (id[0] in 'a'..'z' || id[0] in '0'..'9') && !function
+    ) keyboard.optJSONObject("keyRows")?.optJSONObject(row.toString()) else null
+    val idStyle = if (id != null) keyboard.optJSONObject("keyIds")?.optJSONObject(id) else null
+    val merged = mergeKeyStyleJson(keyboard, type, accent, selected, shiftOn, function, hasPressFx, rowStyle, idStyle)
+    return parseKeyPressFxConfig(merged, hasPressFx && merged.hasPressMotionFields())
 }
 
 /** A gradient beside a solid color, with the angles of CSS: 180 runs down, 90 to the right. */
@@ -242,14 +336,8 @@ data class KeytaoKeyStyle(
         swipeHintVisible = json.getBoolean("swipeHintVisible"),
         typeface = themeTypeface(json.getString("fontWeight"), family),
         pressEffect = if (hasPressFx) KeytaoPressBody.parse(json.optString("pressEffect")) else KeytaoPressBody.SINK,
-        pressOverlay = if (hasPressFx) when (val value = json.optString("pressOverlay")) {
-            "ring", "sparkle", "confetti", "stars", "bubble", "wave", "ink", "charFly" -> value
-            else -> "none"
-        } else "none",
-        pressNeighbors = if (hasPressFx) when (val value = json.optString("pressNeighbors")) {
-            "avoid", "shrink", "domino", "shake" -> value
-            else -> "none"
-        } else "none",
+        pressOverlay = if (hasPressFx) parsePressOverlayName(json.optString("pressOverlay")) else "none",
+        pressNeighbors = if (hasPressFx) parsePressNeighborsName(json.optString("pressNeighbors")) else "none",
         pressDuration = if (hasPressFx) json.optDouble("pressDuration", 80.0).let {
             if (it.isNaN()) 80f else it.coerceIn(0.0, 200.0).toFloat()
         } else 80f,
@@ -461,31 +549,7 @@ class KeytaoImeTheme private constructor(
             lookup.copy()
         }
         return keyStyleCache.getOrPut(cacheKey) {
-            val style = JSONObject(keyboard.getJSONObject("key").toString())
-            fun overlay(source: JSONObject, colorsOnly: Boolean = false) {
-                source.keys().forEach { field ->
-                    if (!colorsOnly ||
-                        (source.opt(field) is JSONObject && (!hasPressFx || field !in pressMotionFields)) ||
-                        field == "backgroundGradient" || field == "backgroundGradientAngle"
-                    ) {
-                        style.put(field, if (hasPressFx) source.opt(field) else source.get(field))
-                    }
-                }
-            }
-            val types = keyboard.getJSONObject("keyTypes")
-            val classes = keyboard.getJSONObject("keyClasses")
-            val states = keyboard.getJSONObject("keyStates")
-            overlay(types.getJSONObject(if (function) "function" else "character"))
-            rowStyle?.let { overlay(it, colorsOnly = true) }
-            if (type in setOf("space", "enter", "backspace", "shift")) overlay(types.getJSONObject(type))
-            if (accent) overlay(classes.getJSONObject("accent"))
-            idStyle?.let { overlay(it, colorsOnly = true) }
-            if (selected) {
-                val state = states.getJSONObject("selected")
-                overlay(state, colorsOnly = true)
-                if (function || accent) style.put("background", state.getJSONObject("softBackground"))
-            }
-            if (shiftOn && type == "shift") overlay(states.getJSONObject("shiftOn"), colorsOnly = true)
+            val style = mergeKeyStyleJson(keyboard, type, accent, selected, shiftOn, function, hasPressFx, rowStyle, idStyle)
             val parsed = KeytaoKeyStyle(style, fontFamily, hasPressFx && style.hasPressMotionFields())
             val stops = parsed.backgroundGradient
             val resolved = if (stops == null) parsed else parsed.copy(

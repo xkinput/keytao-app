@@ -1183,15 +1183,15 @@ mod tests {
         for (field, accepted, cross_list) in [
             (
                 "pressEffect",
-                "none sink scale bounce jelly lift glow flash ripple outline labelPop colorCycle",
+                "none sink scale bounce jelly lift glow flash ripple outline labelPop colorCycle shine swing",
                 "confetti",
             ),
             (
                 "pressOverlay",
-                "none ring sparkle confetti stars bubble wave ink charFly",
+                "none ring sparkle confetti stars bubble wave ink charFly firework snow petals hearts coins lanterns bolt pixels",
                 "sink",
             ),
-            ("pressNeighbors", "none avoid shrink domino shake", "ring"),
+            ("pressNeighbors", "none avoid shrink domino shake lightWave rainbowWave", "ring"),
         ] {
             for value in accepted.split_whitespace() {
                 let source = press_fx_source(json!({"key": {field: value}}));

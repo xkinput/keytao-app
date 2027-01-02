@@ -20,9 +20,33 @@ final class KeyTaoIOSPressFxLayer {
         let bytes: Int
     }
 
+    private struct CanvasBurst {
+        let id: Int
+        let overlay: KeyTaoIOSPressFx.Overlay
+        let origin: CGPoint
+        let color: KeyTaoIOSPressFx.Color
+        let seed: Int
+        let started: TimeInterval
+        let duration: TimeInterval
+
+        var expiry: TimeInterval { started + duration }
+    }
+
+    private final class CanvasLayer: CALayer {
+        weak var owner: KeyTaoIOSPressFxLayer?
+
+        override func draw(in ctx: CGContext) {
+            owner?.drawCanvasEffects(in: ctx)
+        }
+    }
+
     private weak var parent: CALayer?
     private var fxHost: CALayer?
     private var snapHost: CALayer?
+    private var canvasLayer: CanvasLayer?
+    private var canvasBursts: [CanvasBurst] = []
+    private var lightWaves = KeyTaoIOSLightWaves()
+    private var canvasTime: TimeInterval = 0
     private var bursts = KeyTaoIOSOverlayBursts()
     private var slots = KeyTaoIOSOverlayLayerSlots()
     private var layers: [CALayer] = []
@@ -41,6 +65,13 @@ final class KeyTaoIOSPressFxLayer {
 
     var hasPendingSnapshots: Bool { !pendingSnapshots.isEmpty }
     var hasSnapshotSession: Bool { !snapshotTargets.isEmpty }
+    var hasLightWaves: Bool { !lightWaves.isEmpty }
+    var hasActiveCanvasEffects: Bool { !canvasBursts.isEmpty || !lightWaves.isEmpty }
+    var isCanvasLayerHiddenForTesting: Bool { canvasLayer?.isHidden ?? true }
+    var hasCanvasBackingForTesting: Bool { canvasLayer?.contents != nil }
+    var overlayHostMasksToBoundsForTesting: Bool { fxHost?.masksToBounds ?? false }
+    var activeCanvasBurstCountForTesting: Int { canvasBursts.count }
+    var activeLightWaveCountForTesting: Int { lightWaves.count }
 
     private static let frameRate = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
     private static let linear = CAMediaTimingFunction(name: .linear)
@@ -60,6 +91,73 @@ final class KeyTaoIOSPressFxLayer {
                                 CGPoint(x: 0.12, y: 0.12), CGPoint(x: 0, y: 0.5), CGPoint(x: -0.12, y: 0.12),
                                 CGPoint(x: -0.5, y: 0), CGPoint(x: -0.12, y: -0.12)])
         path.closeSubpath()
+        return path
+    }()
+    static let snowflakePath: CGPath = {
+        let path = CGMutablePath()
+        for i in 0..<6 {
+            let a = CGFloat(i) * .pi / 3
+            let ca = cos(a)
+            let sa = sin(a)
+            func at(_ r: CGFloat, _ side: CGFloat) -> CGPoint {
+                CGPoint(x: ca * r - sa * side, y: sa * r + ca * side)
+            }
+            path.move(to: .zero)
+            path.addLine(to: at(1, 0))
+            for side: CGFloat in [-1, 1] {
+                path.move(to: at(0.5, 0))
+                path.addLine(to: at(0.76, 0.26 * side))
+            }
+        }
+        return path
+    }()
+    static let petalPath: CGPath = {
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: 0, y: 0.5))
+        path.addCurve(to: CGPoint(x: -0.14, y: -0.5),
+                      control1: CGPoint(x: -0.62, y: 0.15),
+                      control2: CGPoint(x: -0.5, y: -0.45))
+        path.addLine(to: CGPoint(x: 0, y: -0.36))
+        path.addLine(to: CGPoint(x: 0.14, y: -0.5))
+        path.addCurve(to: CGPoint(x: 0, y: 0.5),
+                      control1: CGPoint(x: 0.5, y: -0.45),
+                      control2: CGPoint(x: 0.62, y: 0.15))
+        path.closeSubpath()
+        return path
+    }()
+    static let heartPath: CGPath = {
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: 0, y: 0.46))
+        path.addCurve(to: CGPoint(x: -0.2, y: -0.46),
+                      control1: CGPoint(x: -0.75, y: -0.06),
+                      control2: CGPoint(x: -0.48, y: -0.56))
+        path.addCurve(to: CGPoint(x: 0, y: -0.22),
+                      control1: CGPoint(x: -0.08, y: -0.42),
+                      control2: CGPoint(x: 0, y: -0.3))
+        path.addCurve(to: CGPoint(x: 0.2, y: -0.46),
+                      control1: CGPoint(x: 0, y: -0.3),
+                      control2: CGPoint(x: 0.08, y: -0.42))
+        path.addCurve(to: CGPoint(x: 0, y: 0.46),
+                      control1: CGPoint(x: 0.48, y: -0.56),
+                      control2: CGPoint(x: 0.75, y: -0.06))
+        path.closeSubpath()
+        return path
+    }()
+    // An old coin: rim, gap, face and the square hole (drawn even-odd).
+    static let coinPath: CGPath = {
+        let path = CGMutablePath()
+        path.addEllipse(in: CGRect(x: -0.5, y: -0.5, width: 1, height: 1))
+        path.addEllipse(in: CGRect(x: -0.41, y: -0.41, width: 0.82, height: 0.82))
+        path.addEllipse(in: CGRect(x: -0.36, y: -0.36, width: 0.72, height: 0.72))
+        path.addRect(CGRect(x: -0.13, y: -0.13, width: 0.26, height: 0.26))
+        return path
+    }()
+    static let lanternPath: CGPath = {
+        let path = CGMutablePath()
+        path.addRect(CGRect(x: -0.2, y: -0.5, width: 0.4, height: 0.12))
+        path.addEllipse(in: CGRect(x: -0.5, y: -0.4, width: 1, height: 0.72))
+        path.addRect(CGRect(x: -0.2, y: 0.3, width: 0.4, height: 0.12))
+        path.addRect(CGRect(x: -0.04, y: 0.42, width: 0.08, height: 0.3))
         return path
     }()
 
@@ -82,6 +180,7 @@ final class KeyTaoIOSPressFxLayer {
 
     func clear() {
         clearNeighbors()
+        clearCanvasEffects()
         bursts.clear()
         slots = KeyTaoIOSOverlayLayerSlots()
         CATransaction.begin()
@@ -92,6 +191,172 @@ final class KeyTaoIOSPressFxLayer {
         }
         layers.removeAll()
         CATransaction.commit()
+    }
+
+    func clearCanvasEffects() {
+        canvasBursts.removeAll(keepingCapacity: true)
+        lightWaves.clear()
+        hideCanvasLayer()
+    }
+
+    func clearLightWaves() {
+        lightWaves.clear()
+        if canvasBursts.isEmpty { hideCanvasLayer() }
+    }
+
+    @discardableResult
+    func startLightWave(
+        _ fx: KeyTaoIOSPressFx, origin: CGPoint, keyboardBounds: CGRect,
+        keys: [KeyTaoIOSLightWaves.KeyCap], seed: Int, contentsScale: CGFloat = 1,
+        now: TimeInterval = CACurrentMediaTime()
+    ) -> Bool {
+        guard !UIAccessibility.isReduceMotionEnabled, let parent,
+              lightWaves.start(fx, origin: origin, keyboardBounds: keyboardBounds, keys: keys, seed: seed, now: now) != nil
+        else { return false }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let host = overlayHost(in: parent)
+        let canvas = ensureCanvasLayer(in: host, contentsScale: contentsScale)
+        canvas.isHidden = false
+        canvasTime = now
+        canvas.setNeedsDisplay()
+        CATransaction.commit()
+        return true
+    }
+
+    func stepCanvasEffects(now: TimeInterval) -> Bool {
+        canvasBursts.removeAll { $0.expiry <= now }
+        lightWaves.prune(now: now)
+        bursts.prune(now: now)
+        guard hasActiveCanvasEffects else {
+            hideCanvasLayer()
+            return false
+        }
+        canvasTime = now
+        if let parent, let host = fxHost, host.frame != parent.bounds {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            host.frame = parent.bounds
+            canvasLayer?.frame = host.bounds
+            CATransaction.commit()
+        }
+        canvasLayer?.isHidden = false
+        canvasLayer?.setNeedsDisplay()
+        return true
+    }
+
+    func drawCanvasEffects(in ctx: CGContext, at overrideTime: TimeInterval? = nil) {
+        let now = overrideTime ?? canvasTime
+        for wave in lightWaves.active {
+            KeyTaoIOSLightWaves.forEachLitKey(in: wave, at: now) { lit in
+                let corner = max(0, min(lit.cornerRadius, min(lit.rect.width, lit.rect.height) / 2))
+                let fillPath = CGPath(roundedRect: lit.rect, cornerWidth: corner, cornerHeight: corner, transform: nil)
+                Self.setFill(ctx, lit.fill)
+                ctx.addPath(fillPath)
+                ctx.fillPath()
+                let insetRect = lit.rect.insetBy(dx: 0.75, dy: 0.75)
+                if insetRect.width > 0, insetRect.height > 0 {
+                    let edgeCorner = max(0, min(lit.cornerRadius - 0.75, min(insetRect.width, insetRect.height) / 2))
+                    let edgePath = CGPath(roundedRect: insetRect, cornerWidth: edgeCorner, cornerHeight: edgeCorner, transform: nil)
+                    ctx.setStrokeColor(red: lit.stroke.red, green: lit.stroke.green, blue: lit.stroke.blue, alpha: lit.stroke.alpha)
+                    ctx.setLineWidth(1.5)
+                    ctx.addPath(edgePath)
+                    ctx.strokePath()
+                }
+            }
+        }
+        for burst in canvasBursts {
+            let ageSec = now - burst.started
+            guard ageSec >= 0, ageSec < burst.duration else { continue }
+            let ageMs = CGFloat(ageSec * 1_000)
+            let durationMs = CGFloat(burst.duration * 1_000)
+            switch burst.overlay {
+            case .firework:
+                KeyTaoIOSCanvasOverlaySampler.forEachFireworkLine(
+                    origin: burst.origin, color: burst.color, seed: burst.seed, ageMs: ageMs, durationMs: durationMs
+                ) { line in
+                    Self.setStroke(ctx, line.color, width: line.width)
+                    ctx.move(to: line.start)
+                    ctx.addLine(to: line.end)
+                    ctx.strokePath()
+                }
+            case .snow:
+                KeyTaoIOSCanvasOverlaySampler.forEachSnowFlake(
+                    origin: burst.origin, color: burst.color, seed: burst.seed, ageMs: ageMs, durationMs: durationMs
+                ) { flake in
+                    Self.setStroke(ctx, flake.color, width: flake.lineWidth)
+                    Self.stamp(ctx, path: Self.snowflakePath, at: flake.position,
+                               scaleX: flake.size, scaleY: flake.size, rotation: flake.rotation, fill: false)
+                }
+            case .petals:
+                KeyTaoIOSCanvasOverlaySampler.forEachPetal(
+                    origin: burst.origin, color: burst.color, seed: burst.seed, ageMs: ageMs, durationMs: durationMs
+                ) { petal in
+                    Self.setFill(ctx, petal.color)
+                    Self.stamp(ctx, path: Self.petalPath, at: petal.position,
+                               scaleX: petal.scaleX, scaleY: petal.scaleY, rotation: petal.rotation, fill: true)
+                }
+            case .hearts:
+                KeyTaoIOSCanvasOverlaySampler.forEachHeart(
+                    origin: burst.origin, color: burst.color, seed: burst.seed, ageMs: ageMs, durationMs: durationMs
+                ) { heart in
+                    Self.setFill(ctx, heart.color)
+                    Self.stamp(ctx, path: Self.heartPath, at: heart.position,
+                               scaleX: heart.size, scaleY: heart.size, rotation: heart.rotation, fill: true)
+                }
+            case .coins:
+                KeyTaoIOSCanvasOverlaySampler.forEachCoin(
+                    origin: burst.origin, color: burst.color, seed: burst.seed, ageMs: ageMs, durationMs: durationMs
+                ) { coin in
+                    Self.setFill(ctx, coin.color)
+                    Self.stamp(ctx, path: Self.coinPath, at: coin.position,
+                               scaleX: coin.scaleX, scaleY: coin.scaleY, rotation: coin.rotation,
+                               fill: true, evenOdd: true)
+                }
+            case .lanterns:
+                KeyTaoIOSCanvasOverlaySampler.forEachLantern(
+                    origin: burst.origin, color: burst.color, seed: burst.seed, ageMs: ageMs, durationMs: durationMs
+                ) { lantern in
+                    Self.setFill(ctx, lantern.haloColor)
+                    for radiusFactor: CGFloat in [1.15, 0.8] {
+                        let r = lantern.size * radiusFactor
+                        ctx.fillEllipse(in: CGRect(x: lantern.position.x - r, y: lantern.position.y - r,
+                                                   width: 2 * r, height: 2 * r))
+                    }
+                    Self.setFill(ctx, lantern.bodyColor)
+                    Self.stamp(ctx, path: Self.lanternPath, at: lantern.position,
+                               scaleX: lantern.size, scaleY: lantern.size, rotation: lantern.sway, fill: true)
+                    Self.setFill(ctx, lantern.coreColor)
+                    ctx.fillEllipse(in: lantern.coreRect)
+                }
+            case .bolt:
+                KeyTaoIOSCanvasOverlaySampler.forEachBoltStroke(
+                    origin: burst.origin, color: burst.color, seed: burst.seed, ageMs: ageMs
+                ) { bolt in
+                    guard let first = bolt.points.first else { return }
+                    let path = CGMutablePath()
+                    path.move(to: first)
+                    for point in bolt.points.dropFirst() {
+                        path.addLine(to: point)
+                    }
+                    Self.setStroke(ctx, bolt.outerColor, width: bolt.outerWidth)
+                    ctx.addPath(path)
+                    ctx.strokePath()
+                    Self.setStroke(ctx, bolt.innerColor, width: bolt.innerWidth)
+                    ctx.addPath(path)
+                    ctx.strokePath()
+                }
+            case .pixels:
+                KeyTaoIOSCanvasOverlaySampler.forEachPixel(
+                    origin: burst.origin, color: burst.color, seed: burst.seed, ageMs: ageMs, durationMs: durationMs
+                ) { pixel in
+                    Self.setFill(ctx, pixel.color)
+                    ctx.fill(pixel.rect)
+                }
+            default:
+                break
+            }
+        }
     }
 
     func startNeighbors(
@@ -218,6 +483,7 @@ final class KeyTaoIOSPressFxLayer {
     func memoryWarning() {
         snapshotMemoryWarning = true
         clearSnapshotSession()
+        clearCanvasEffects()
     }
 
     private static let snapshotLayerLimit = 80
@@ -371,14 +637,15 @@ final class KeyTaoIOSPressFxLayer {
         layer.add(animation, forKey: "keytao.fx.neighbors")
     }
 
+    @discardableResult
     func spawn(
         _ fx: KeyTaoIOSPressFx, rect: CGRect, origin: CGPoint, radius: CGFloat = 0, seed: Int = 0,
         glyph: String? = nil, font: UIFont? = nil, target: CGPoint? = nil, contentsScale: CGFloat = 1,
         now: TimeInterval = CACurrentMediaTime()
-    ) {
-        guard !UIAccessibility.isReduceMotionEnabled, let rgba = fx.color, let parent else { return }
+    ) -> Bool {
+        guard !UIAccessibility.isReduceMotionEnabled, let rgba = fx.color, let parent else { return false }
         let color = UIColor(red: rgba.red, green: rgba.green, blue: rgba.blue, alpha: rgba.alpha).cgColor
-        guard let insertion = bursts.insert(fx, now: now) else { return }
+        guard let insertion = bursts.insert(fx, now: now) else { return false }
         let burst = insertion.burst
         let center = CGPoint(x: rect.midX, y: rect.midY)
         let duration = burst.duration
@@ -387,11 +654,32 @@ final class KeyTaoIOSPressFxLayer {
         defer { CATransaction.commit() }
         let fxHost = overlayHost(in: parent)
         if let evicted = insertion.evicted {
-            slots.release(burstID: evicted.id) { index in layers[index].removeAllAnimations() }
-            if evicted.overlay == .wave && burst.overlay != .wave && timelines.wave != nil {
-                timelines.clearWave()
-                updateSnapshotTargets(now: now)
+            if evicted.overlay.isCanvasDrawn {
+                canvasBursts.removeAll { $0.id == evicted.id }
+            } else {
+                slots.release(burstID: evicted.id) { index in layers[index].removeAllAnimations() }
+                if evicted.overlay == .wave && burst.overlay != .wave && timelines.wave != nil {
+                    timelines.clearWave()
+                    updateSnapshotTargets(now: now)
+                }
             }
+        }
+        if burst.overlay.isCanvasDrawn {
+            canvasBursts.removeAll { $0.expiry <= now }
+            canvasBursts.append(CanvasBurst(
+                id: burst.id,
+                overlay: burst.overlay,
+                origin: origin,
+                color: rgba,
+                seed: seed,
+                started: now,
+                duration: duration
+            ))
+            let canvas = ensureCanvasLayer(in: fxHost, contentsScale: contentsScale)
+            canvas.isHidden = false
+            canvasTime = now
+            canvas.setNeedsDisplay()
+            return true
         }
 
         func layer(_ kind: KeyTaoIOSOverlayLayerSlots.Kind, index: Int = 0,
@@ -406,7 +694,7 @@ final class KeyTaoIOSPressFxLayer {
         case .none:
             break
         case .ring:
-            guard let layer = layer(.plain) else { return }
+            guard let layer = layer(.plain) else { return false }
             let corner = min(radius, min(rect.width, rect.height) / 2)
             Self.ring(layer, center: center, size: rect.size, endSize: CGSize(width: 1.7 * rect.width, height: 1.7 * rect.height),
                       corner: corner, endCorner: 1.7 * corner, color: color, stroke: 2, alpha: 0.9, at: now, duration: duration)
@@ -460,7 +748,7 @@ final class KeyTaoIOSPressFxLayer {
                                  Self.basic("transform.rotation.z", 0, CGFloat.pi / 2)], at: start, duration: starLife)
             }
         case .wave:
-            guard let layer = layer(.plain) else { return }
+            guard let layer = layer(.plain) else { return false }
             let bounds = fxHost.bounds
             let end = hypot(max(abs(origin.x - bounds.minX), abs(origin.x - bounds.maxX)),
                             max(abs(origin.y - bounds.minY), abs(origin.y - bounds.maxY)))
@@ -482,7 +770,7 @@ final class KeyTaoIOSPressFxLayer {
                 Self.run(layer, [scale, fade(0.35)], at: now, duration: duration)
             }
         case .bubble, .charFly:
-            guard let glyph, let font, let layer = layer(.text) else { return }
+            guard let glyph, let font, let layer = layer(.text) else { return false }
             let end = target ?? CGPoint(x: center.x, y: center.y - 40)
             let scale: CGFloat = burst.overlay == .bubble ? 1.4 : 0.6
             let uiColor = UIColor(cgColor: color)
@@ -516,11 +804,73 @@ final class KeyTaoIOSPressFxLayer {
             layer.transform = CATransform3DMakeScale(scale, scale, 1)
             Self.run(layer, [Self.move(from: center, to: end, timing: target == nil ? Self.linear : Self.easeOut),
                              Self.basic("transform.scale", 1, scale), fade()], at: now, duration: duration)
+        case .firework, .snow, .petals, .hearts, .coins, .lanterns, .bolt, .pixels:
+            break
         }
+        return false
+    }
+
+    private func ensureCanvasLayer(in host: CALayer, contentsScale: CGFloat) -> CanvasLayer {
+        if let canvasLayer {
+            if canvasLayer.frame != host.bounds { canvasLayer.frame = host.bounds }
+            let scale = max(1, contentsScale)
+            if canvasLayer.contentsScale != scale { canvasLayer.contentsScale = scale }
+            return canvasLayer
+        }
+        let canvas = CanvasLayer()
+        canvas.owner = self
+        canvas.frame = host.bounds
+        canvas.contentsScale = max(1, contentsScale)
+        canvas.isOpaque = false
+        canvas.zPosition = 0
+        canvas.isHidden = true
+        host.addSublayer(canvas)
+        canvasLayer = canvas
+        return canvas
+    }
+
+    private func hideCanvasLayer() {
+        guard let canvasLayer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        canvasLayer.isHidden = true
+        canvasLayer.contents = nil
+        CATransaction.commit()
+    }
+
+    private static func setFill(_ ctx: CGContext, _ color: KeyTaoIOSPressFx.Color) {
+        ctx.setFillColor(red: color.red, green: color.green, blue: color.blue, alpha: color.alpha)
+    }
+
+    private static func setStroke(_ ctx: CGContext, _ color: KeyTaoIOSPressFx.Color, width: CGFloat) {
+        ctx.setStrokeColor(red: color.red, green: color.green, blue: color.blue, alpha: color.alpha)
+        ctx.setLineWidth(width)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+    }
+
+    private static func stamp(
+        _ ctx: CGContext, path: CGPath, at point: CGPoint,
+        scaleX: CGFloat, scaleY: CGFloat, rotation: CGFloat, fill: Bool, evenOdd: Bool = false
+    ) {
+        ctx.saveGState()
+        ctx.translateBy(x: point.x, y: point.y)
+        ctx.rotate(by: rotation)
+        ctx.scaleBy(x: scaleX, y: scaleY)
+        ctx.addPath(path)
+        if fill {
+            ctx.fillPath(using: evenOdd ? .evenOdd : .winding)
+        } else {
+            ctx.strokePath()
+        }
+        ctx.restoreGState()
     }
 
     private func overlayHost(in parent: CALayer) -> CALayer {
-        if let fxHost { return fxHost }
+        if let fxHost {
+            if fxHost.frame != parent.bounds { fxHost.frame = parent.bounds }
+            return fxHost
+        }
         let host = CALayer()
         host.frame = parent.bounds
         host.masksToBounds = true

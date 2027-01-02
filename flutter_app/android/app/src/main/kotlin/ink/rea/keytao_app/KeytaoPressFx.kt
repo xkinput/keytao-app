@@ -3,6 +3,7 @@ package ink.rea.keytao_app
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
@@ -20,12 +21,13 @@ import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 enum class KeytaoPressBody {
-    NONE, SINK, SCALE, BOUNCE, JELLY, LIFT, GLOW, FLASH, RIPPLE, OUTLINE, LABEL_POP, COLOR_CYCLE;
+    NONE, SINK, SCALE, BOUNCE, JELLY, LIFT, GLOW, FLASH, RIPPLE, OUTLINE, LABEL_POP, COLOR_CYCLE, SHINE, SWING;
 
     companion object {
         fun parse(value: String): KeytaoPressBody = when (value) {
@@ -40,6 +42,8 @@ enum class KeytaoPressBody {
             "outline" -> OUTLINE
             "labelPop" -> LABEL_POP
             "colorCycle" -> COLOR_CYCLE
+            "shine" -> SHINE
+            "swing" -> SWING
             else -> SINK
         }
     }
@@ -189,11 +193,13 @@ internal class KeytaoPressSlots {
             get() = swapFill || body == KeytaoPressBody.RIPPLE
         val drawOnTop: Boolean
             get() = visible && when (body) {
-                KeytaoPressBody.JELLY, KeytaoPressBody.LABEL_POP -> true
+                KeytaoPressBody.JELLY, KeytaoPressBody.LABEL_POP, KeytaoPressBody.SWING -> true
                 KeytaoPressBody.SINK, KeytaoPressBody.SCALE, KeytaoPressBody.BOUNCE, KeytaoPressBody.LIFT -> amount != 0f
                 KeytaoPressBody.GLOW -> color != null && amount > 0f
                 else -> false
             }
+        val turn: Float
+            get() = if (body == KeytaoPressBody.SWING) pressKeyframes(SWING_DEGREES, run) else 0f
         val sinkAmount: Float
             get() = if (body == KeytaoPressBody.SINK) amount else 0f
         val offsetY: Float
@@ -231,11 +237,14 @@ internal class KeytaoPressSlots {
             KeytaoPressBody.JELLY -> (2f * duration).coerceIn(200f, 400f)
             KeytaoPressBody.FLASH -> pressLifetime(duration, 1.6f)
             KeytaoPressBody.LABEL_POP -> (2f * duration).coerceIn(120f, 400f)
+            KeytaoPressBody.SHINE -> pressLifetime(duration, 2.6f)
+            KeytaoPressBody.SWING -> (3f * duration).coerceIn(240f, 480f)
             else -> 0f
         }
 
         fun releaseDuration(): Float = when (body) {
-            KeytaoPressBody.NONE, KeytaoPressBody.JELLY, KeytaoPressBody.FLASH, KeytaoPressBody.LABEL_POP -> 0f
+            KeytaoPressBody.NONE, KeytaoPressBody.JELLY, KeytaoPressBody.FLASH, KeytaoPressBody.LABEL_POP,
+            KeytaoPressBody.SHINE, KeytaoPressBody.SWING -> 0f
             KeytaoPressBody.COLOR_CYCLE -> (3f * duration).coerceIn(300f, 600f)
             else -> duration
         }
@@ -269,7 +278,9 @@ internal fun hardShadowSinkGeometry(
 
 internal enum class KeytaoPressOverlay(val primitives: Int, val lifetimeMultiplier: Float, val usesGlyph: Boolean = false) {
     RING(1, 1.8f), SPARKLE(8, 2.2f), CONFETTI(12, 2.2f), STARS(5, 2.4f), BUBBLE(1, 3f, true),
-    WAVE(1, 3f), INK(3, 3f), CHAR_FLY(1, 2.5f, true);
+    WAVE(1, 3f), INK(3, 3f), CHAR_FLY(1, 2.5f, true),
+    FIREWORK(12, 0f), SNOW(8, 0f), PETALS(8, 0f), HEARTS(6, 0f),
+    COINS(5, 0f), LANTERNS(12, 0f), BOLT(8, 0f), PIXELS(12, 3f);
 
     companion object {
         fun parse(value: String): KeytaoPressOverlay? = when (value) {
@@ -281,6 +292,14 @@ internal enum class KeytaoPressOverlay(val primitives: Int, val lifetimeMultipli
             "wave" -> WAVE
             "ink" -> INK
             "charFly" -> CHAR_FLY
+            "firework" -> FIREWORK
+            "snow" -> SNOW
+            "petals" -> PETALS
+            "hearts" -> HEARTS
+            "coins" -> COINS
+            "lanterns" -> LANTERNS
+            "bolt" -> BOLT
+            "pixels" -> PIXELS
             else -> null
         }
     }
@@ -312,7 +331,16 @@ internal class KeytaoPressBursts {
         slot.started = now
         slot.duration = duration
         slot.seed = seed
-        val lifetime = pressLifetime(duration, overlay.lifetimeMultiplier)
+        val lifetime = when (overlay) {
+            KeytaoPressOverlay.FIREWORK,
+            KeytaoPressOverlay.SNOW,
+            KeytaoPressOverlay.PETALS,
+            KeytaoPressOverlay.HEARTS,
+            KeytaoPressOverlay.COINS,
+            KeytaoPressOverlay.LANTERNS -> pressFlight(duration)
+            KeytaoPressOverlay.BOLT -> (2f * duration).coerceIn(200f, 360f)
+            else -> pressLifetime(duration, overlay.lifetimeMultiplier)
+        }
         slot.starLife = (lifetime - 160f).coerceAtLeast(120f)
         slot.lifetime = if (overlay == KeytaoPressOverlay.STARS) slot.starLife + 160f else lifetime
         return slot
@@ -367,8 +395,116 @@ internal class KeytaoPressBursts {
         var useIconFont: Boolean = false
         var barHeight = 0f
 
-        fun jitter(index: Int): Float = PRESS_FX_JITTER[(index + seed) % PRESS_FX_JITTER.size]
+        fun jitter(index: Int): Float = pressJitterAt(index, seed)
     }
+}
+
+internal class KeytaoPressLights {
+    private val slots = Array(2) { LightWave() }
+    var count = 0
+        private set
+
+    operator fun get(index: Int): LightWave = slots[index]
+
+    fun acquire(
+        rainbow: Boolean,
+        color: Int,
+        originX: Float,
+        originY: Float,
+        reach: Float,
+        started: Long,
+        pressDuration: Float,
+        seed: Int,
+        capacity: Int,
+    ): LightWave {
+        advance(started)
+        if (count == slots.size) removeAt(0)
+        val slot = slots[count++]
+        slot.rainbow = rainbow
+        slot.color = color
+        slot.originX = originX
+        slot.originY = originY
+        slot.reach = reach
+        slot.started = started
+        slot.duration = (5f * pressDuration).coerceIn(400f, 900f)
+        slot.seed = seed
+        slot.prepareKeys(capacity)
+        return slot
+    }
+
+    fun advance(now: Long) {
+        for (index in count - 1 downTo 0) {
+            val slot = slots[index]
+            if (now - slot.started >= slot.duration) removeAt(index)
+        }
+    }
+
+    fun clear() {
+        count = 0
+    }
+
+    private fun removeAt(index: Int) {
+        val removed = slots[index]
+        count--
+        for (next in index until count) slots[next] = slots[next + 1]
+        slots[count] = removed
+    }
+
+    class LightWave {
+        var rainbow = false
+        var color = 0
+        var originX = 0f
+        var originY = 0f
+        var reach = 0f
+        var started = 0L
+        var duration = 0f
+        var seed = 0
+        var keyCount = 0
+            private set
+        var left = FloatArray(0)
+            private set
+        var top = FloatArray(0)
+            private set
+        var right = FloatArray(0)
+            private set
+        var bottom = FloatArray(0)
+            private set
+        var radius = FloatArray(0)
+            private set
+
+        fun prepareKeys(capacity: Int) {
+            if (left.size < capacity) {
+                left = FloatArray(capacity)
+                top = FloatArray(capacity)
+                right = FloatArray(capacity)
+                bottom = FloatArray(capacity)
+                radius = FloatArray(capacity)
+            }
+            keyCount = 0
+        }
+
+        fun addKey(l: Float, t: Float, r: Float, b: Float, rad: Float) {
+            val index = keyCount++
+            left[index] = l
+            top[index] = t
+            right[index] = r
+            bottom[index] = b
+            radius[index] = rad
+        }
+    }
+}
+
+internal fun advancePressFxFrame(
+    slots: KeytaoPressSlots,
+    bursts: KeytaoPressBursts,
+    lights: KeytaoPressLights,
+    neighbors: KeytaoPressNeighbors,
+    now: Long,
+): Boolean {
+    bursts.advance(now)
+    lights.advance(now)
+    if (neighbors.active) neighbors.advance(now)
+    return slots.advance(now) || bursts.count > 0 || lights.count > 0 || neighbors.active
 }
 
 internal class KeytaoPressNeighbors {
@@ -566,6 +702,7 @@ internal class KeytaoPressNeighbors {
 internal class KeytaoPressFx(private val view: View) {
     val state = KeytaoPressSlots()
     private val bursts = KeytaoPressBursts()
+    private val lights = KeytaoPressLights()
     private val neighbors = KeytaoPressNeighbors()
     private val neighborMatrix = Matrix()
     private var neighborDensity = 1f
@@ -584,6 +721,61 @@ internal class KeytaoPressFx(private val view: View) {
         lineTo(-.12f, -.12f)
         close()
     }
+    private val snowflakePath = Path().apply {
+        for (i in 0 until 6) {
+            val a = i * PI / 3.0
+            val ca = cos(a).toFloat()
+            val sa = sin(a).toFloat()
+            fun xAt(r: Float, side: Float): Float = ca * r - sa * side
+            fun yAt(r: Float, side: Float): Float = sa * r + ca * side
+            moveTo(0f, 0f)
+            lineTo(xAt(1f, 0f), yAt(1f, 0f))
+            moveTo(xAt(.5f, 0f), yAt(.5f, 0f))
+            lineTo(xAt(.76f, -.26f), yAt(.76f, -.26f))
+            moveTo(xAt(.5f, 0f), yAt(.5f, 0f))
+            lineTo(xAt(.76f, .26f), yAt(.76f, .26f))
+        }
+    }
+    private val petalPath = Path().apply {
+        moveTo(0f, .5f)
+        cubicTo(-.62f, .15f, -.5f, -.45f, -.14f, -.5f)
+        lineTo(0f, -.36f)
+        lineTo(.14f, -.5f)
+        cubicTo(.5f, -.45f, .62f, .15f, 0f, .5f)
+        close()
+    }
+    private val heartPath = Path().apply {
+        moveTo(0f, .46f)
+        cubicTo(-.75f, -.06f, -.48f, -.56f, -.2f, -.46f)
+        cubicTo(-.08f, -.42f, 0f, -.3f, 0f, -.22f)
+        cubicTo(0f, -.3f, .08f, -.42f, .2f, -.46f)
+        cubicTo(.48f, -.56f, .75f, -.06f, 0f, .46f)
+        close()
+    }
+    private val coinPath = Path().apply {
+        fillType = Path.FillType.EVEN_ODD
+        addOval(-.5f, -.5f, .5f, .5f, Path.Direction.CW)
+        addOval(-.41f, -.41f, .41f, .41f, Path.Direction.CW)
+        addOval(-.36f, -.36f, .36f, .36f, Path.Direction.CW)
+        addRect(-.13f, -.13f, .13f, .13f, Path.Direction.CW)
+    }
+    private val lanternPath = Path().apply {
+        addRect(-.2f, -.5f, .2f, -.38f, Path.Direction.CW)
+        addOval(-.5f, -.4f, .5f, .32f, Path.Direction.CW)
+        addRect(-.2f, .3f, .2f, .42f, Path.Direction.CW)
+        addRect(-.04f, .42f, .04f, .72f, Path.Direction.CW)
+    }
+    private val boltPath = Path()
+    private val clipPath = Path()
+    private val shineShaders = SparseArray<LinearGradient>()
+    private val shineMatrix = Matrix()
+    private val shineSample = ShineSample()
+    private val lineSample = LineSample()
+    private val stampSample = StampSample()
+    private val lanternSample = LanternSample()
+    private val boltSample = BoltSample()
+    private val pixelSample = PixelSample()
+    private val lightSample = LightKeySample()
     private var glyphIterator: BreakIterator? = null
     private var burstSeed = 0
     val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -611,13 +803,17 @@ internal class KeytaoPressFx(private val view: View) {
         durationScale = runCatching {
             Settings.Global.getFloat(view.context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
         }.getOrDefault(1f).takeIf { it.isFinite() && it >= 0f } ?: 1f
-        if (durationScale == 0f) neighbors.clear()
+        if (durationScale == 0f) {
+            neighbors.clear()
+            lights.clear()
+        }
     }
 
     fun clear(keyCount: Int, keyLayoutChanged: Boolean = false) {
         if (!keyLayoutChanged) lifecycleGeneration++
         state.clear(keyCount)
         bursts.clear()
+        lights.clear()
         neighbors.clear()
         fxNow = 0L
         cancelFrame()
@@ -626,6 +822,7 @@ internal class KeytaoPressFx(private val view: View) {
     fun updateTheme(keyCount: Int) {
         clear(keyCount)
         rippleShaders.clear()
+        shineShaders.clear()
         overlayFontSource = null
         fxTextPaint.typeface = null
         readDurationScale()
@@ -657,16 +854,14 @@ internal class KeytaoPressFx(private val view: View) {
     }
 
     fun onDraw() {
-        if (state.activeCount == 0 && bursts.count == 0 && !neighbors.active) {
+        if (state.activeCount == 0 && bursts.count == 0 && lights.count == 0 && !neighbors.active) {
             cancelFrame()
             fxNow = 0L
             return
         }
         val now = SystemClock.uptimeMillis()
         if (now - fxNow >= FRAME_INTERVAL_MS) fxNow = now
-        bursts.advance(fxNow)
-        if (neighbors.active) neighbors.advance(fxNow)
-        if (state.advance(fxNow) || bursts.count > 0 || neighbors.active) {
+        if (advancePressFxFrame(state, bursts, lights, neighbors, fxNow)) {
             if (!framePosted) {
                 framePosted = true
                 view.postOnAnimationDelayed(frame, (fxNow + FRAME_INTERVAL_MS - now).coerceAtLeast(0L))
@@ -674,6 +869,34 @@ internal class KeytaoPressFx(private val view: View) {
         } else {
             cancelFrame()
         }
+    }
+
+    fun startLightWave(
+        style: KeytaoKeyStyle,
+        x: Float,
+        y: Float,
+        now: Long,
+        seed: Int,
+        keyCount: Int,
+        insetX: Float,
+        insetY: Float,
+        populateKey: (Int, RectF) -> Float,
+    ) {
+        val duration = (style.pressDuration * durationScale).coerceAtMost(600f)
+        if (duration == 0f) return
+        val color = style.pressEffectColor?.toArgb() ?: return
+        val rainbow = style.pressNeighbors == "rainbowWave"
+        val reach = keyboardDiagonal(x, y)
+        val wave = lights.acquire(rainbow, color, x, y, reach, now, duration, seed, keyCount)
+        for (index in 0 until keyCount) {
+            val radiusPx = populateKey(index, detailRect)
+            if (radiusPx < 0f) continue
+            detailRect.inset(insetX, insetY)
+            if (detailRect.width() <= 0f || detailRect.height() <= 0f) continue
+            val r = radiusPx.coerceIn(0f, minOf(detailRect.width(), detailRect.height()) / 2f)
+            wave.addKey(detailRect.left, detailRect.top, detailRect.right, detailRect.bottom, r)
+        }
+        view.invalidate()
     }
 
     fun startNeighbors(
@@ -733,7 +956,7 @@ internal class KeytaoPressFx(private val view: View) {
     }
 
     fun nextBurstSeed(): Int {
-        burstSeed = (burstSeed + 1) % PRESS_FX_JITTER.size
+        burstSeed = if (burstSeed == Int.MAX_VALUE) 1 else burstSeed + 1
         return burstSeed
     }
 
@@ -781,8 +1004,10 @@ internal class KeytaoPressFx(private val view: View) {
     }
 
     fun drawPressFx(canvas: Canvas, typeface: Typeface, iconTypeface: Typeface? = null) {
-        if (bursts.count == 0) return
+        if (bursts.count == 0 && lights.count == 0) return
         val density = view.resources.displayMetrics.density
+        if (lights.count > 0) drawLightWaves(canvas, density)
+        if (bursts.count == 0) return
         if (overlayFontSource !== typeface) {
             overlayFontSource = typeface
             fxTextPaint.typeface = if (Build.VERSION.SDK_INT >= 28) {
@@ -805,6 +1030,33 @@ internal class KeytaoPressFx(private val view: View) {
             }
         }
         fxTextPaint.typeface = baseTypeface
+    }
+
+    private fun drawLightWaves(canvas: Canvas, density: Float) {
+        val edgeInset = .75f * density
+        val edgeStroke = 1.5f * density
+        for (waveIndex in 0 until lights.count) {
+            val wave = lights[waveIndex]
+            for (keyIndex in 0 until wave.keyCount) {
+                if (!sampleLightKey(wave, keyIndex, fxNow, lightSample)) continue
+                val l = wave.left[keyIndex]
+                val t = wave.top[keyIndex]
+                val r = wave.right[keyIndex]
+                val b = wave.bottom[keyIndex]
+                val rad = wave.radius[keyIndex]
+                fxPaint.style = Paint.Style.FILL
+                fxPaint.color = lightSample.fillColor
+                canvas.drawRoundRect(l, t, r, b, rad, rad, fxPaint)
+                val innerRad = (rad - edgeInset).coerceAtLeast(0f)
+                fxPaint.style = Paint.Style.STROKE
+                fxPaint.strokeWidth = edgeStroke
+                fxPaint.color = lightSample.edgeColor
+                canvas.drawRoundRect(
+                    l + edgeInset, t + edgeInset, r - edgeInset, b - edgeInset,
+                    innerRad, innerRad, fxPaint,
+                )
+            }
+        }
     }
 
     private fun drawBurst(canvas: Canvas, burst: KeytaoPressBursts.Burst, age: Long, density: Float) {
@@ -903,7 +1155,132 @@ internal class KeytaoPressFx(private val view: View) {
                     pressMix(burst.centerY, burst.barHeight / 2f, ease), pressMix(1f, .6f, t),
                 )
             }
+            KeytaoPressOverlay.FIREWORK -> {
+                if (t < .26f) {
+                    sampleFireworkLaunch(burst.originX, burst.originY, t, color, density, lineSample)
+                    setLinePaint(lineSample.strokeWidth, lineSample.color)
+                    canvas.drawLine(lineSample.startX, lineSample.startY, lineSample.endX, lineSample.endY, fxPaint)
+                } else {
+                    for (i in 0 until FIREWORK_COUNT) {
+                        sampleFireworkRay(burst.originX, burst.originY, t, color, burst.seed, i, density, lineSample)
+                        setLinePaint(lineSample.strokeWidth, lineSample.color)
+                        canvas.drawLine(lineSample.startX, lineSample.startY, lineSample.endX, lineSample.endY, fxPaint)
+                    }
+                }
+                resetLinePaint()
+            }
+            KeytaoPressOverlay.SNOW -> {
+                for (i in 0 until SNOW_COUNT) {
+                    if (!sampleSnowFlake(burst.originX, burst.originY, t, color, burst.seed, i, density, stampSample)) {
+                        continue
+                    }
+                    setLinePaint(stampSample.strokeWidth, stampSample.color)
+                    drawStamp(canvas, snowflakePath, stampSample)
+                }
+                resetLinePaint()
+            }
+            KeytaoPressOverlay.PETALS -> {
+                fxPaint.style = Paint.Style.FILL
+                for (i in 0 until PETALS_COUNT) {
+                    samplePetal(burst.originX, burst.originY, t, color, burst.seed, i, density, stampSample)
+                    fxPaint.color = stampSample.color
+                    drawStamp(canvas, petalPath, stampSample)
+                }
+            }
+            KeytaoPressOverlay.HEARTS -> {
+                fxPaint.style = Paint.Style.FILL
+                for (i in 0 until HEARTS_COUNT) {
+                    if (!sampleHeart(burst.originX, burst.originY, age, burst.lifetime, color, burst.seed, i, density, stampSample)) {
+                        continue
+                    }
+                    fxPaint.color = stampSample.color
+                    drawStamp(canvas, heartPath, stampSample)
+                }
+            }
+            KeytaoPressOverlay.COINS -> {
+                fxPaint.style = Paint.Style.FILL
+                for (i in 0 until COINS_COUNT) {
+                    sampleCoin(burst.originX, burst.originY, t, color, burst.seed, i, density, stampSample)
+                    fxPaint.color = stampSample.color
+                    drawStamp(canvas, coinPath, stampSample)
+                }
+            }
+            KeytaoPressOverlay.LANTERNS -> {
+                fxPaint.style = Paint.Style.FILL
+                for (i in 0 until LANTERNS_COUNT) {
+                    sampleLantern(burst.originX, burst.originY, t, color, burst.seed, i, density, lanternSample)
+                    val atX = lanternSample.x
+                    val atY = lanternSample.y
+                    val size = lanternSample.size
+                    fxPaint.color = lanternSample.haloColor
+                    canvas.drawCircle(atX, atY, size * 1.15f, fxPaint)
+                    canvas.drawCircle(atX, atY, size * .8f, fxPaint)
+                    fxPaint.color = lanternSample.bodyColor
+                    stampSample.x = atX
+                    stampSample.y = atY
+                    stampSample.scaleX = size
+                    stampSample.scaleY = size
+                    stampSample.rotationDeg = lanternSample.swayDeg
+                    drawStamp(canvas, lanternPath, stampSample)
+                    fxPaint.color = lanternSample.coreColor
+                    val coreHalfW = size * .21f
+                    val coreHalfH = size * .25f
+                    val coreCenterY = atY - size * .04f
+                    canvas.drawOval(
+                        atX - coreHalfW, coreCenterY - coreHalfH,
+                        atX + coreHalfW, coreCenterY + coreHalfH, fxPaint,
+                    )
+                }
+            }
+            KeytaoPressOverlay.BOLT -> {
+                for (i in 0 until BOLT_COUNT) {
+                    sampleBolt(burst.originX, burst.originY, age, color, burst.seed, i, density, boltSample)
+                    boltPath.rewind()
+                    boltPath.moveTo(burst.originX, burst.originY)
+                    for (k in 0 until 5) {
+                        boltPath.lineTo(boltSample.xs[k], boltSample.ys[k])
+                    }
+                    setLinePaint(boltSample.glowWidth, boltSample.glowColor)
+                    canvas.drawPath(boltPath, fxPaint)
+                    setLinePaint(boltSample.coreWidth, boltSample.coreColor)
+                    canvas.drawPath(boltPath, fxPaint)
+                }
+                resetLinePaint()
+            }
+            KeytaoPressOverlay.PIXELS -> {
+                fxPaint.style = Paint.Style.FILL
+                for (i in 0 until PIXELS_COUNT) {
+                    samplePixel(burst.originX, burst.originY, t, color, burst.seed, i, density, pixelSample)
+                    fxPaint.color = pixelSample.color
+                    canvas.drawRect(
+                        pixelSample.left, pixelSample.top,
+                        pixelSample.left + pixelSample.size, pixelSample.top + pixelSample.size, fxPaint,
+                    )
+                }
+            }
         }
+    }
+
+    private fun setLinePaint(width: Float, color: Int) {
+        fxPaint.style = Paint.Style.STROKE
+        fxPaint.strokeCap = Paint.Cap.ROUND
+        fxPaint.strokeJoin = Paint.Join.ROUND
+        fxPaint.strokeWidth = width
+        fxPaint.color = color
+    }
+
+    private fun resetLinePaint() {
+        fxPaint.strokeCap = Paint.Cap.BUTT
+        fxPaint.strokeJoin = Paint.Join.MITER
+    }
+
+    private fun drawStamp(canvas: Canvas, shape: Path, sample: StampSample) {
+        val checkpoint = canvas.save()
+        canvas.translate(sample.x, sample.y)
+        canvas.rotate(sample.rotationDeg)
+        canvas.scale(sample.scaleX, sample.scaleY)
+        canvas.drawPath(shape, fxPaint)
+        canvas.restoreToCount(checkpoint)
     }
 
     private fun drawBurstText(canvas: Canvas, burst: KeytaoPressBursts.Burst, x: Float, y: Float, scale: Float) {
@@ -984,6 +1361,17 @@ internal class KeytaoPressFx(private val view: View) {
         canvas.drawRoundRect(detailRect, radius + outset, radius + outset, paint)
     }
 
+    private fun shineShader(color: Int): LinearGradient {
+        shineShaders[color]?.let { return it }
+        val edge = pressFade(color, 0f)
+        val peak = pressFade(color, .75f)
+        val shader = LinearGradient(
+            -.5f, 0f, .5f, 0f, intArrayOf(edge, peak, edge), null, Shader.TileMode.CLAMP,
+        )
+        shineShaders.put(color, shader)
+        return shader
+    }
+
     fun drawCoating(canvas: Canvas, rect: RectF, radius: Float, slot: KeytaoPressSlots.Slot) {
         val color = slot.color ?: return
         when (slot.body) {
@@ -1004,6 +1392,33 @@ internal class KeytaoPressFx(private val view: View) {
                 val innerRadius = (radius - inset).coerceAtLeast(0f)
                 canvas.drawRoundRect(detailRect, innerRadius, innerRadius, paint)
             }
+            KeytaoPressBody.SHINE -> {
+                if (rect.width() <= 0f || rect.height() <= 0f) return
+                val density = view.resources.displayMetrics.density
+                sampleShine(rect.width(), rect.height(), slot.run, color, density, shineSample)
+                val r = radius.coerceIn(0f, minOf(rect.width(), rect.height()) / 2f)
+                clipPath.rewind()
+                clipPath.addRoundRect(rect, r, r, Path.Direction.CW)
+                val checkpoint = canvas.save()
+                try {
+                    canvas.clipPath(clipPath)
+                    canvas.translate(rect.left + shineSample.x, rect.centerY())
+                    canvas.skew(SHINE_SKEW_X, 0f)
+                    val halfBand = shineSample.band / 2f
+                    val halfH = rect.height() / 2f
+                    detailRect.set(-halfBand, -halfH, halfBand, halfH)
+                    val shader = shineShader(color)
+                    shineMatrix.setScale(shineSample.band, 1f)
+                    shader.setLocalMatrix(shineMatrix)
+                    paint.style = Paint.Style.FILL
+                    paint.color = Color.WHITE
+                    paint.shader = shader
+                    canvas.drawRect(detailRect, paint)
+                } finally {
+                    paint.shader = null
+                    canvas.restoreToCount(checkpoint)
+                }
+            }
             else -> Unit
         }
     }
@@ -1018,6 +1433,14 @@ internal class KeytaoPressFx(private val view: View) {
 
     companion object {
         private const val FRAME_INTERVAL_MS = 12L
+        private const val FIREWORK_COUNT = 12
+        private const val SNOW_COUNT = 8
+        private const val PETALS_COUNT = 8
+        private const val HEARTS_COUNT = 6
+        private const val COINS_COUNT = 5
+        private const val LANTERNS_COUNT = 3
+        private const val BOLT_COUNT = 4
+        private const val PIXELS_COUNT = 12
         private val CONFETTI_COLORS = intArrayOf(
             0xffff6fa5.toInt(), 0xff3ccfa8.toInt(), 0xffffc93c.toInt(), 0xff6c8cff.toInt(), 0xffb98cff.toInt(),
         )
@@ -1025,11 +1448,363 @@ internal class KeytaoPressFx(private val view: View) {
 }
 
 internal val PRESS_FX_JITTER = floatArrayOf(.12f, .83f, .45f, .67f, .29f, .91f, .05f, .58f, .36f, .74f, .18f, .97f)
+internal const val SHINE_SKEW_X = -.35f
+private val SWING_DEGREES = floatArrayOf(0f, -6f, 5f, -3f, 1.5f, 0f)
+private val FIREWORK_TURNS = floatArrayOf(0f, 0f, 42f)
+private val FIREWORK_WHITES = floatArrayOf(0f, .5f, .1f)
+private val PETAL_WHITES = floatArrayOf(0f, .35f, .15f)
+private val HEART_WHITES = floatArrayOf(0f, .3f)
+private val BOLT_FLICKER = floatArrayOf(1f, .45f, .95f, .3f, .7f, .4f, .2f)
+private val PIXEL_TURNS = floatArrayOf(0f, 60f, 180f, -60f)
+private const val RAD_TO_DEG = (180.0 / PI).toFloat()
+
+internal class ShineSample {
+    var band = 0f
+    var x = 0f
+    var peakColor = 0
+}
+
+internal class LineSample {
+    var startX = 0f
+    var startY = 0f
+    var endX = 0f
+    var endY = 0f
+    var strokeWidth = 0f
+    var color = 0
+}
+
+internal class StampSample {
+    var x = 0f
+    var y = 0f
+    var scaleX = 0f
+    var scaleY = 0f
+    var rotationDeg = 0f
+    var strokeWidth = 0f
+    var color = 0
+}
+
+internal class LanternSample {
+    var x = 0f
+    var y = 0f
+    var size = 0f
+    var swayDeg = 0f
+    var haloColor = 0
+    var bodyColor = 0
+    var coreColor = 0
+}
+
+internal class BoltSample {
+    var step = 0
+    var flicker = 0f
+    var reach = 0f
+    val xs = FloatArray(5)
+    val ys = FloatArray(5)
+    var glowWidth = 0f
+    var glowColor = 0
+    var coreWidth = 0f
+    var coreColor = 0
+}
+
+internal class PixelSample {
+    var left = 0f
+    var top = 0f
+    var size = 0f
+    var color = 0
+}
+
+internal class LightKeySample {
+    var distanceRatio = 0f
+    var waveProgress = 0f
+    var amount = 0f
+    var fillColor = 0
+    var edgeColor = 0
+}
+
+internal fun pressJitterAt(index: Int, seed: Int): Float =
+    PRESS_FX_JITTER[Math.floorMod(index + seed, PRESS_FX_JITTER.size)]
 
 internal fun pressLifetime(duration: Float, multiplier: Float): Float = (duration * multiplier).coerceIn(120f, 600f)
 
+internal fun pressFlight(duration: Float): Float = (5f * duration).coerceIn(480f, 900f)
+
 private fun pressProgress(elapsed: Long, duration: Float): Float =
     if (duration > 0f) (elapsed / duration).coerceIn(0f, 1f) else 1f
+
+internal fun pressKeyframes(values: FloatArray, t: Float): Float {
+    val clamped = t.coerceIn(0f, 1f)
+    val position = clamped * (values.size - 1)
+    val index = position.toInt()
+    return if (index >= values.lastIndex) values.last() else pressMix(values[index], values[index + 1], position - index)
+}
+
+internal fun sampleShine(
+    widthPx: Float,
+    heightPx: Float,
+    t: Float,
+    color: Int,
+    density: Float,
+    out: ShineSample,
+) {
+    val band = maxOf(14f * density, widthPx * .45f)
+    out.band = band
+    out.x = pressMix(-band, widthPx + band, pressEase(t))
+    out.peakColor = pressFade(color, .75f)
+}
+
+internal fun sampleFireworkLaunch(
+    originX: Float,
+    originY: Float,
+    t: Float,
+    color: Int,
+    density: Float,
+    out: LineSample,
+) {
+    val apexY = maxOf(18f * density, originY - 54f * density)
+    val up = pressEase(t / .26f)
+    val headY = pressMix(originY, apexY, up)
+    out.startX = originX
+    out.startY = headY + (14f * (1f - up) + 3f) * density
+    out.endX = originX
+    out.endY = headY
+    out.strokeWidth = 2.4f * density
+    out.color = pressTone(color, 0f, .4f)
+}
+
+internal fun sampleFireworkRay(
+    originX: Float,
+    originY: Float,
+    t: Float,
+    color: Int,
+    seed: Int,
+    index: Int,
+    density: Float,
+    out: LineSample,
+) {
+    val apexY = maxOf(18f * density, originY - 54f * density)
+    val q = (t - .26f) / .74f
+    val j = pressJitterAt(index, seed)
+    val angle = index * PI / 6.0 + .35 * j
+    val rayX = cos(angle).toFloat()
+    val rayY = sin(angle).toFloat()
+    val far = (30f + 20f * j) * pressEase(q) * density
+    val drop = 12f * q * q * density
+    val startFactor = pressMix(.25f, .8f, q)
+    out.startX = originX + rayX * far * startFactor
+    out.startY = apexY + rayY * far * startFactor + drop
+    out.endX = originX + rayX * far
+    out.endY = apexY + rayY * far + drop
+    out.strokeWidth = pressMix(2.8f, 1f, q) * density
+    out.color = pressFade(pressTone(color, FIREWORK_TURNS[index % 3], FIREWORK_WHITES[index % 3]), 1f - q * q)
+}
+
+internal fun sampleSnowFlake(
+    originX: Float,
+    originY: Float,
+    t: Float,
+    color: Int,
+    seed: Int,
+    index: Int,
+    density: Float,
+    out: StampSample,
+): Boolean {
+    val p = (t - .05f * ((3 * index) % 8)) / .65f
+    if (p <= 0f || p >= 1f) return false
+    val j = pressJitterAt(index, seed)
+    val sizeDp = 5f + 7f * pressJitterAt(3 * index + 4, seed)
+    val sizePx = sizeDp * density
+    out.x = originX + ((index / 7f - .5f) * 104f + 12f * (j - .5f) + 5f * sin(2.0 * PI * (p + j)).toFloat()) * density
+    out.y = originY + (-34f + 26f * pressJitterAt(2 * index + 5, seed) + (40f + 26f * j) * p) * density
+    out.scaleX = sizePx
+    out.scaleY = sizePx
+    out.rotationDeg = (j * PI + 1.2 * p).toFloat() * RAD_TO_DEG
+    out.strokeWidth = 1.5f / sizeDp
+    val alpha = if (p < .2f) p / .2f else minOf(1f, (1f - p) / .4f)
+    out.color = pressFade(color, alpha)
+    return true
+}
+
+internal fun samplePetal(
+    originX: Float,
+    originY: Float,
+    t: Float,
+    color: Int,
+    seed: Int,
+    index: Int,
+    density: Float,
+    out: StampSample,
+) {
+    val j = pressJitterAt(index, seed)
+    val sizePx = (10f + 5f * pressJitterAt(3 * index + 4, seed)) * density
+    val flip = cos(2.0 * PI * (1.1 * t + j)).toFloat()
+    val angle = index * PI / 4.0 + .6 * j
+    val radial = (20f + 22f * j) * pressEase(minOf(1f, 2.2f * t))
+    out.x = originX + (cos(angle).toFloat() * radial + 26f * t) * density
+    out.y = originY + (sin(angle).toFloat() * radial + 46f * t * t + 4f * sin(2.0 * PI * (t + j)).toFloat()) * density
+    out.scaleX = sizePx * if (abs(flip) < .3f) .3f else flip
+    out.scaleY = sizePx
+    out.rotationDeg = (j * 2.0 * PI + 2.6 * t).toFloat() * RAD_TO_DEG
+    out.strokeWidth = 0f
+    out.color = pressFade(pressTone(color, 0f, PETAL_WHITES[index % 3]), if (t < .6f) 1f else (1f - t) / .4f)
+}
+
+internal fun sampleHeart(
+    originX: Float,
+    originY: Float,
+    age: Long,
+    lifetime: Float,
+    color: Int,
+    seed: Int,
+    index: Int,
+    density: Float,
+    out: StampSample,
+): Boolean {
+    val p = pressProgress(age - 40L * index, lifetime - 200f)
+    if (p <= 0f || p >= 1f) return false
+    val j = pressJitterAt(index, seed)
+    val sizePx = (11f + 8f * pressJitterAt(3 * index + 4, seed)) * pressBack(minOf(1f, p / .3f)).coerceIn(0f, 1.3f) * density
+    out.x = originX + ((index / 5f - .5f) * 70f + 5f * sin(2.0 * PI * (p + j)).toFloat()) * density
+    out.y = originY + (-6f - (34f + 30f * j) * pressEase(p)) * density
+    out.scaleX = sizePx
+    out.scaleY = sizePx
+    out.rotationDeg = (j - .5f) * .8f * RAD_TO_DEG
+    out.strokeWidth = 0f
+    out.color = pressFade(pressTone(color, 0f, HEART_WHITES[index % 2]), if (p < .55f) 1f else (1f - p) / .45f)
+    return true
+}
+
+internal fun sampleCoin(
+    originX: Float,
+    originY: Float,
+    t: Float,
+    color: Int,
+    seed: Int,
+    index: Int,
+    density: Float,
+    out: StampSample,
+) {
+    val j = pressJitterAt(index, seed)
+    val sizePx = (17f + 5f * pressJitterAt(3 * index + 4, seed)) * density
+    val arc = (t - .4f) / .4f
+    val flip = cos(2.0 * PI * (1.6 * t + j)).toFloat()
+    out.x = originX + ((index / 4f - .5f) * 128f + 14f * (j - .5f)) * pressEase(minOf(1f, 1.3f * t)) * density
+    out.y = originY - (30f + 30f * j) * (1f - arc * arc) * density
+    val absFlip = abs(flip)
+    out.scaleX = sizePx * if (absFlip < .18f) .18f else absFlip
+    out.scaleY = sizePx
+    out.rotationDeg = (j - .5f) * .7f * RAD_TO_DEG
+    out.strokeWidth = 0f
+    out.color = pressFade(pressTone(color, 0f, if (flip > 0f) .25f else 0f), if (t < .65f) 1f else (1f - t) / .35f)
+}
+
+internal fun sampleLantern(
+    originX: Float,
+    originY: Float,
+    t: Float,
+    color: Int,
+    seed: Int,
+    index: Int,
+    density: Float,
+    out: LanternSample,
+) {
+    val j = pressJitterAt(index, seed)
+    val sizePx = (19f + 7f * pressJitterAt(3 * index + 4, seed)) * density
+    val alpha = when {
+        t < .15f -> t / .15f
+        t < .6f -> 1f
+        else -> (1f - t) / .4f
+    }
+    val wave = sin(2.0 * PI * (t + j)).toFloat()
+    out.x = originX + ((index / 2f - .5f) * 78f + 3f * wave) * density
+    out.y = originY + (-4f - (30f + 32f * j) * pressEase(t)) * density
+    out.size = sizePx
+    out.swayDeg = .12f * wave * RAD_TO_DEG
+    out.haloColor = pressFade(pressTone(color, 25f, .2f), .12f * alpha)
+    out.bodyColor = pressFade(color, alpha)
+    out.coreColor = pressFade(pressTone(color, 30f, .6f), .75f * alpha)
+}
+
+internal fun sampleBolt(
+    originX: Float,
+    originY: Float,
+    age: Long,
+    color: Int,
+    seed: Int,
+    index: Int,
+    density: Float,
+    out: BoltSample,
+) {
+    val step = (age / 55L).toInt().coerceAtLeast(0)
+    val flicker = BOLT_FLICKER[minOf(step, BOLT_FLICKER.lastIndex)]
+    val heading = index * PI / 2.0 + 1.1 * pressJitterAt(index + step, seed)
+    val rayX = cos(heading).toFloat()
+    val rayY = sin(heading).toFloat()
+    val sideX = -rayY
+    val sideY = rayX
+    val reach = (34f + 26f * pressJitterAt(2 * index + step + 1, seed)) * density
+    out.step = step
+    out.flicker = flicker
+    out.reach = reach
+    for (k in 1..5) {
+        val side = if (k == 5) 0f else (if (k and 1 == 1) 1f else -1f) * (3f + 6f * pressJitterAt(index + k + step, seed)) * density
+        out.xs[k - 1] = originX + rayX * reach * (k / 5f) + sideX * side
+        out.ys[k - 1] = originY + rayY * reach * (k / 5f) + sideY * side
+    }
+    out.glowWidth = 6f * density
+    out.glowColor = pressFade(color, .32f * flicker)
+    out.coreWidth = 2f * density
+    out.coreColor = pressFade(pressTone(color, 0f, .65f), flicker)
+}
+
+internal fun samplePixel(
+    originX: Float,
+    originY: Float,
+    t: Float,
+    color: Int,
+    seed: Int,
+    index: Int,
+    density: Float,
+    out: PixelSample,
+) {
+    val j = pressJitterAt(index, seed)
+    val angle = index * PI / 6.0 + .5 * j
+    val dist = (28f + 26f * j) * pressEase(t)
+    val rawX = originX + cos(angle).toFloat() * dist * density
+    val rawY = originY + (sin(angle).toFloat() * dist + 16f * t * t) * density
+    val grid = 4f * density
+    val sizePx = (if (j > .5f) 8f else 5f) * density
+    out.left = (rawX / grid).roundToInt() * grid - sizePx / 2f
+    out.top = (rawY / grid).roundToInt() * grid - sizePx / 2f
+    out.size = sizePx
+    out.color = pressFade(pressTone(color, PIXEL_TURNS[index % 4]), 1f - floor(4f * t) / 4f)
+}
+
+internal fun sampleLightKey(
+    wave: KeytaoPressLights.LightWave,
+    keyIndex: Int,
+    now: Long,
+    out: LightKeySample,
+): Boolean {
+    val cx = (wave.left[keyIndex] + wave.right[keyIndex]) * .5f
+    val cy = (wave.top[keyIndex] + wave.bottom[keyIndex]) * .5f
+    val dx = cx - wave.originX
+    val dy = cy - wave.originY
+    val d = if (wave.reach > 0f) (sqrt(dx * dx + dy * dy) / wave.reach).coerceIn(0f, 1f) else 0f
+    val k = ((now - wave.started).toFloat() - d * .6f * wave.duration) / (.4f * wave.duration)
+    if (k <= 0f || k >= 1f) return false
+    val amount = sin(PI * k).toFloat() * (1f - .45f * d)
+    val baseColor = if (wave.rainbow) {
+        val hue = ((330f * d + 47f * wave.seed) % 360f + 360f) % 360f
+        pressHsvToArgb(255, hue, .78f, 1f)
+    } else {
+        wave.color
+    }
+    out.distanceRatio = d
+    out.waveProgress = k
+    out.amount = amount
+    out.fillColor = pressFade(baseColor, .34f * amount)
+    out.edgeColor = pressFade(baseColor, amount)
+    return true
+}
 
 private fun pressEase(t: Float): Float = KeytaoMotion.easeOut(t)
 
@@ -1049,12 +1824,67 @@ internal fun pressLabelEnvelope(t: Float): Float = sin(PI * t).toFloat()
 
 private fun pressMix(start: Float, end: Float, t: Float): Float = start + (end - start) * t
 
-internal fun pressFade(color: Int, opacity: Float): Int =
-    (color and 0x00ffffff) or ((Color.alpha(color) * opacity).roundToInt() shl 24)
+private fun pressAlpha(color: Int): Int = color ushr 24
+private fun pressRed(color: Int): Int = (color shr 16) and 0xff
+private fun pressGreen(color: Int): Int = (color shr 8) and 0xff
+private fun pressBlue(color: Int): Int = color and 0xff
 
-internal fun pressColorMix(start: Int, end: Int, t: Float): Int = Color.argb(
-    pressMix(Color.alpha(start).toFloat(), Color.alpha(end).toFloat(), t).roundToInt(),
-    pressMix(Color.red(start).toFloat(), Color.red(end).toFloat(), t).roundToInt(),
-    pressMix(Color.green(start).toFloat(), Color.green(end).toFloat(), t).roundToInt(),
-    pressMix(Color.blue(start).toFloat(), Color.blue(end).toFloat(), t).roundToInt(),
+internal fun pressArgb(alpha: Int, red: Int, green: Int, blue: Int): Int =
+    (alpha.coerceIn(0, 255) shl 24) or (red.coerceIn(0, 255) shl 16) or
+        (green.coerceIn(0, 255) shl 8) or blue.coerceIn(0, 255)
+
+internal fun pressFade(color: Int, opacity: Float): Int =
+    (color and 0x00ffffff) or ((pressAlpha(color) * opacity).roundToInt().coerceIn(0, 255) shl 24)
+
+internal fun pressColorMix(start: Int, end: Int, t: Float): Int = pressArgb(
+    pressMix(pressAlpha(start).toFloat(), pressAlpha(end).toFloat(), t).roundToInt(),
+    pressMix(pressRed(start).toFloat(), pressRed(end).toFloat(), t).roundToInt(),
+    pressMix(pressGreen(start).toFloat(), pressGreen(end).toFloat(), t).roundToInt(),
+    pressMix(pressBlue(start).toFloat(), pressBlue(end).toFloat(), t).roundToInt(),
 )
+
+internal fun pressHsvToArgb(alpha: Int, hue: Float, saturation: Float, value: Float): Int {
+    val h = ((hue % 360f) + 360f) % 360f
+    val c = saturation * value
+    val x = c * (1f - abs((h / 60f) % 2f - 1f))
+    val m = value - c
+    val r: Float
+    val g: Float
+    val b: Float
+    when {
+        h < 60f -> { r = c; g = x; b = 0f }
+        h < 120f -> { r = x; g = c; b = 0f }
+        h < 180f -> { r = 0f; g = c; b = x }
+        h < 240f -> { r = 0f; g = x; b = c }
+        h < 300f -> { r = x; g = 0f; b = c }
+        else -> { r = c; g = 0f; b = x }
+    }
+    return pressArgb(
+        alpha,
+        ((r + m) * 255f).roundToInt(),
+        ((g + m) * 255f).roundToInt(),
+        ((b + m) * 255f).roundToInt(),
+    )
+}
+
+internal fun pressTone(color: Int, turn: Float, white: Float = 0f): Int {
+    val turned = if (turn == 0f) {
+        color
+    } else {
+        val rf = pressRed(color) / 255f
+        val gf = pressGreen(color) / 255f
+        val bf = pressBlue(color) / 255f
+        val maxVal = maxOf(rf, maxOf(gf, bf))
+        val minVal = minOf(rf, minOf(gf, bf))
+        val delta = maxVal - minVal
+        val hue = when {
+            delta == 0f -> 0f
+            maxVal == rf -> 60f * (((gf - bf) / delta) % 6f)
+            maxVal == gf -> 60f * ((bf - rf) / delta + 2f)
+            else -> 60f * ((rf - gf) / delta + 4f)
+        }
+        val saturation = if (maxVal == 0f) 0f else delta / maxVal
+        pressHsvToArgb(pressAlpha(color), hue + turn, saturation, maxVal)
+    }
+    return if (white == 0f) turned else pressColorMix(turned, 0xffffffff.toInt(), white)
+}

@@ -2,22 +2,103 @@ import Foundation
 
 struct KeyTaoIOSPressFx {
     enum Body: String {
-        case none, sink, scale, bounce, jelly, lift, glow, flash, ripple, outline, labelPop, colorCycle
+        case none, sink, scale, bounce, jelly, lift, glow, flash, ripple, outline, labelPop, colorCycle, shine, swing
     }
 
     enum Overlay: String {
         case none, ring, sparkle, confetti, stars, bubble, wave, ink, charFly
+        case firework, snow, petals, hearts, coins, lanterns, bolt, pixels
+
+        var isCanvasDrawn: Bool {
+            switch self {
+            case .firework, .snow, .petals, .hearts, .coins, .lanterns, .bolt, .pixels:
+                return true
+            default:
+                return false
+            }
+        }
     }
 
     enum Neighbors: String {
-        case none, avoid, shrink, domino, shake
+        case none, avoid, shrink, domino, shake, lightWave, rainbowWave
+
+        var isLightWave: Bool {
+            self == .lightWave || self == .rainbowWave
+        }
     }
 
-    struct Color {
+    struct Color: Equatable {
         let red: CGFloat
         let green: CGFloat
         let blue: CGFloat
         let alpha: CGFloat
+
+        func faded(_ opacity: CGFloat) -> Color {
+            Color(red: red, green: green, blue: blue, alpha: alpha * min(max(opacity, 0), 1))
+        }
+
+        func toned(turn: CGFloat, white: CGFloat = 0) -> Color {
+            let turned: Color
+            if turn == 0 {
+                turned = self
+            } else {
+                let hsv = toHSV()
+                turned = Color.fromHSV(
+                    hue: KeyTaoIOSPressFx.positiveModulo(hsv.hue + turn, 360),
+                    saturation: hsv.saturation,
+                    value: hsv.value,
+                    alpha: alpha
+                )
+            }
+            if white == 0 { return turned }
+            return Color(
+                red: turned.red + (1 - turned.red) * white,
+                green: turned.green + (1 - turned.green) * white,
+                blue: turned.blue + (1 - turned.blue) * white,
+                alpha: turned.alpha + (1 - turned.alpha) * white
+            )
+        }
+
+        func toHSV() -> (hue: CGFloat, saturation: CGFloat, value: CGFloat) {
+            let mx = max(red, max(green, blue))
+            let mn = min(red, min(green, blue))
+            let delta = mx - mn
+            let hue: CGFloat
+            if delta == 0 {
+                hue = 0
+            } else if mx == red {
+                hue = KeyTaoIOSPressFx.positiveModulo(60 * ((green - blue) / delta) + 360, 360)
+            } else if mx == green {
+                hue = KeyTaoIOSPressFx.positiveModulo(60 * ((blue - red) / delta) + 120, 360)
+            } else {
+                hue = KeyTaoIOSPressFx.positiveModulo(60 * ((red - green) / delta) + 240, 360)
+            }
+            return (hue: hue, saturation: mx == 0 ? 0 : delta / mx, value: mx)
+        }
+
+        static func fromHSV(hue: CGFloat, saturation: CGFloat, value: CGFloat, alpha: CGFloat = 1) -> Color {
+            let h = KeyTaoIOSPressFx.positiveModulo(hue, 360)
+            let chroma = saturation * value
+            let secondary = chroma * (1 - abs(KeyTaoIOSPressFx.positiveModulo(h / 60, 2) - 1))
+            let match = value - chroma
+            let r: CGFloat
+            let g: CGFloat
+            let b: CGFloat
+            if h < 60 {
+                (r, g, b) = (chroma, secondary, 0)
+            } else if h < 120 {
+                (r, g, b) = (secondary, chroma, 0)
+            } else if h < 180 {
+                (r, g, b) = (0, chroma, secondary)
+            } else if h < 240 {
+                (r, g, b) = (0, secondary, chroma)
+            } else if h < 300 {
+                (r, g, b) = (secondary, 0, chroma)
+            } else {
+                (r, g, b) = (chroma, 0, secondary)
+            }
+            return Color(red: r + match, green: g + match, blue: b + match, alpha: alpha)
+        }
     }
 
     let body: Body
@@ -42,11 +123,66 @@ struct KeyTaoIOSPressFx {
         duration == 0 ? 0 : min(max(multiplier * duration, 120), 600)
     }
 
+    /// Particles that rise, fall or float need longer than a flash.
+    var flight: CGFloat {
+        duration == 0 ? 0 : min(max(5 * duration, 480), 900)
+    }
+
+    var lightWaveDuration: CGFloat {
+        duration == 0 ? 0 : min(max(5 * duration, 400), 900)
+    }
+
     static let jitter: [CGFloat] = [0.12, 0.83, 0.45, 0.67, 0.29, 0.91, 0.05, 0.58, 0.36, 0.74, 0.18, 0.97]
+
+    static func jitterValue(particle: Int, seed: Int) -> CGFloat {
+        let count = jitter.count
+        let idx = ((particle + seed) % count + count) % count
+        return jitter[idx]
+    }
 
     static func ease(_ t: CGFloat) -> CGFloat {
         let u = 1 - t
         return 1 - u * u * u
+    }
+
+    /// Emphasized ease-out cubic-bezier(0.22, 1.0, 0.36, 1.0), matching Flutter `_ease` in `press_fx_preview.dart`.
+    static func emphasizedEase(_ t: CGFloat) -> CGFloat {
+        if t <= 0 { return 0 }
+        if t >= 1 { return 1 }
+        let x = Double(t)
+        let x1 = 0.22
+        let y1 = 1.0
+        let x2 = 0.36
+        let y2 = 1.0
+        var u = x
+        for _ in 0..<6 {
+            let inv = 1.0 - u
+            let bx = 3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u
+            let dx = 3.0 * inv * inv * x1 + 6.0 * inv * u * (x2 - x1) + 3.0 * u * u * (1.0 - x2)
+            if abs(dx) < 1e-6 { break }
+            u = min(max(u - (bx - x) / dx, 0.0), 1.0)
+        }
+        let inv = 1.0 - u
+        return CGFloat(min(max(3.0 * inv * inv * u * y1 + 3.0 * inv * u * u * y2 + u * u * u, 0.0), 1.0))
+    }
+
+    static func keyframes(_ values: [CGFloat], _ t: CGFloat) -> CGFloat {
+        let clamped = min(max(t, 0), 1)
+        let position = clamped * CGFloat(values.count - 1)
+        let index = Int(floor(position))
+        if index >= values.count - 1 { return values[values.count - 1] }
+        return mix(values[index], values[index + 1], position - CGFloat(index))
+    }
+
+    static func farthestCorner(in rect: CGRect, from point: CGPoint) -> CGFloat {
+        let dx = max(abs(rect.origin.x - point.x), abs(rect.origin.x + rect.size.width - point.x))
+        let dy = max(abs(rect.origin.y - point.y), abs(rect.origin.y + rect.size.height - point.y))
+        return hypot(dx, dy)
+    }
+
+    static func positiveModulo(_ value: CGFloat, _ modulus: CGFloat) -> CGFloat {
+        let r = value.truncatingRemainder(dividingBy: modulus)
+        return r < 0 ? r + modulus : r
     }
 
     static func back(_ t: CGFloat) -> CGFloat {
@@ -110,6 +246,13 @@ struct KeyTaoIOSOverlayBursts {
         case .bubble, .wave: (count, milliseconds) = (1, fx.lifetime(3))
         case .ink: (count, milliseconds) = (3, fx.lifetime(3))
         case .charFly: (count, milliseconds) = (1, fx.lifetime(2.5))
+        case .firework: (count, milliseconds) = (12, fx.flight)
+        case .snow, .petals: (count, milliseconds) = (8, fx.flight)
+        case .hearts: (count, milliseconds) = (6, fx.flight)
+        case .coins: (count, milliseconds) = (5, fx.flight)
+        case .lanterns: (count, milliseconds) = (12, fx.flight)
+        case .bolt: (count, milliseconds) = (8, min(max(2 * fx.duration, 200), 360))
+        case .pixels: (count, milliseconds) = (12, fx.lifetime(3))
         }
         active.removeAll { $0.expiry <= now }
         var evicted: Burst?
@@ -123,6 +266,10 @@ struct KeyTaoIOSOverlayBursts {
                           duration: duration, expiry: now + duration)
         active.append(burst)
         return Insertion(burst: burst, evicted: evicted)
+    }
+
+    mutating func prune(now: TimeInterval) {
+        active.removeAll { $0.expiry <= now }
     }
 
     mutating func clear() { active.removeAll(keepingCapacity: true) }
@@ -385,7 +532,7 @@ struct KeyPressAnimationState {
 
     var drawOnTop: Bool {
         switch fx.body {
-        case .jelly, .labelPop: return run > 0 && run < 1
+        case .jelly, .labelPop, .swing: return run > 0 && run < 1
         case .sink, .scale, .bounce, .lift: return progress != 0
         case .glow: return fx.color != nil && progress > 0
         default: return false
@@ -426,6 +573,36 @@ struct KeyPressAnimationState {
     var colorCycleMix: CGFloat { decay }
     var rippleOpacity: CGFloat { 1 - decay }
 
+    /// Degrees around the centre of the key for `swing`.
+    var turnDegrees: CGFloat {
+        fx.body == .swing && run < 1
+            ? KeyTaoIOSPressFx.keyframes([0, -6, 5, -3, 1.5, 0], run)
+            : 0
+    }
+
+    /// The ends of a wide key move at most 12 points, the same room that `scale` has.
+    func turnRadians(width: CGFloat) -> CGFloat {
+        let full = turnDegrees * .pi / 180
+        return full * min(1, 12 / max(1, width / 2 * sin(.pi / 30)))
+    }
+
+    struct ShineGeometry {
+        let band: CGFloat
+        let centerX: CGFloat
+        let skewX: CGFloat
+        let rect: CGRect
+        let peakAlpha: CGFloat
+    }
+
+    func shineGeometry(in size: CGSize) -> ShineGeometry? {
+        guard fx.body == .shine, fx.color != nil, run < 1 else { return nil }
+        let band = max(14, size.width * 0.45)
+        let centerX = mix(-band, size.width + band, KeyTaoIOSPressFx.emphasizedEase(run))
+        let rect = CGRect(origin: CGPoint(x: -band / 2, y: -size.height / 2),
+                          size: CGSize(width: band, height: size.height))
+        return ShineGeometry(band: band, centerX: centerX, skewX: -0.35, rect: rect, peakAlpha: 0.75)
+    }
+
     func rippleRadius(in rect: CGRect) -> CGFloat {
         let dx = rect.origin.x - origin.x
         let dy = rect.origin.y - origin.y
@@ -440,13 +617,15 @@ struct KeyPressAnimationState {
         case .jelly: return min(max(2 * fx.duration, 200), 400)
         case .flash: return fx.lifetime(1.6)
         case .labelPop: return min(max(2 * fx.duration, 120), 400)
+        case .shine: return fx.lifetime(2.6)
+        case .swing: return fx.duration == 0 ? 0 : min(max(3 * fx.duration, 240), 480)
         default: return 0
         }
     }
 
     private var releaseDuration: CGFloat {
         switch fx.body {
-        case .none, .jelly, .flash, .labelPop: return 0
+        case .none, .jelly, .flash, .labelPop, .shine, .swing: return 0
         case .colorCycle: return min(max(3 * fx.duration, 300), 600)
         default: return fx.duration
         }
@@ -709,8 +888,402 @@ func keyShadowPadding(styles: [KeyShadowGeometry]) -> CGSize {
         growth = 6
         if body == .lift { layers.append((dx: 0, dy: 3, blur: 6)) }
         if body == .glow { layers.append((dx: 0, dy: 0, blur: 8)) }
+        if body == .swing { layers.append((dx: 0, dy: 6, blur: 0)) }
     }
     return keyShadowPadding(layers, growth: growth)
+}
+
+// MARK: - Light Waves (lightWave / rainbowWave)
+
+struct KeyTaoIOSLightWaves {
+    struct KeyCap {
+        let rect: CGRect
+        let cornerRadius: CGFloat
+    }
+
+    struct Wave {
+        let id: Int
+        let rainbow: Bool
+        let color: KeyTaoIOSPressFx.Color
+        let origin: CGPoint
+        let reach: CGFloat
+        let keys: [KeyCap]
+        let seed: Int
+        let started: TimeInterval
+        let duration: TimeInterval
+
+        var expiry: TimeInterval { started + duration }
+    }
+
+    struct LitKey {
+        let rect: CGRect
+        let cornerRadius: CGFloat
+        let fill: KeyTaoIOSPressFx.Color
+        let stroke: KeyTaoIOSPressFx.Color
+    }
+
+    static let limit = 2
+
+    private(set) var active: [Wave] = []
+    private var nextID = 0
+
+    var isEmpty: Bool { active.isEmpty }
+    var count: Int { active.count }
+
+    @discardableResult
+    mutating func start(
+        _ fx: KeyTaoIOSPressFx, origin: CGPoint, keyboardBounds: CGRect,
+        keys: [KeyCap], seed: Int, now: TimeInterval
+    ) -> Wave? {
+        guard fx.duration > 0, let color = fx.color, fx.neighbors.isLightWave else { return nil }
+        prune(now: now)
+        let reach = KeyTaoIOSPressFx.farthestCorner(in: keyboardBounds, from: origin)
+        guard reach > 0 else { return nil }
+        let duration = TimeInterval(fx.lightWaveDuration) / 1_000
+        guard duration > 0 else { return nil }
+        if active.count == Self.limit { active.removeFirst() }
+        nextID += 1
+        let wave = Wave(
+            id: nextID,
+            rainbow: fx.neighbors == .rainbowWave,
+            color: color,
+            origin: origin,
+            reach: reach,
+            keys: keys,
+            seed: seed,
+            started: now,
+            duration: duration
+        )
+        active.append(wave)
+        return wave
+    }
+
+    mutating func prune(now: TimeInterval) {
+        active.removeAll { now - $0.started >= $0.duration }
+    }
+
+    mutating func clear() {
+        active.removeAll(keepingCapacity: true)
+    }
+
+    static func forEachLitKey(in wave: Wave, at now: TimeInterval, visit: (LitKey) -> Void) {
+        let age = now - wave.started
+        guard age >= 0, age < wave.duration, wave.reach > 0, wave.duration > 0 else { return }
+        for key in wave.keys {
+            let centerX = key.rect.origin.x + key.rect.size.width / 2
+            let centerY = key.rect.origin.y + key.rect.size.height / 2
+            let dist = hypot(centerX - wave.origin.x, centerY - wave.origin.y)
+            let d = min(max(dist / wave.reach, 0), 1)
+            let k = (age - Double(d) * 0.6 * wave.duration) / (0.4 * wave.duration)
+            if k <= 0 || k >= 1 { continue }
+            let amount = CGFloat(sin(.pi * k)) * (1 - 0.45 * d)
+            let base: KeyTaoIOSPressFx.Color
+            if wave.rainbow {
+                let hue = KeyTaoIOSPressFx.positiveModulo(330 * d + 47 * CGFloat(wave.seed), 360)
+                base = KeyTaoIOSPressFx.Color.fromHSV(hue: hue, saturation: 0.78, value: 1, alpha: 1)
+            } else {
+                base = wave.color
+            }
+            visit(LitKey(
+                rect: key.rect,
+                cornerRadius: key.cornerRadius,
+                fill: base.faded(0.34 * amount),
+                stroke: base.faded(amount)
+            ))
+        }
+    }
+}
+
+// MARK: - Canvas Overlay Samplers (Exact Flutter `press_fx_preview.dart` formulas)
+
+enum KeyTaoIOSCanvasOverlaySampler {
+    struct FireworkLine {
+        let start: CGPoint
+        let end: CGPoint
+        let width: CGFloat
+        let color: KeyTaoIOSPressFx.Color
+    }
+
+    struct SnowFlake {
+        let index: Int
+        let position: CGPoint
+        let size: CGFloat
+        let rotation: CGFloat
+        let lineWidth: CGFloat
+        let color: KeyTaoIOSPressFx.Color
+    }
+
+    struct Petal {
+        let position: CGPoint
+        let scaleX: CGFloat
+        let scaleY: CGFloat
+        let rotation: CGFloat
+        let color: KeyTaoIOSPressFx.Color
+    }
+
+    struct Heart {
+        let index: Int
+        let position: CGPoint
+        let size: CGFloat
+        let rotation: CGFloat
+        let color: KeyTaoIOSPressFx.Color
+    }
+
+    struct Coin {
+        let position: CGPoint
+        let scaleX: CGFloat
+        let scaleY: CGFloat
+        let rotation: CGFloat
+        let color: KeyTaoIOSPressFx.Color
+    }
+
+    struct Lantern {
+        let position: CGPoint
+        let size: CGFloat
+        let sway: CGFloat
+        let haloColor: KeyTaoIOSPressFx.Color
+        let bodyColor: KeyTaoIOSPressFx.Color
+        let coreRect: CGRect
+        let coreColor: KeyTaoIOSPressFx.Color
+    }
+
+    struct BoltStroke {
+        let points: [CGPoint]
+        let outerWidth: CGFloat
+        let outerColor: KeyTaoIOSPressFx.Color
+        let innerWidth: CGFloat
+        let innerColor: KeyTaoIOSPressFx.Color
+    }
+
+    struct Pixel {
+        let rect: CGRect
+        let color: KeyTaoIOSPressFx.Color
+    }
+
+    private static let fireworkHueTurns: [CGFloat] = [0, 0, 42]
+    private static let fireworkWhiteMixes: [CGFloat] = [0, 0.5, 0.1]
+    private static let petalWhiteMixes: [CGFloat] = [0, 0.35, 0.15]
+    private static let heartWhiteMixes: [CGFloat] = [0, 0.3]
+    private static let boltFlicker: [CGFloat] = [1.0, 0.45, 0.95, 0.3, 0.7, 0.4, 0.2]
+    private static let pixelHueTurns: [CGFloat] = [0, 60, 180, -60]
+
+    static func forEachFireworkLine(
+        origin: CGPoint, color: KeyTaoIOSPressFx.Color, seed: Int,
+        ageMs: CGFloat, durationMs: CGFloat, visit: (FireworkLine) -> Void
+    ) {
+        let t = progress(ageMs, durationMs)
+        let apex = CGPoint(x: origin.x, y: max(18, origin.y - 54))
+        if t < 0.26 {
+            let up = KeyTaoIOSPressFx.emphasizedEase(t / 0.26)
+            let head = CGPoint(x: mix(origin.x, apex.x, up), y: mix(origin.y, apex.y, up))
+            let tail = CGPoint(x: head.x, y: head.y + 14 * (1 - up) + 3)
+            visit(FireworkLine(start: tail, end: head, width: 2.4, color: color.toned(turn: 0, white: 0.4)))
+            return
+        }
+        let q = (t - 0.26) / 0.74
+        let easeQ = KeyTaoIOSPressFx.emphasizedEase(q)
+        let startFrac = mix(0.25, 0.8, q)
+        let dropY = 12 * q * q
+        let width = mix(2.8, 1, q)
+        let alpha = 1 - q * q
+        for i in 0..<12 {
+            let j = KeyTaoIOSPressFx.jitterValue(particle: i, seed: seed)
+            let angle = CGFloat(i) * .pi / 6 + 0.35 * j
+            let rx = cos(angle)
+            let ry = sin(angle)
+            let far = (30 + 20 * j) * easeQ
+            let start = CGPoint(x: apex.x + rx * far * startFrac, y: apex.y + ry * far * startFrac + dropY)
+            let end = CGPoint(x: apex.x + rx * far, y: apex.y + ry * far + dropY)
+            let toned = color.toned(turn: fireworkHueTurns[i % 3], white: fireworkWhiteMixes[i % 3])
+            visit(FireworkLine(start: start, end: end, width: width, color: toned.faded(alpha)))
+        }
+    }
+
+    static func forEachSnowFlake(
+        origin: CGPoint, color: KeyTaoIOSPressFx.Color, seed: Int,
+        ageMs: CGFloat, durationMs: CGFloat, visit: (SnowFlake) -> Void
+    ) {
+        let t = progress(ageMs, durationMs)
+        for i in 0..<8 {
+            let p = (t - 0.05 * CGFloat((3 * i) % 8)) / 0.65
+            if p <= 0 || p >= 1 { continue }
+            let j = KeyTaoIOSPressFx.jitterValue(particle: i, seed: seed)
+            let size = 5 + 7 * KeyTaoIOSPressFx.jitterValue(particle: 3 * i + 4, seed: seed)
+            let x = origin.x + (CGFloat(i) / 7 - 0.5) * 104 + 12 * (j - 0.5) + 5 * sin(2 * .pi * (p + j))
+            let y = origin.y - 34 + 26 * KeyTaoIOSPressFx.jitterValue(particle: 2 * i + 5, seed: seed) + (40 + 26 * j) * p
+            let rotation = j * .pi + 1.2 * p
+            let alpha = p < 0.2 ? p / 0.2 : min(1, (1 - p) / 0.4)
+            visit(SnowFlake(
+                index: i,
+                position: CGPoint(x: x, y: y),
+                size: size,
+                rotation: rotation,
+                lineWidth: 1.5 / size,
+                color: color.faded(alpha)
+            ))
+        }
+    }
+
+    static func forEachPetal(
+        origin: CGPoint, color: KeyTaoIOSPressFx.Color, seed: Int,
+        ageMs: CGFloat, durationMs: CGFloat, visit: (Petal) -> Void
+    ) {
+        let t = progress(ageMs, durationMs)
+        let burstEase = KeyTaoIOSPressFx.emphasizedEase(min(1, 2.2 * t))
+        let alpha = t < 0.6 ? 1 : (1 - t) / 0.4
+        for i in 0..<8 {
+            let j = KeyTaoIOSPressFx.jitterValue(particle: i, seed: seed)
+            let size = 10 + 5 * KeyTaoIOSPressFx.jitterValue(particle: 3 * i + 4, seed: seed)
+            let flip = cos(2 * .pi * (1.1 * t + j))
+            let angle = CGFloat(i) * .pi / 4 + 0.6 * j
+            let dist = (20 + 22 * j) * burstEase
+            let x = origin.x + cos(angle) * dist + 26 * t
+            let y = origin.y + sin(angle) * dist + 46 * t * t + 4 * sin(2 * .pi * (t + j))
+            let scaleX = size * (abs(flip) < 0.3 ? 0.3 : flip)
+            let rotation = j * 2 * .pi + 2.6 * t
+            let fill = color.toned(turn: 0, white: petalWhiteMixes[i % 3]).faded(alpha)
+            visit(Petal(position: CGPoint(x: x, y: y), scaleX: scaleX, scaleY: size, rotation: rotation, color: fill))
+        }
+    }
+
+    static func forEachHeart(
+        origin: CGPoint, color: KeyTaoIOSPressFx.Color, seed: Int,
+        ageMs: CGFloat, durationMs: CGFloat, visit: (Heart) -> Void
+    ) {
+        let heartSpan = durationMs - 200
+        guard heartSpan > 0 else { return }
+        for i in 0..<6 {
+            let p = progress(ageMs - 40 * CGFloat(i), heartSpan)
+            if p <= 0 || p >= 1 { continue }
+            let j = KeyTaoIOSPressFx.jitterValue(particle: i, seed: seed)
+            let pop = min(max(KeyTaoIOSPressFx.back(min(1, p / 0.3)), 0), 1.3)
+            let size = (11 + 8 * KeyTaoIOSPressFx.jitterValue(particle: 3 * i + 4, seed: seed)) * pop
+            let x = origin.x + (CGFloat(i) / 5 - 0.5) * 70 + 5 * sin(2 * .pi * (p + j))
+            let y = origin.y - 6 - (34 + 30 * j) * KeyTaoIOSPressFx.emphasizedEase(p)
+            let rotation = (j - 0.5) * 0.8
+            let alpha = p < 0.55 ? 1 : (1 - p) / 0.45
+            let fill = color.toned(turn: 0, white: heartWhiteMixes[i % 2]).faded(alpha)
+            visit(Heart(index: i, position: CGPoint(x: x, y: y), size: size, rotation: rotation, color: fill))
+        }
+    }
+
+    static func forEachCoin(
+        origin: CGPoint, color: KeyTaoIOSPressFx.Color, seed: Int,
+        ageMs: CGFloat, durationMs: CGFloat, visit: (Coin) -> Void
+    ) {
+        let t = progress(ageMs, durationMs)
+        let spreadEase = KeyTaoIOSPressFx.emphasizedEase(min(1, 1.3 * t))
+        let arc = (t - 0.4) / 0.4
+        let heightFactor = 1 - arc * arc
+        let alpha = t < 0.65 ? 1 : (1 - t) / 0.35
+        for i in 0..<5 {
+            let j = KeyTaoIOSPressFx.jitterValue(particle: i, seed: seed)
+            let size = 17 + 5 * KeyTaoIOSPressFx.jitterValue(particle: 3 * i + 4, seed: seed)
+            let flip = cos(2 * .pi * (1.6 * t + j))
+            let x = origin.x + ((CGFloat(i) / 4 - 0.5) * 128 + 14 * (j - 0.5)) * spreadEase
+            let y = origin.y - (30 + 30 * j) * heightFactor
+            let scaleX = size * (abs(flip) < 0.18 ? 0.18 : abs(flip))
+            let rotation = (j - 0.5) * 0.7
+            let fill = color.toned(turn: 0, white: flip > 0 ? 0.25 : 0).faded(alpha)
+            visit(Coin(position: CGPoint(x: x, y: y), scaleX: scaleX, scaleY: size, rotation: rotation, color: fill))
+        }
+    }
+
+    static func forEachLantern(
+        origin: CGPoint, color: KeyTaoIOSPressFx.Color, seed: Int,
+        ageMs: CGFloat, durationMs: CGFloat, visit: (Lantern) -> Void
+    ) {
+        let t = progress(ageMs, durationMs)
+        let alpha: CGFloat = t < 0.15 ? t / 0.15 : (t < 0.6 ? 1 : (1 - t) / 0.4)
+        let easeT = KeyTaoIOSPressFx.emphasizedEase(t)
+        let haloColor = color.toned(turn: 25, white: 0.2).faded(0.12 * alpha)
+        let bodyColor = color.faded(alpha)
+        let coreColor = color.toned(turn: 30, white: 0.6).faded(0.75 * alpha)
+        for i in 0..<3 {
+            let j = KeyTaoIOSPressFx.jitterValue(particle: i, seed: seed)
+            let size = 19 + 7 * KeyTaoIOSPressFx.jitterValue(particle: 3 * i + 4, seed: seed)
+            let phase = sin(2 * .pi * (t + j))
+            let x = origin.x + (CGFloat(i) / 2 - 0.5) * 78 + 3 * phase
+            let y = origin.y - 4 - (30 + 32 * j) * easeT
+            let sway = 0.12 * phase
+            let coreW = size * 0.42
+            let coreH = size * 0.5
+            let coreRect = CGRect(
+                origin: CGPoint(x: x - coreW / 2, y: y - size * 0.04 - coreH / 2),
+                size: CGSize(width: coreW, height: coreH)
+            )
+            visit(Lantern(
+                position: CGPoint(x: x, y: y),
+                size: size,
+                sway: sway,
+                haloColor: haloColor,
+                bodyColor: bodyColor,
+                coreRect: coreRect,
+                coreColor: coreColor
+            ))
+        }
+    }
+
+    static func forEachBoltStroke(
+        origin: CGPoint, color: KeyTaoIOSPressFx.Color, seed: Int,
+        ageMs: CGFloat, visit: (BoltStroke) -> Void
+    ) {
+        let step = max(0, Int(floor(ageMs / 55)))
+        let flicker = boltFlicker[min(step, boltFlicker.count - 1)]
+        let outerColor = color.faded(0.32 * flicker)
+        let innerColor = color.toned(turn: 0, white: 0.65).faded(flicker)
+        for i in 0..<4 {
+            let heading = CGFloat(i) * .pi / 2 + 1.1 * KeyTaoIOSPressFx.jitterValue(particle: i + step, seed: seed)
+            let rx = cos(heading)
+            let ry = sin(heading)
+            let sx = -ry
+            let sy = rx
+            let reach = 34 + 26 * KeyTaoIOSPressFx.jitterValue(particle: 2 * i + step + 1, seed: seed)
+            var points: [CGPoint] = []
+            points.reserveCapacity(6)
+            points.append(origin)
+            for k in 1...5 {
+                let sideOffset: CGFloat
+                if k == 5 {
+                    sideOffset = 0
+                } else {
+                    let sign: CGFloat = (k % 2 == 1) ? 1 : -1
+                    sideOffset = sign * (3 + 6 * KeyTaoIOSPressFx.jitterValue(particle: i + k + step, seed: seed))
+                }
+                let dist = reach * CGFloat(k) / 5
+                points.append(CGPoint(x: origin.x + rx * dist + sx * sideOffset,
+                                      y: origin.y + ry * dist + sy * sideOffset))
+            }
+            visit(BoltStroke(points: points, outerWidth: 6, outerColor: outerColor, innerWidth: 2, innerColor: innerColor))
+        }
+    }
+
+    static func forEachPixel(
+        origin: CGPoint, color: KeyTaoIOSPressFx.Color, seed: Int,
+        ageMs: CGFloat, durationMs: CGFloat, visit: (Pixel) -> Void
+    ) {
+        let t = progress(ageMs, durationMs)
+        let easeT = KeyTaoIOSPressFx.emphasizedEase(t)
+        let dropY = 16 * t * t
+        let alpha = 1 - floor(4 * t) / 4
+        for i in 0..<12 {
+            let j = KeyTaoIOSPressFx.jitterValue(particle: i, seed: seed)
+            let angle = CGFloat(i) * .pi / 6 + 0.5 * j
+            let dist = (28 + 26 * j) * easeT
+            let ax = origin.x + cos(angle) * dist
+            let ay = origin.y + sin(angle) * dist + dropY
+            let size: CGFloat = j > 0.5 ? 8 : 5
+            let rx = (ax / 4).rounded() * 4 - size / 2
+            let ry = (ay / 4).rounded() * 4 - size / 2
+            let fill = color.toned(turn: pixelHueTurns[i % 4]).faded(alpha)
+            let rect = CGRect(origin: CGPoint(x: rx, y: ry), size: CGSize(width: size, height: size))
+            visit(Pixel(rect: rect, color: fill))
+        }
+    }
+
+    private static func progress(_ timeMs: CGFloat, _ durationMs: CGFloat) -> CGFloat {
+        durationMs > 0 ? min(max(timeMs / durationMs, 0), 1) : 1
+    }
 }
 
 private func fraction(_ time: TimeInterval, _ duration: CGFloat) -> CGFloat {

@@ -494,6 +494,8 @@ fn validate_leaf(
                         | "outline"
                         | "labelPop"
                         | "colorCycle"
+                        | "shine"
+                        | "swing"
                 )
             })
             .map(|s| json!(s)),
@@ -510,11 +512,30 @@ fn validate_leaf(
                         | "wave"
                         | "ink"
                         | "charFly"
+                        | "firework"
+                        | "snow"
+                        | "petals"
+                        | "hearts"
+                        | "coins"
+                        | "lanterns"
+                        | "bolt"
+                        | "pixels"
                 )
             })
             .map(|s| json!(s)),
         "pressNeighbors" => text
-            .filter(|s| matches!(*s, "none" | "avoid" | "shrink" | "domino" | "shake"))
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "none"
+                        | "avoid"
+                        | "shrink"
+                        | "domino"
+                        | "shake"
+                        | "lightWave"
+                        | "rainbowWave"
+                )
+            })
             .map(|s| json!(s)),
         "commentPosition" => serde_json::from_value::<CommentPosition>(value.clone())
             .ok()

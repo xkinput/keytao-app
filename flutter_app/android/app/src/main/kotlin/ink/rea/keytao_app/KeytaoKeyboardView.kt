@@ -9323,9 +9323,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             val rect = key.rect
             val scaleX = slot.scale(horizontal = true).coerceAtMost(1f + dp(12f) / rect.width())
             val scaleY = slot.scale(horizontal = false).coerceAtMost(1f + dp(12f) / rect.height())
+            val turn = slot.turn
             val checkpoint = canvas.save()
             try {
                 if (scaleX != 1f || scaleY != 1f) canvas.scale(scaleX, scaleY, rect.centerX(), rect.centerY())
+                if (turn != 0f) canvas.rotate(turn, rect.centerX(), rect.centerY())
                 drawKey(canvas, slot.keyIndex, key, 0f, fx, slot)
             } finally {
                 canvas.restoreToCount(checkpoint)
@@ -9929,7 +9931,22 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             val overlay = KeytaoPressOverlay.parse(style.pressOverlay)
             val spawned = overlay != null && fx.spawnOverlay(overlay, style, touch.key.rect, x, y, eventTime, touch.pressFxSeed)
             val wave = overlay == KeytaoPressOverlay.WAVE && spawned
-            if ((style.pressNeighbors != "none" || wave) && !usesCategorizedSymbolKeyboard()) {
+            if ((style.pressNeighbors == "lightWave" || style.pressNeighbors == "rainbowWave") && !usesCategorizedSymbolKeyboard()) {
+                fx.startLightWave(
+                    style, x, y, eventTime, touch.pressFxSeed, keyRects.size,
+                    dp(theme.keyInsetXDp), dp(theme.keyInsetYDp),
+                ) { targetIndex, outRect ->
+                    val target = keyRects[targetIndex]
+                    if (target.role != KeyVisualRole.KEY || target.spec.stack.isNotEmpty() ||
+                        targetIndex == activeHandwritingPadIndex
+                    ) {
+                        -1f
+                    } else {
+                        outRect.set(target.rect)
+                        dp(resolvedKeyStyle(target.spec).cornerRadius)
+                    }
+                }
+            } else if ((style.pressNeighbors != "none" || wave) && !usesCategorizedSymbolKeyboard()) {
                 fx.startNeighbors(style, touch.key.rect, x, y, eventTime, wave, touchDown, keyboardHorizontalGap(), keyRects.size) { targetIndex ->
                     val target = keyRects[targetIndex]
                     target.rect.takeIf { targetIndex != index && target.spec.stack.isEmpty() && !fx.state.isHeld(targetIndex) }
