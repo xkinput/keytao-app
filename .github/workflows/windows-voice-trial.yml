@@ -1,6 +1,8 @@
 name: Windows voice trial
 
 'on':
+  push:
+    branches: [check/windows-voice-fixed]
   workflow_dispatch:
     inputs:
       release_tag:
@@ -36,11 +38,11 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Download installer artifact
-        if: ${{ inputs.artifact_name != '' }}
+        if: ${{ true }}
         uses: actions/download-artifact@v8
         with:
-          name: ${{ inputs.artifact_name }}
-          run-id: ${{ inputs.artifact_run_id }}
+          name: windows-x64
+          run-id: 53258616440
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: ${{ runner.temp }}\trial-installer
 
@@ -56,13 +58,13 @@ jobs:
             OutputDir  = $outDir
             Repository = $env:GITHUB_REPOSITORY
           }
-          if ("${{ inputs.artifact_name }}" -ne "") {
+          if ("windows-x64" -ne "") {
             $exe = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP "trial-installer") -Filter "*windows*setup*.exe" -Recurse -File | Select-Object -First 1
             if (-not $exe) {
               $exe = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP "trial-installer") -Filter "*.exe" -Recurse -File | Select-Object -First 1
             }
             if (-not $exe) {
-              throw "No installer .exe found inside downloaded artifact '${{ inputs.artifact_name }}'"
+              throw "No installer .exe found inside downloaded artifact 'windows-x64'"
             }
             $params.InstallerPath = $exe.FullName
           } elseif ("${{ inputs.installer_url }}" -ne "") {
