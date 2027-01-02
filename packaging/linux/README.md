@@ -1,50 +1,65 @@
 # Linux packages
 
 `scripts/build-linux.sh` builds the `key-tao` deb and rpm for the native
-architecture of the Docker builder. `packaging/linux/build-packages.sh` stages
-the tree and `packaging/linux/key-tao.spec` packages it as rpm.
+architecture of the Docker builder (`x86_64` → `x64`, `aarch64` → `arm64`).
+`scripts/container-build.sh` compiles the binaries and prepares the runtime
+closure; `packaging/linux/build-packages.sh` stages the tree and invokes
+`packaging/linux/key-tao.spec` for rpm and `dpkg-deb` for deb. Only deb and rpm
+are produced (no AppImage or tarball).
 
 ## Installed files
 
-- `/usr/lib/KeyTao/`: Flutter bundle, `keytao-ime`, `runtime/` (one stripped
-  `librime.so.1` with merged Lua/Octagram, OpenCC data and `rime-data`) and `rime-data -> runtime/rime-data`.
+- `/usr/lib/KeyTao/`:
+  - Flutter app bundle (`keytao-app`, `lib/`, `data/`, with unused Flutter fonts pruned by `scripts/prune-unused-flutter-fonts.py --keep-regular`).
+  - `keytao-ime`: Linux input method daemon.
+  - `keytao-voice`: offline speech recognition helper (no `/usr/bin/keytao-voice` symlink).
+  - `install-update`: root-authorized package upgrade helper (`packaging/linux/install-update.sh`).
+  - `runtime/`: `default-theme.yaml`, `rime-data/` (base Rime configs + OpenCC data), `lib/librime.so.1` (single stripped library with merged Lua, Octagram, and `ime_lm` modules), `lib/libjd-engine.so`, `libjd-engine-LICENSE.txt`, and `libjd-engine-SOURCE.txt`.
+  - `rime-data -> runtime/rime-data`.
 - `/usr/bin/keytao-app`, `/usr/bin/keytao-ime`: relative symlinks into
-  `/usr/lib/KeyTao`, so `current_exe()` and Dart `resolvedExecutable` find the
-  bundle root.
-- `/usr/share/applications/KeyTao.desktop`: app entry (`StartupWMClass=keytao-app`, registers `x-scheme-handler/keytao`).
-- `/usr/share/applications/keytao-wayland-launcher.desktop`: KDE virtual
-  keyboard entry.
-- `/usr/share/ibus/component/keytao.xml`: IBus component.
+  `/usr/lib/KeyTao`, so `current_exe()` and Dart `resolvedExecutable` resolve
+  the bundle root.
+- `/usr/share/applications/KeyTao.desktop`: app launcher (`StartupWMClass=keytao-app`, handles `x-scheme-handler/keytao`).
+- `/usr/share/applications/keytao-wayland-launcher.desktop`: KDE Virtual Keyboard entry (`X-KDE-Wayland-VirtualKeyboard=true`).
+- `/usr/share/ibus/component/keytao.xml`: IBus component (`keytao-ime --ibus-engine`).
 - `/etc/xdg/autostart/keytao-ime.desktop`: login autostart (`NotShowIn=GNOME;`).
 - `/usr/share/icons/hicolor/<size>/apps/keytao-app.png`.
 
-RPATHs: the app uses `$ORIGIN/lib`, bridge libraries `$ORIGIN:$ORIGIN/../runtime/lib`,
-and the daemon `$ORIGIN/runtime/lib`. KeyTao bundles librime.
+## Runtime & RPATHs
 
-The `ubuntu:24.04` builder runs `scripts/build-linux-librime.sh` with the pins in
-`scripts/librime-versions.env`; it does not install apt librime. Snappy remains a
-system dependency for existing compressed user dictionaries. On a runtime version
-change, the daemon redeploys existing schemes in a separate child process and
+- `keytao-app`: `$ORIGIN/lib`
+- Flutter bridge/native libraries (`lib/*.so*`): `$ORIGIN:$ORIGIN/../runtime/lib`
+- `keytao-ime`: `$ORIGIN/runtime/lib`
+- `runtime/lib/*.so*`: `$ORIGIN`
+- `keytao-voice`: RPATH stripped; links only standard system C/C++/runtime libraries (GLIBC version must not exceed `keytao-ime`) and loads PulseAudio dynamically.
+
+The `ubuntu:24.04` builder runs `scripts/build-linux-librime.sh` with pins from
+`scripts/librime-versions.env` (no apt librime). LevelDB, marisa, OpenCC, and
+yaml-cpp are linked statically into `librime.so.1`; Snappy remains a system
+runtime dependency for existing compressed user dictionaries. On a librime
+version change, `keytao-ime` redeploys existing schemes in a child process and
 reloads after success.
 
 ## Dependencies
 
-- deb: `libegl1, libgl1, procps` plus the direct shared-library dependencies
-  computed by `dpkg-shlibdeps`.
-- rpm: `gtk3, libEGL.so.1()(64bit), libGL.so.1()(64bit), (procps-ng or procps)` (see
-  `key-tao.spec`), plus directly linked libraries.
+- **deb** (`DEBIAN/control`):
+  - `Depends`: `libegl1, libgl1, procps` plus direct shared-library dependencies from `dpkg-shlibdeps`.
+  - `Recommends`: `libpulse0`.
+- **rpm** (`packaging/linux/key-tao.spec`):
+  - `Requires`: `gtk3, libEGL.so.1()(64bit), libGL.so.1()(64bit), (procps-ng or procps)` plus auto-detected shared libraries.
+  - `Recommends`: `pulseaudio-libs`.
 
 ## Versions
 
-File names keep the hyphen. Inside both packages a prerelease is written with
-`~` (`1:4.0.0~alpha.5`), which sorts before the final `1:4.0.0`. Never drop the
-epoch: up to 4.0.0-alpha.4 the packages had no epoch and wrote `4.0.0-alpha.4`
-(deb) and `4.0.0_alpha.4` (rpm), which both sort after `4.0.0`.
-`scripts/verify-linux-bundles.sh` checks the updates from those versions.
+Artifact file names keep the hyphen (e.g. `keytao-app-4.0.0-linux-x64.deb`).
+Inside deb and rpm metadata, prerelease hyphens become `~` with epoch `1`
+(e.g. `1:4.0.0~alpha.5`), sorting before `1:4.0.0`. Keep epoch `1`: packages up
+to `4.0.0-alpha.4` had no epoch and used `4.0.0-alpha.4` / `4.0.0_alpha.4`,
+which sort after `4.0.0`. `scripts/verify-linux-bundles.sh` checks upgrade
+ordering from those versions.
 
 ## Checks
 
-- `python3 packaging/linux/check.py`: offline staging and contract fixtures.
-- `scripts/build-linux.sh`: build both packages into `dist/`.
-- `scripts/verify-linux-bundles.sh [target/release/bundle] [<version>]`: recheck
-  the built packages inside the existing builder image.
+- `python3 packaging/linux/check.py`: offline staging fixtures and layout contract.
+- `scripts/build-linux.sh`: build and verify deb and rpm into `dist/`.
+- `scripts/verify-linux-bundles.sh [target/release/bundle] [<version>]`: re-verify built packages inside the existing builder image (metadata, dependencies/recommends, ELF RPATHs, merged Lua, Snappy, `libjd-engine.so`, `keytao-voice` linkage, and deb/rpm file parity).

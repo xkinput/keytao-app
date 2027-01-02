@@ -1,142 +1,111 @@
 # KeyTao 主题文件规范
 
-制作皮肤时使用 v3 主题源文件。可以从内置主题复制一份开始，边看桌面候选和手机键盘的预览，边对照下方字段表修改。[主题图鉴与编辑器截图](themes/README.md)
+制作皮肤时使用 v3 主题源文件（`themes/<id>.yaml`）。可以从内置主题复制一份开始，边看桌面候选和手机键盘预览边对照字段表修改。[主题图鉴与编辑器截图](themes/README.md)
 
-下文保留了主题系统的设计记录和分期。本文中的 `lib.rs` 指 [主题解析器](../crates/keytao-theme/src/lib.rs)。
+核心解析实现位于 [crates/keytao-theme/src/lib.rs](../crates/keytao-theme/src/lib.rs)、[source.rs](../crates/keytao-theme/src/source.rs)、[mobile_theme.rs](../crates/keytao-theme/src/mobile_theme.rs) 与 [theme_store.rs](../crates/keytao-theme/src/theme_store.rs)。
 
-> **主题源文件（v3）只存在于 `themes/<id>.yaml`。native 端读取的 `theme.yaml` 保持 v2 扁平结构，由 App “编译”生成。**
+> **主题源文件（v3）只存在于 `themes/<id>.yaml`。native 端读取的 `theme.yaml` 保持 v2 扁平结构，由 App 编译生成。**
 
-这样旧版 IME 二进制（例如 Windows 上宿主进程未重启、仍加载旧 TSF DLL 的情况）读到的仍是合法 v2 文件，外观正确；native 读取路径不改。
+这样旧版 IME 二进制（例如 Windows 上宿主进程未重启、仍加载旧 TSF DLL）读到的仍是合法 v2 文件，外观一致。
 
-图例：✓ 已渲染；◐ 部分渲染或借用别的字段；○ 本规范新增，尚未实现；— 不适用/无法控制。
-PC 列：M = macOS，W = Windows，Lp = Linux 自绘面板（`UiCapabilities::full_custom()`，`crates/keytao-linux-ime/src/panel.rs:674`），Lk = Linux kimpanel（`UiCapabilities::system_lookup_table()`，`crates/keytao-linux-ime/src/kimpanel.rs:194`，所有样式字段均不生效）。
-
-## 2.4.0 新增
-
-- 移动端按键支持[彩色发光和按下阴影色](#按键发光)，键盘可用[两色或三色背景渐变](#键盘背景渐变)。
-- Android 12+ 可选跟随系统壁纸的 [Material You](#material-you)。
-- 主题库分为[纯色、图片、DIY](#主题库分类)，新增 [13 款内置设计主题](themes/README.md#diy-设计主题)。
-- Android 和 iOS 可[直接在键盘里切换主题](#在键盘里切换主题)。
-- v3 主题支持在基础样式、键型和键类中配置[按键特效](#按键特效)，可在键盘编辑器的「效果测试」预览。
-- 按键阴影支持横向偏移，并可叠加一层[键帽高光](#新拟态与键帽高光)，做出新拟态和立体键帽。
-- 按键支持[两色或三色渐变底色](#渐变键帽)。
-- 可用 `keyRows` 按行、`keyIds` 按单键覆盖按键颜色，见 [B.7](#b7-按键样式与选择器)。
-- 键盘背景可叠加程序生成的[颗粒、点阵、方格或横纹纹理](#a3-mobile-键盘mobilekeyboard)，无需图片。
+图例：✓ 已渲染；◐ 部分受限或借用字段；— 不适用/无法控制。
+PC 列：M = macOS，W = Windows，Lp = Linux 自绘面板（`UiCapabilities::full_custom()`，`crates/keytao-linux-ime/src/panel.rs`），Lk = Linux kimpanel（`UiCapabilities::system_lookup_table()`，`crates/keytao-linux-ime/src/kimpanel.rs`，样式字段均不生效，下表省略）。
 
 ---
 
 ## A. 支持项罗列
 
-数值范围以 Rust 校验为准，移动端见 [`mobile_theme.rs` 的 `sanitize_mobile_number()`](../crates/keytao-theme/src/mobile_theme.rs)，桌面字段见 `source.rs` 和 `lib.rs`。超出范围会被限制到最近的边界，并写入导入报告。
+数值范围以 Rust 校验为准：PC 字段见 `lib.rs` 的 `PC_NUMBER_BOUNDS` 与 `source.rs`，移动端字段见 `mobile_theme.rs` 的 `sanitize_mobile_number()`。超出范围会被限制到最近边界，并写入导入报告。
 
 ### A.1 通用（`common`）
 
-| 项 | 字段 | 类型/取值 | 默认 | PC | Android | iOS | 现状 | 优先级 |
-|---|---|---|---|---|---|---|---|---|
-| 强调色 | `common.accentColor` | color | 未设 | M W Lp ✓，Lk — | ✓ | ✓ | 已有（`ui.accentColor`） | P0 |
-| 全局圆角 | `common.cornerRadius` | 0–28（`lib.rs:243-247`） | 未设 | M W Lp ✓ | ✓ | ✓ | 已有（`ui.cornerRadius`） | P0 |
-| 主背景色 | `common.backgroundColor` | color | 未设 | M W Lp ✓ | ✓ | ✓ | 已有（`ui.backgroundColor`），派生规则见 B.6 | P1 |
-| 字体族 | `common.font.family` | 逗号分隔字符串（回退链） | 未设（系统字体） | M W Lp ✓ | ✓ | ✓ | 格式见 B.8；按回退链取设备上第一款可用字体，链中都不可用时用同类字体或系统默认（见「衬线字体回退链」配方） | P1 |
-| 字重 | `common.font.weight` | ultralight\|thin\|light\|regular\|medium\|semibold\|bold\|heavy\|black | semibold | M✓ W✓ Lp✓ | ◐ | ◐ | 移动键帽继承此字重，但 semibold 在键帽上按 regular 绘制，其他档位原样生效；可用键帽的 `fontWeight` 覆盖。Android API 28 以下映射为普通或粗体 | P1 |
-| 主题身份 | `meta.id`、`name`、`author` | string | 必填 id、name | — | — | — | 新增 | P0 |
-| 外观适配 | `meta.appearance` | both\|light\|dark | 见 B.5 推断规则 | ✓ | ✓ | ✓ | 新增 | P0 |
-| 明暗变体 | `light:` / `dark:` 块 | 子树覆盖 | 无 | ✓ | ✓ | ✓ | 已有，作用范围扩大到 mobile | P0 |
-
-移动键盘使用解析后的字体族。可用字体取决于设备及键盘可访问的字体，详见[衬线字体回退链](#衬线字体回退链)。
+| 项 | 字段 | 类型/取值 | 默认 | PC | Android | iOS | 说明 |
+|---|---|---|---|---|---|---|---|
+| 强调色 | `common.accentColor` | color | 未设 | M W Lp ✓ | ✓ | ✓ | 派生选中、悬停与提示框强调色，见 B.6 |
+| 全局圆角 | `common.cornerRadius` | 0–28 | 未设 | M W Lp ✓ | ✓ | ✓ | 按比例派生面板、候选、翻页、模式提示与键帽圆角，见 B.6 |
+| 主背景色 | `common.backgroundColor` | color | 未设 | M W Lp ✓ | ✓ | ✓ | 派生规则见 B.6 |
+| 字体族 | `common.font.family` | 逗号分隔字符串（回退链） | 未设（系统字体） | M W Lp ✓ | ✓ | ✓ | 按回退链取设备上第一款可用字体（或用户导入字体），见 B.8 与[衬线字体回退链](#衬线字体回退链) |
+| 字重 | `common.font.weight` | `ultralight`\|`thin`\|`light`\|`regular`\|`medium`\|`semibold`\|`bold`\|`heavy`\|`black` | `semibold` | M W Lp ✓ | ✓ | ✓ | 移动键帽继承此字重，但 `semibold` 在键帽上按 `regular` 绘制，可用 `key.fontWeight` 覆盖；Android API 28 以下映射为普通或粗体 |
+| 主题身份 | `meta.id`、`name`、`author` | string | 必填 `id`、`name` | — | — | — | 命名与长度规则见 B.11、B.12 |
+| 外观适配 | `meta.appearance` | `both`\|`light`\|`dark` | 见 B.5 推断规则 | ✓ | ✓ | ✓ | 控制单外观锁定或明暗自适应 |
+| 明暗变体 | `light:` / `dark:` 块 | 子树覆盖 | 无 | ✓ | ✓ | ✓ | 可按同路径覆盖 `common`、`pc`、`mobile` |
 
 ### A.2 PC 候选面板（`pc`）
 
-| 项 | 字段 | 类型/取值 | 默认 | PC | 现状 | 优先级 |
-|---|---|---|---|---|---|---|
-| 排列方向 | `pc.panel.orientation` | vertical\|horizontal | horizontal | M W Lp ✓ | 已有 | P0 |
-| 面板背景 | `pc.panel.background` | color | `#F8FAFFF2` / dark `#171A20F2` | M W Lp ✓ | 已有 | P0 |
-| 候选框与模式提示背景图 | `pc.panel.backgroundImage` | 本地图片 ID | 无 | M W Lp ✓ | 各自居中裁切，填满对应面板 | P1 |
-| 面板渐变 | `pc.panel.backgroundGradient`、`backgroundGradientAngle` | 2–3 个 color，等距排列；0–360°（CSS 约定） | 无；180° | M W Lp ✓ | 候选框与模式提示都绘制。有背景图或启用磨砂、液态材质时用图片或纯色。未设 `background` 时取色标平均色 | P1 |
-| 面板顶部高光 | `pc.panel.highlightColor` | color | 无 | M W Lp ✓ | 边框内侧顶部的 1 px 亮线，到圆角处淡出 | P2 |
-| 面板边框色、宽 | `pc.panel.borderColor`、`borderWidth` | color、0–4 | `#B8C3D0`、1 | M W Lp ✓ | 已有 | P0 |
-| 面板圆角 | `pc.panel.cornerRadius` | 0–28 | 16 | M W Lp ✓ | 已有 | P0 |
-| 内边距 | `pc.panel.paddingX`、`paddingY` | 0–32、0–28 | 10、10 | M W Lp ✓ | 已有 | P0 |
-| 候选间距 | `pc.panel.gap` | 0–24 | 4 | M W Lp ✓ | 已有 | P0 |
-| 编码与候选的间距 | `pc.panel.preeditGap` | 0–48 | 10 | M W Lp ✓ | 已有 | P1 |
-| 编码行的左右留白 | `pc.panel.preeditPaddingX` | 0–28 | 无（0） | M W Lp ✓ | 加在 `paddingX` 之内，只移动编码 | P2 |
-| 编码行的最小高度 | `pc.panel.preeditMinHeight` | 0–48 | 无（文字高度） | M W Lp ✓ | 文字垂直居中 | P2 |
-| 尺寸限制 | `pc.panel.minWidth`、`maxWidth`、`maxHeight`、`screenMargin` | 0–480、160–2400、80–1600、0–40 | `minWidth` 为 0 时按内容宽度，其他见默认文件 | M W Lp ✓ | 已有，`maxWidth` 照常保留（B.4） | P2 |
-| 面板阴影 | `pc.panel.shadow` | bool | true | M✓ W○ Lp○ | 已有，Windows 未实现 | P1 |
-| 面板阴影层 | `pc.panel.shadowLayers` | 1–2 层，每层为 `{color, offsetY, blurRadius}`，偏移 0–16、模糊 0–32 | 一层默认阴影 | M W Lp ✓ | 第一层在最上面，与 CSS 相同。`shadow: false` 时不绘制 | P2 |
-| 候选字号 | `pc.font.size` | 10–36 | 20 | M W Lp ✓ | 已有（`font.size`） | P0 |
-| 序号、注释、编码字号 | `pc.font.labelSize`、`commentSize`、`preeditSize` | 9–28 | 15、16、15 | M W Lp ✓ | 已有 | P1 |
-| 候选底色 | `pc.candidate.background` | color | 见 `crates/keytao-theme/default-theme.yaml:42` | M W Lp ✓ | 已有（`lib.rs:409`） | P1 |
-| 候选文字色 | `pc.candidate.foreground` | color | `#263442` | M W Lp ✓ | 已有 | P0 |
-| 高亮候选文字和背景 | `pc.candidate.selectedForeground`、`selectedBackground` | color | `#243241`、`#E6F0FF` | M W Lp ✓ | 已有 | P0 |
-| 序号色（普通、高亮） | `pc.candidate.labelColor`、`selectedLabelColor` | color | `#7F8D9C`、accent | M W Lp ✓ | 已有 | P0 |
-| 注释色（普通、高亮） | `pc.candidate.commentColor`、`selectedCommentColor` | color | 以 YAML 为准（B.9） | M W Lp ✓ | 已有 | P0 |
-| 悬停背景 | `pc.candidate.hoverBackground` | color | `#F1F6FF` | M✓ W✓ Lp✓ | 已有 | P1 |
-| 高亮渐变 | `pc.candidate.selectedBackgroundGradient`、`selectedBackgroundGradientAngle` | 2–3 个 color；0–360° | 无；180° | M W Lp ✓ | 盖住 `selectedBackground`，手机候选栏默认沿用 | P2 |
-| 按下背景、文字 | `pc.candidate.pressedBackground`、`pressedForeground` | color | `#D4E7FF`、`#14233B` | M W Lp ✓ | 已有 | P2 |
-| 候选边框 | `pc.candidate.borderColor`、`selectedBorderColor`、`borderWidth` | color、0–3 | transparent、`#5DA7D7`、1 | M W Lp ✓ | 已有 | P1 |
-| 高亮圆角 | `pc.candidate.cornerRadius` | 0–24 | 11 | M W Lp ✓ | 已有 | P0 |
-| 候选内边距、行内距、最小高、最大宽 | `pc.candidate.paddingX/paddingY/inlineGap/minHeight/maxWidth` | 0–28、0–24、0–18、20–72、72–640 | 见默认文件 | M W Lp ✓ | 已有 | P2 |
-| 候选间分隔线 | `pc.candidate.separatorVisible`、`pc.candidate.separatorColor` | bool、color | 默认关闭；浅色 `#DCE7F7`，深色 `#343C47` | M W Lp ✓ | 编辑器支持开关、颜色与不透明度 | P2 |
-| 序号后缀 | `pc.candidate.labelSuffix` | ≤4 字素簇 | "." | M W Lp ✓ | 已有（`lib.rs:1005`） | P1 |
-| 翻页按钮 | `pc.navigation.foreground/disabledForeground/hoverBackground/buttonSize/cornerRadius`、`hideHorizontal`、`hideHorizontalEmbedded`、`hideVertical`、`hideVerticalEmbedded` | color、18–56、0–20、bool | 默认均显示；竖排非内嵌时位于顶部编码右侧，内嵌时位于底部 | M W Lp ✓（disabledForeground 仅 M） | 编辑器支持横/竖排 × 内嵌/非内嵌隐藏开关 | P2 |
-| 中英提示框 | `pc.modeHint.background/foreground/borderColor/borderWidth/fontSize/width/height/cornerRadius/shadow` | color、0–4、12–42、36–180、28–140、0–32 | 见默认文件 | M W Lp ✓ | 已有 | P1 |
-| 中英提示文字 | `pc.modeHint.chineseText`、`englishText` | ≤4 字素簇 | "中"、"英" | M W Lp ✓ | 已有 | P2 |
-| 提示时长 | `pc.modeHint.duration` | 0.15–4 秒 | 0.75 | M W Lp ✓ | 已有 | P2 |
+基础默认值来自 [default-theme.yaml](../crates/keytao-theme/default-theme.yaml)。
 
-Lk 列全部为 —，表中省略。
+| 项 | 字段 | 类型/取值 | 默认 | PC | 说明 |
+|---|---|---|---|---|---|
+| 排列方向 | `pc.panel.orientation` | `vertical`\|`horizontal` | `horizontal` | M W Lp ✓ | 横排或竖排候选框 |
+| 面板材质 | `pc.panel.material` | `flat`\|`frosted`\|`liquid` | `flat` | M W Lp ✓ | 磨砂与液态玻璃材质；启用材质或背景图时不画渐变与顶部高光 |
+| 面板背景 | `pc.panel.background` | color | 浅 `#F8FAFFF2` / 深 `#171A20F2` | M W Lp ✓ | 背景图存在时其 alpha 控制图片不透明度 |
+| 面板背景图 | `pc.panel.backgroundImage` | 图片 ID | 无 | M W Lp ✓ | 候选框与模式提示共用，各自居中裁切填满，见 B.8 |
+| 面板渐变 | `pc.panel.backgroundGradient`、`backgroundGradientAngle` | 2–3 个 color（`[]` 关闭）；0–360°（CSS 约定） | 无；180° | M W Lp ✓ | 候选框与模式提示均绘制；有背景图或非 `flat` 材质时回退为图片或纯色；未设 `background` 时取色标平均色 |
+| 面板顶部高光 | `pc.panel.highlightColor` | color | 无 | M W Lp ✓ | 边框内侧顶部 1 px 亮线，到圆角处淡出 |
+| 面板边框 | `pc.panel.borderColor`、`borderWidth` | color、0–4 | 浅 `#B8C3D0` / 深 `#3E4652`、1 | M W Lp ✓ | 外框描边 |
+| 面板圆角 | `pc.panel.cornerRadius` | 0–28 | 13 | M W Lp ✓ | 面板外圆角 |
+| 面板内边距 | `pc.panel.paddingX`、`paddingY`、`paddingTop/Bottom`、`paddingLeft/Right` | X/Left/Right 0–32；Y/Top/Bottom 0–28 | 8、8（四边继承轴值） | M W Lp ✓ | 显式单边优先于 `paddingX` / `paddingY` |
+| 候选间距 | `pc.panel.gap` | 0–24 | 3 | M W Lp ✓ | 候选项间距 |
+| 编码与候选间距 | `pc.panel.preeditGap` | 0–48 | 8 | M W Lp ✓ | 编码行与候选区间距 |
+| 编码行留白与最小高 | `pc.panel.preeditPaddingX`、`preeditMinHeight` | 0–28、0–48 | 无 | M W Lp ✓ | `preeditPaddingX` 叠加在 `paddingX` 之内；文字垂直居中 |
+| 尺寸限制 | `pc.panel.minWidth`、`maxWidth`、`maxHeight`、`screenMargin` | 0–480、160–2400、80–1600、0–40 | 0、320、460、8 | M W Lp ✓ | `minWidth` 为 0 时按内容宽度；`maxWidth` 为兼容保留字段（桌面宽度优先读本机 `ui.candidatePanelMaxWidth`） |
+| 面板阴影 | `pc.panel.shadow`、`shadowLayers` | bool；1–2 层 `{color, offsetY, blurRadius}`（偏移 0–16，模糊 0–32） | `true`；一层默认阴影 | M W Lp ✓ | 第一层在最上，与 CSS 一致；`shadow: false` 时不绘制 |
+| 候选字号 | `pc.font.size` | 10–36 | 17 | M W Lp ✓ | 候选词字号 |
+| 序号、注释、编码字号 | `pc.font.labelSize`、`commentSize`、`preeditSize` | 9–28 | 13、14、13 | M W Lp ✓ | 辅助文字字号 |
+| 候选底色 | `pc.candidate.background` | color | `transparent` | M W Lp ✓ | 普通候选项底色 |
+| 候选文字色 | `pc.candidate.foreground` | color | 浅 `#263442` / 深 `#EEF3F7` | M W Lp ✓ | 普通候选文字色 |
+| 高亮候选文字与底色 | `pc.candidate.selectedForeground`、`selectedBackground` | color | 浅 `#243241`、`#E6F0FF` / 深 `#FFFFFF`、`#2D4B63` | M W Lp ✓ | 选中候选项配色 |
+| 高亮渐变 | `pc.candidate.selectedBackgroundGradient`、`selectedBackgroundGradientAngle` | 2–3 个 color；0–360° | 无；180° | M W Lp ✓ | 盖住 `selectedBackground`，手机候选栏默认沿用 |
+| 高亮指示条色 | `pc.candidate.selectedIndicatorColor` | color | 无 | M W Lp ✓ | 选中候选侧边指示色，手机候选栏默认沿用 |
+| 序号色（普通、高亮） | `pc.candidate.labelColor`、`selectedLabelColor` | color | 浅 `#7F8D9C`、`#4A8DF6` / 深 `#9AA8B5`、`#B6E3FF` | M W Lp ✓ | 候选项编号颜色 |
+| 注释色（普通、高亮） | `pc.candidate.commentColor`、`selectedCommentColor` | color | 浅 `#3F4E5E`、`#2E3E50` / 深 `#C9D3DC`、`#E9F2FA` | M W Lp ✓ | 候选项注释颜色 |
+| 注释位置 | `pc.candidate.commentPosition` | `inline`\|`below` | `inline` | M W Lp ✓ | `below` 将注释排在词条下方，序号留在左侧 |
+| 悬停与按下配色 | `pc.candidate.hoverBackground`、`pressedBackground`、`pressedForeground` | color | 浅 `#F1F6FF`、`#D4E7FF`、`#14233B` / 深 `#222A33`、`#385873`、`#FFFFFF` | M W Lp ✓ | 鼠标悬停与点击反馈 |
+| 候选边框 | `pc.candidate.borderColor`、`selectedBorderColor`、`borderWidth` | color、color、0–3 | `transparent`、`#5DA7D7`、1 | M W Lp ✓ | 候选项描边 |
+| 候选圆角 | `pc.candidate.cornerRadius` | 0–24 | 9 | M W Lp ✓ | 候选项圆角 |
+| 候选尺寸与排布 | `pc.candidate.paddingX`、`paddingY`、`inlineGap`、`minHeight`、`maxWidth`、`verticalFullWidth` | 0–28、0–24、0–18、20–72、72–640、bool | 8、4、3、28、190、`false` | M W Lp ✓ | `verticalFullWidth` 让竖排候选项等宽铺满；`maxWidth` 为兼容保留字段 |
+| 候选分隔线 | `pc.candidate.separatorVisible`、`separatorColor` | bool、color | `false`；浅 `#DCE7F7` / 深 `#343C47` | M W Lp ✓ | 横排画竖线，竖排画横线 |
+| 序号后缀 | `pc.candidate.labelSuffix` | ≤4 字素簇 | `"."` | M W Lp ✓ | 紧跟序号的后缀字符 |
+| 翻页按钮 | `pc.navigation.foreground`、`disabledForeground`、`hoverBackground`、`buttonSize`、`cornerRadius`、`hideHorizontal`、`hideHorizontalEmbedded`、`hideVertical`、`hideVerticalEmbedded` | color、18–56、0–20、bool | 24、8、四个隐藏开关默认 `false` | M W Lp ✓（`disabledForeground` 仅 M） | 竖排非内嵌位于顶部编码右侧，内嵌位于底部 |
+| 中英提示框 | `pc.modeHint.background`、`foreground`、`textOutlineColor`、`borderColor`、`borderWidth`、`fontSize`、`width`、`height`、`cornerRadius`、`shadow` | color、0–4、10–42、28–180、22–140、0–32、bool | 见 `default-theme.yaml` | M W Lp ✓ | 切换中英文时短暂浮现的状态提示 |
+| 中英提示文字与时长 | `pc.modeHint.chineseText`、`englishText`、`duration` | ≤4 字素簇、0.15–4 秒 | `"中"`、`"英"`、0.75 | M W Lp ✓ | 自定义提示字样与停留时长 |
 
 ### A.3 Mobile 键盘（`mobile.keyboard`）
 
 按键样式字段集合记作 `KeyStyle`，定义见 B.7。
 
-| 项 | 字段 | 类型/取值 | 默认（派生见 B.6） | Android | iOS | 现状 | 优先级 |
-|---|---|---|---|---|---|---|---|
-| 键盘背景色 | `mobile.keyboard.background` | color | 渐变色标的平均色；无渐变时取 `pc.panel.background` 混 accent 7% | ✓ | ✓ | 纯色背景，也是渐变的回退色 | P0 |
-| 键盘背景图 | `mobile.keyboard.backgroundImage` | 本地图片 ID | 无 | ✓ | ✓ | 图片铺在键帽和候选栏下面 | P1 |
-| 键盘背景渐变 | `mobile.keyboard.backgroundGradient` | 2–3 个 color，等距排列 | 无 | ✓ | ✓ | Android、iOS 和 Flutter 预览按图片、渐变、纯色的顺序选择。变体可用 `[]` 关闭。未设 `background` 时以色标平均色作为纯色回退，色标 alpha 随 `backgroundOpacity` 缩放。旧版可使用显式 `background` 回退。 | P1 |
-| 键盘渐变方向 | `mobile.keyboard.backgroundGradientAngle` | 0–360°（CSS 约定） | 180°，从上到下 | ✓ | ✓ | 0° 向上，90° 向右 | P1 |
-| 背景整体不透明度 | `mobile.keyboard.backgroundOpacity` | 0–1 | 1 | ✓ | ✓ | 与各层背景色的 alpha 相乘 | P1 |
-| 键盘背景纹理 | `mobile.keyboard.backgroundTexture` | string，区分大小写：`none`、`grain`（颗粒）、`dots`（点阵）、`grid`（方格）、`scanlines`（横纹） | 无 | ○ | ○ | 程序生成，画在图片、渐变或纯色之上、按键之下。按键、扩展页面和候选栏不继承。变体可用 `none` 关闭。未知取值导入时丢弃 | P1 |
-| 纹理颜色 | `mobile.keyboard.backgroundTextureColor` | color，alpha 上限 `0x80` | 键盘背景（含渐变平均色）叠在外观底色上，亮度 ≥ 0.45 取 `#0000001F`，否则 `#FFFFFF1F` | ○ | ○ | alpha 随 `backgroundOpacity` 缩放 | P1 |
-| 纹理缩放 | `mobile.keyboard.backgroundTextureScale` | 0.5–2 | 1 | ○ | ○ | 缩放纹理单元 | P1 |
-| 按键底色 | `key.background` | color | B.6 | ✓ | ✓ | 支持半透明底色 | P0 |
-| 按键渐变 | `key.backgroundGradient`、`backgroundGradientAngle` | 2–3 个 color，等距排列；0–360°（CSS 约定） | 无；180° | ○ | ○ | 未按下时绘制，按下时用纯色 `pressedBackground`。未设 `background` 时取色标平均色。可设在 `key`、`keyTypes.*`、`keyClasses.*`，见 B.7 | P1 |
-| 按键文字色 | `key.foreground` | color | `pc.candidate.foreground` | ✓ | ✓ | 随按键样式叠加 | P0 |
-| 按键提示字色 | `key.hintForeground` | color | `pc.candidate.commentColor` | ✓ | ✓ | 随按键样式叠加 | P0 |
-| 按键圆角 | `key.cornerRadius` | 0–24 | `pc.candidate.cornerRadius × 10/11` | ✓ | ✓ | 可做方角、圆角和胶囊键帽 | P0 |
-| 按下底色、文字 | `key.pressedBackground`、`pressedForeground` | color | `pc.candidate.pressedBackground`、`pressedForeground` | ✓ | ✓ | 按住时使用，可按类型、键类和状态覆盖 | P0 |
-| 字符键 | `keyTypes.character.*` | KeyStyle | 继承 `key` | ✓ | ✓ | 作用于字符键等，见 B.7 | P0 |
-| 功能键 | `keyTypes.function.*` | KeyStyle | 柔和强调底色，见 B.6 | ✓ | ✓ | 按当前 action 类型取样式 | P0 |
-| 空格、回车、退格 | `keyTypes.space/enter/backspace.*` | KeyStyle | 继承 function | ✓ | ✓ | 可各自设置键帽样式 | P1 |
-| Shift | `keyTypes.shift.*` | KeyStyle | 继承 character | ✓ | ✓ | 可独立设置 Shift 样式 | P1 |
-| 强调键类 | `keyClasses.accent.*` | KeyStyle | 柔和强调底色，见 B.6 | ✓ | ✓ | 应用于 `style: accent` 的键 | P0 |
-| 选中态 | `keyStates.selected.*` | KeyStyle 颜色子集 | B.6 | ✓ | ✓ | 可覆盖颜色，包括阴影色 | P1 |
-| Shift 开 | `keyStates.shiftOn.*` | KeyStyle 颜色子集，仅作用于 shift 键 | 继承强调键类颜色；底色取 `key.background`，边框色取 `pc.candidate.selectedBorderColor` | ✓ | ✓ | 可覆盖颜色，包括阴影色 | P1 |
-| 按行配色 | `keyRows."0"`–`"7"`.* | KeyStyle 颜色子集 | 无 | ○ | ○ | 字母层中键值为单个 `a`–`z`、`0`–`9` 的字符键（不含 Shift），见 B.7 | P1 |
-| 单键配色 | `keyIds.<键值>`.* | KeyStyle 颜色子集，键值为 `a`–`z`、`0`–`9` | 无 | ○ | ○ | 按当前模式的键值匹配，见 B.7 | P1 |
-| 键帽内缩 | `mobile.keyboard.keyInsetX`、`keyInsetY` | 0–4 dp/pt | 0 | ✓ | ✓ | 只缩小画出的键帽，触摸范围不变 | P2 |
-| 回车箭头 | `mobile.keyboard.enterIcon` | bool | false | ✓ | ✓ | 把「换行」画成箭头，「发送」「搜索」等动作名仍显示文字 | P2 |
-| 按键气泡 | `mobile.keyboard.bubble.*` | `background`、`backgroundGradient`、`backgroundGradientAngle`、`foreground`、`borderColor`、`cornerRadius` 0–48、`shadowLayers`、`width` 与 `height` 0–96、`gap` -12–16、`fontSize` 16–48 | 未设 `bubble` 时沿用按下的键帽 | ✓ | ✓ | `width`、`height` 为 0 时跟随按键大小；`gap` 是气泡与按键的距离，负值为重叠。Android 需 API 28 才绘制阴影 | P2 |
-| 按键边框 | `key.borderColor`、`borderWidth` | color、0–2 | light `#1A222C1C`，dark `#FFFFFF16`（iOS `#FFFFFF17`）；宽 1 | ✓ | ✓ | 随按键样式叠加 | P1 |
-| 按键阴影 | `key.shadowColor`、`shadowOffsetX`、`shadowOffsetY` | color、-4–4、0–4 | `#1A222C1C`、0、1.6 | ◐ | ◐ | 彩色阴影，正值向右、向下。原生端暂未绘制 `shadowOffsetX` | P1 |
-| 阴影模糊 | `key.shadowBlur` | 0–8 | 0 | ✓（API 28+） | ✓ | 垂直偏移为 0 时可绘制环绕键帽的发光 | P1 |
-| 按下阴影色 | `key.pressedShadowColor` | color | 沿用 `shadowColor` | ✓ | ✓ | 按住时切换为此阴影色 | P1 |
-| 键帽高光 | `key.highlightColor`、`highlightOffsetX`、`highlightOffsetY`、`highlightBlur` | color、-4–4、-4–4、0–8 | 无高光 | ○ | ○ | 按下换色时不绘制（含下沉、缩放）；上浮、光晕等不换色的按键特效保留高光，见 B.7 | P1 |
-| 键帽特效 | `pressEffect` | string，区分大小写，13 种效果及 `none`，见 B.7 | `sink` | ○ | ○ | `key`、`keyTypes.*`、`keyClasses.*` | P1 |
-| 叠加特效 | `pressOverlay` | string，区分大小写，16 种效果及 `none`，见 B.7 | `none` | ○ | ○ | `key`、`keyTypes.*`、`keyClasses.*` | P1 |
-| 邻键特效 | `pressNeighbors` | string，区分大小写，6 种效果及 `none`，见 B.7 | `none` | ○ | ○ | `key`、`keyTypes.*`、`keyClasses.*` | P1 |
-| 按压时长 | `pressDuration` | number，0–200 ms | 80 ms | ○ | ○ | `key`、`keyTypes.*`、`keyClasses.*` | P1 |
-| 特效色 | `pressEffectColor` | color，见 B.7 | 启用特效时取当前外观的强调色 | ○ | ○ | `key`、`keyTypes.*`、`keyClasses.*`、`keyStates.*` | P1 |
-| 字号缩放 | `key.fontScale`、`hintFontScale` | 0.8–1.3 | 1.0 | ✓ | ✓ | 分别缩放键字和提示字 | P1 |
-| 上下滑提示字 | `key.swipeHintForeground`、`swipeHintVisible` | color、bool | `hintForeground`、true | ◐ | ◐ | 新增（布局来源 `crates/keytao-theme/src/mobile_layout.rs:83,85`） | P1 |
-| 工具栏 | `mobile.keyboard.toolbar.background`、`foreground`、`selectedForeground` | color | transparent、`pc.candidate.foreground`、`pc.candidate.selectedForeground` | ✓ | ✓ | 工具栏按钮也绘制按键阴影（含光晕） | P1 |
-| 扩展页面背景 | `mobile.keyboard.pageBackground` | color | `mobile.keyboard.background` | ◐ | ◐ | 新增（openPage：剪贴板、更多面板） | P1 |
-| 浮动键盘外框 | `mobile.keyboard.floating.borderColor`、`shadowColor` | color | 同 `key.borderColor`、transparent | ◐ | ◐ | 新增 | P1 |
-| Android 导航栏区域 | 无字段 | — | 取 `mobile.keyboard.background` | ◐ | — | 行为约定 | P1 |
-| iOS 地球、麦克风区域 | 无字段 | — | 系统绘制 | — | — | 主题无法控制 | — |
-| 键盘几何 | `height`、`horizontalGap`、`verticalGap`、`outerInset`、`maxKeyHeight` | — | — | ✓ | ✓ | 已有，**留在 keyboard.yaml，不进主题** | — |
+| 项 | 字段 | 类型/取值 | 默认（派生见 B.6） | Android | iOS | 说明 |
+|---|---|---|---|---|---|---|
+| 键盘背景色 | `mobile.keyboard.background` | color | 渐变色标平均色；无渐变时取 `pc.panel.background` 混 accent 7% | ✓ | ✓ | 纯色背景，也是渐变的回退色 |
+| 键盘背景图 | `mobile.keyboard.backgroundImage` | 图片 ID | 无 | ✓ | ✓ | 铺在键帽和候选栏下方，见 B.8 |
+| 键盘背景渐变 | `mobile.keyboard.backgroundGradient`、`backgroundGradientAngle` | 2–3 个 color（`[]` 关闭）；0–360°（CSS 约定） | 无；180°（从上到下） | ✓ | ✓ | 按图片 → 渐变 → 纯色顺序选择；未设 `background` 时以平均色回退；色标 alpha 随 `backgroundOpacity` 缩放 |
+| 背景整体不透明度 | `mobile.keyboard.backgroundOpacity` | 0–1 | 1 | ✓ | ✓ | 统一缩放各层背景、渐变色标和纹理颜色的 alpha |
+| 键盘背景纹理 | `mobile.keyboard.backgroundTexture`、`backgroundTextureColor`、`backgroundTextureScale` | `none`\|`grain`\|`dots`\|`grid`\|`scanlines`（区分大小写）；color（alpha 上限 `0x80`）；0.5–2 | 无；亮度 ≥ 0.45 取 `#0000001F`，否则 `#FFFFFF1F`；1 | ✓ | ✓ | 程序生成，画在图片/渐变/纯色之上、按键之下；扩展页面与候选栏不继承；变体可用 `none` 关闭 |
+| 键帽表面模式 | `mobile.keyboard.keySurface` | `flat` | 无 | ✓ | ✓ | 校验仅接受 `flat` |
+| 交互动效时长 | `mobile.keyboard.motion.keyPressDuration`、`panelTransitionDuration`、`tabSwitchDuration`、`popupEnterDuration` | 0–250、0–500、0–400、0–350 ms（0 为关闭） | 95、220、180、140 ms | ✓ | ✓ | 按键过渡、面板切换、标签切换与长按弹窗入场时长，默认缓动 `cubic-bezier(0.22, 1.0, 0.36, 1.0)` |
+| 按键底色与渐变 | `key.background`、`backgroundGradient`、`backgroundGradientAngle` | color；2–3 个 color（`[]` 关闭）；0–360° | B.6；无；180° | ✓ | ✓ | 未按下时画渐变，按下时用 `pressedBackground`；可设在 `key`、`keyTypes.*`、`keyClasses.*`、`keyStates.*` |
+| 按键文字与提示字色 | `key.foreground`、`hintForeground` | color | `pc.candidate.foreground`、`commentColor` | ✓ | ✓ | 随按键样式层叠加 |
+| 按键圆角 | `key.cornerRadius` | 0–24 | `pc.candidate.cornerRadius × 10/9` | ✓ | ✓ | 可做方角、圆角和胶囊键帽 |
+| 按下底色、文字 | `key.pressedBackground`、`pressedForeground` | color | `pc.candidate.pressedBackground`、`pressedForeground` | ✓ | ✓ | 按住时使用，可按类型、键类和状态覆盖 |
+| 按键边框 | `key.borderColor`、`borderWidth` | color、0–2 | 浅 `#1A222C1C`、深 `#FFFFFF16`（iOS `#FFFFFF17`）；1 | ✓ | ✓ | 随按键样式层叠加 |
+| 按键阴影 | `key.shadowColor`、`shadowOffsetX`、`shadowOffsetY`、`shadowBlur`、`pressedShadowColor` | color、-4–4、0–4、0–8、color | `#1A222C1C`、0、1.6、0、沿用 `shadowColor` | ✓（模糊需 API 28+） | ✓ | `shadowOffsetY: 0` 搭配 `shadowBlur` 可画彩色发光；正值向右、向下 |
+| 键帽高光 | `key.highlightColor`、`highlightOffsetX`、`highlightOffsetY`、`highlightBlur` | color、-4–4、-4–4、0–8 | 无高光 | ✓（模糊需 API 28+） | ✓ | 配合右下阴影可做新拟态与立体键帽；按下换色时不画，不换色特效保留 |
+| 按键特效 | `pressEffect`、`pressOverlay`、`pressNeighbors`、`pressDuration`、`pressEffectColor` | 13 种键帽 / 16 种叠加 / 6 种邻键及 `none`；0–200 ms；color | `sink`、`none`、`none`、80 ms、启用特效时取强调色 | ✓ | ✓ | 规则与常量见 B.7，编辑器「效果测试」可预览 |
+| 字号缩放与字重 | `key.fontScale`、`hintFontScale`、`fontWeight` | 0.8–1.3、0.8–1.3、9 档字重 | 1.0、1.0、继承 `common.font.weight` | ✓ | ✓ | 分别缩放键字和提示字 |
+| 上下滑提示字 | `key.swipeHintForeground`、`swipeHintVisible` | color、bool | `hintForeground`、`true` | ✓ | ✓ | 仅设在基础 `key` |
+| 键型样式 | `keyTypes.character/function/space/enter/backspace/shift.*` | `KeyStyle` | 见 B.6、B.7 | ✓ | ✓ | 按当前模式生效命令决定；`space`/`enter`/`backspace` 继承 `function`，`shift` 继承 `character` |
+| 强调键类 | `keyClasses.accent.*` | `KeyStyle` | 柔和强调底色，见 B.6 | ✓ | ✓ | 应用于布局中 `style: accent` 的键 |
+| 状态样式 | `keyStates.selected.*`、`keyStates.shiftOn.*` | `KeyStyle` 颜色子集 + 渐变 | B.6 | ✓ | ✓ | `shiftOn` 仅作用于 shift 键；可覆盖颜色、阴影色、高光色、特效色与渐变 |
+| 按行、单键配色 | `keyRows."0"`–`"7".*`、`keyIds.<键值>.*` | `KeyStyle` 颜色子集 | 无 | ✓ | ✓ | 仅匹配 `a`–`z`、`0`–`9` 字符键，见 B.7 |
+| 键帽内缩与回车箭头 | `mobile.keyboard.keyInsetX`、`keyInsetY`、`enterIcon` | 0–4 dp/pt、bool | 0、0、`false` | ✓ | ✓ | 内缩只缩小绘制区域，触摸范围不变；`enterIcon` 把「换行」画成箭头 |
+| 按键气泡 | `mobile.keyboard.bubble.*` | `background`、`backgroundGradient`、`backgroundGradientAngle`、`foreground`、`borderColor`、`cornerRadius` 0–48、`shadowLayers`、`width`/`height` 0–96、`gap` -12–16、`fontSize` 16–48 | 未设 `bubble` 时沿用按下键帽 | ✓（阴影需 API 28+） | ✓ | `width`/`height` 为 0 时跟随按键大小；`gap` 负值为重叠 |
+| 工具栏 | `mobile.keyboard.toolbar.background`、`foreground`、`selectedForeground`、`buttonBackground`、`buttonBorderColor`、`activeBackground`、`selectedBackground`、`pressedBackground`、`activeBorderColor`、`buttonBorderWidth`（0–2）、`buttonCornerRadius`（0–24） | color、number | 背景 `transparent`，其余继承 `pc.candidate.*`、强调表面与基础 `key` | ✓ | ✓ | 工具栏按钮沿用基础 `key` 阴影绘制逻辑 |
+| 扩展页面背景 | `mobile.keyboard.pageBackground` | color | `mobile.keyboard.background` | ✓ | ✓ | 剪贴板、功能面板等扩展页面底色 |
+| 浮动键盘外框 | `mobile.keyboard.floating.borderColor`、`shadowColor` | color | 同 `key.borderColor`、`transparent` | ✓ | ✓ | 浮动模式边框与阴影 |
+| 系统保留区域 | 无字段 | — | Android 导航栏取 `mobile.keyboard.background`；iOS 地球/麦克风由系统绘制 | ◐ | — | 行为约定 / 系统控制 |
+| 键盘几何 | `height`、`horizontalGap`、`verticalGap`、`outerInset`、`maxKeyHeight` | — | — | ✓ | ✓ | **留在 `keyboard.yaml`，不进主题** |
 
-纹理图块（各端使用同一套整数运算）：
+纹理图块（各端使用同一套整数运算，见 `KeytaoTexture.kt`、`KeyTaoIOSTexture.swift`、`keyboard_texture.dart`）：
 
 - `cell = max(1, floor(scale·density+0.5))`，单位为设备像素。之后全用整数运算，`/` 为向下取整的整除，A 为渲染 JSON 中 `backgroundTextureColor` 的 alpha；
 - 图块为正方形，边长：grain `n·cell`（`n = min(64, 256/cell)`），dots `8·cell`，grid `16·cell`，scanlines `3·cell`；
@@ -147,56 +116,54 @@ Lk 列全部为 —，表中省略。
 
 ### A.4 Mobile 候选栏（`mobile.candidateBar`）
 
-| 项 | 字段 | 类型/取值 | 默认 | Android | iOS | 现状 | 优先级 |
-|---|---|---|---|---|---|---|---|
-| 栏背景 | `background` | color | transparent | ◐ | ◐ | 新增 | P0 |
-| 单个普通候选底色 | `itemBackground` | color | 见 B.6 | ✓ | ✓ | 可单独调透明度，让背景图透出 | P1 |
-| 候选文字色、高亮色 | `foreground`、`selectedForeground`、`selectedBackground` | color | 继承 `pc.candidate.*` | ◐ | ◐ | 新增（现在直接用 pc 值） | P0 |
-| 注释色 | `commentColor` | color | 继承 `pc.candidate.commentColor` | ◐ | ◐ | 新增 | P1 |
-| 字号缩放 | `fontScale` | 0.8–1.3 | 1.0 | ◐ | ◐ | 新增 | P0 |
-| 显示注释 | `showComment` | bool | true | ◐ | ◐ | 新增 | P1 |
-| 编码行 | `preeditForeground`、`preeditBackground` | color | 继承 `candidate.foreground`、transparent | ◐ | ◐ | 新增 | P1 |
-| 展开候选面板背景 | `expandedBackground` | color | `mobile.keyboard.background` | ◐ | ◐ | 新增 | P2 |
-| 高亮渐变 | `selectedBackgroundGradient`、`selectedBackgroundGradientAngle` | 2–3 个 color；0–360° | 继承 `pc.candidate.*` | ✓ | ✓ | 液态材质用纯色 | P2 |
-| 序号后缀、字号 | `labelSuffix`、`labelFontSize` | ≤4 字素簇、9–24 | 继承 `pc.candidate.labelSuffix`、14 | ✓ | ✓ | 字号随候选字号缩放 | P2 |
-| 候选间分隔线 | `separatorColor` | color | 无 | ✓ | ✓ | 1×22 的竖线，画在间距中央，高亮候选两侧不画 | P2 |
-| 栏高 | `candidateBarHeight` | — | 52 | ✓ | ✓ | 已有，**留在 keyboard.yaml** | — |
+| 项 | 字段 | 类型/取值 | 默认 | Android | iOS | 说明 |
+|---|---|---|---|---|---|---|
+| 栏材质与背景 | `material`、`background` | `flat`\|`frosted`\|`liquid`、color | `flat`、`transparent` | ✓ | ✓ | 液态材质时高亮用纯色 |
+| 普通候选项底色 | `itemBackground` | color | 继承 `pc.candidate.background`（iOS 继承 `key.background`） | ✓ | ✓ | 可调低透明度让背景图透出 |
+| 候选文字与高亮色 | `foreground`、`selectedForeground`、`selectedBackground` | color | 继承 `pc.candidate.*` | ✓ | ✓ | 候选栏词条配色 |
+| 高亮渐变与指示条 | `selectedBackgroundGradient`、`selectedBackgroundGradientAngle`、`selectedIndicatorColor` | 2–3 个 color；0–360°；color | 继承 `pc.candidate.*` | ✓ | ✓ | 液态材质用纯色 |
+| 序号与注释色 | `labelColor`、`selectedLabelColor`、`commentColor`、`selectedCommentColor` | color | 继承 `pc.candidate.*` | ✓ | ✓ | 序号与注释颜色 |
+| 候选项边框与尺寸 | `borderColor`、`selectedBorderColor`、`borderWidth`（0–2）、`selectedBorderWidth`（0–3）、`cornerRadius`（0–24）、`paddingX`（0–28）、`inlineGap`（0–18） | color、number | 边框宽 1 / `max(pc.borderWidth, 1)`，圆角 `pc.cornerRadius × 8/9`，`paddingX` 限 7–9，`inlineGap` 限 2–4 | ✓ | ✓ | 手机候选栏词条样式 |
+| 字号与注释排布 | `fontScale`（0.8–1.3）、`commentFontSize`（9–24）、`showComment`、`commentPosition`（`inline`\|`below`） | number、bool、enum | 1.0、未设（跟随候选字号缩放）、`true`、继承 `pc.candidate.commentPosition` | ✓ | ✓ | 缩放词条字号与控制注释位置 |
+| 序号后缀与字号 | `labelSuffix`、`labelFontSize` | ≤4 字素簇、9–24 | 继承 `pc.candidate.labelSuffix`、14 | ✓ | ✓ | 字号随候选字号缩放 |
+| 编码行 | `preeditForeground`、`preeditBackground` | color | 继承 `pc.candidate.foreground`（iOS 为 `labelColor`）、`transparent` | ✓ | ✓ | 键盘上方编码行配色 |
+| 候选分隔线 | `separatorColor` | color | 无 | ✓ | ✓ | 1×22 竖线画在间距中央，高亮候选两侧不画 |
+| 展开面板背景 | `expandedBackground` | color | `mobile.keyboard.background` | ✓ | ✓ | 展开更多候选时的面板背景 |
+| 栏高 | `candidateBarHeight` | — | 50 | ✓ | ✓ | **留在 `keyboard.yaml`，不进主题** |
 
-### A.5 不属于主题的现有设置
+### A.5 不属于主题的本机设置
 
-`ui.colorScheme`、`ui.embeddedComposition`、`ui.hideCandidatePanel`、`ui.showTrayModeIndicator` 是本机设置。它们**留在 theme.yaml 的 `ui:` 原位**，不进主题源文件、不参与分享。按键音、振动、按键气泡等行为设置不在本规范范围内。
+`ui.colorScheme`、`ui.embeddedComposition`、`ui.hideCandidatePanel`、`ui.showTrayModeIndicator`、`ui.candidatePanelMaxWidth` 是本机设置，留在 `theme.yaml` 的 `ui:` 原位，不进主题源文件、不参与分享。按键音、振动、按键气泡开关等行为设置同样不在主题规范范围内。
 
 ---
 
-## B. 主题文件规范 v1（源文件 `version: 3`）
+## B. 主题文件规范（源文件 `version: 3`）
 
 ### B.1 格式
 
-- **主题源文件** `themes/<id>.yaml`：YAML，`version: 3`。只在本机落盘，手写用户可以加注释。
+- **主题源文件** `themes/<id>.yaml`：YAML，`version: 3`。只在本机落盘，手写可加注释。
 - **分享与粘贴导入**：只接受分享串或 JSON（`serde_json`），见 C.1。
-- 键名沿用现有 camelCase。现有别名 `mode_hint`、`night`（`lib.rs:1166,1173`）继续接受，导出只写规范名。
+- 键名使用 camelCase。兼容别名 `mode_hint`、`night`（见 `source::normalize_aliases`），导出只写规范名。
 
 ### B.2 文件与职责
 
 | 文件 | 内容 | 写入方 | 是否分享 |
 |---|---|---|---|
-| `themes/<id>.yaml`（用户数据目录下新增） | 主题源：`version: 3`、`meta`、`common`、`pc`、`mobile`、`light`、`dark` | App 编辑器、导入 | 是 |
+| `themes/<id>.yaml` | 主题源：`version: 3`、`meta`、`common`、`pc`、`mobile`、`light`、`dark` | App 编辑器、导入 | 是 |
 | `themes/.theme-adjustments.json` | 每个主题 ID 的快捷调整记录（`accentColor`、`backgroundColor`、`cornerRadius`、`fontFamily`、`fontWeight`、`fontSize`、`orientation`；未选主题使用键 `default`） | 快捷控件、同步 | 仅当前主题记录随账号同步 |
-| `theme.yaml`（现有路径，`lib.rs:651-675`） | 编译产物：v2 扁平结构 + 可选 `mobile:` 块 + 顶层 `themeId`、`themeHash`；`ui:` 只保留 A.5 的本机设置 | 只由编译器写 | 否 |
-| `keyboard.yaml` | 布局与几何 | 现有 | 否（v1） |
+| `theme.yaml` | 编译产物：v2 扁平结构 + `mobile:` + `themeId`、`themeHash`、`compiledHash`、`resolvedUi`；`ui:` 只保留 A.5 的本机设置 | 只由编译器写 | 否 |
+| `keyboard.yaml` | 布局与几何 | `keyboard_store` | 否 |
 
-**快捷调整与绘制源**：实际绘制与编译的源始终由纯函数 `adjusted(source, record)` 从未改动主题源与 `themes/.theme-adjustments.json` 实时算出，与设置顺序无关；重置仅移除对应键，不复制主题也不写入主题源文件。写盘顺序为先写 `.theme-adjustments.json` 再原子写 `theme.yaml`，中途崩溃后启动自动修复。进入完整主题编辑器首次编辑、复制、导出或分享到市场时，当前调整会烘焙进源中，产物不再携带独立记录；删除或覆盖导入主题时一并清除其记录。
+**快捷调整与绘制源**：实际绘制与编译的源由纯函数从主题源与 `themes/.theme-adjustments.json` 实时算出，与设置顺序无关；重置仅移除对应键，不复制主题也不改源文件。写盘先写 `.theme-adjustments.json` 再原子写 `theme.yaml`。进入完整主题编辑器首次编辑、复制、导出或分享到市场时，当前调整会烘焙进源中；删除或覆盖导入主题时一并清除其记录。
 
-**编译（应用主题）**：Rust 新增 `compile_theme(source, base_theme_yaml) -> theme.yaml`：
+**编译（应用主题）**：`source::compile_theme(source, base_theme_yaml)`：
 1. 对 light、dark 各解析一次 v3 源，得到两份 `ResolvedImeTheme`。
-2. 写出 v2 扁平文件：基础层 = light 解析结果的全部显式字段，`dark:` = dark 解析结果的全部显式字段，`mobile:` 与 `dark.mobile:` 同理。`ui:` 中**不写** `accentColor`、`cornerRadius`、`backgroundColor`（已烘焙进各字段），保留现有本机设置。
-3. 写 `version: 2`、`themeId`、`themeHash = sha256(canonical_json(source))` 的前 16 位十六进制。
+2. 写出 v2 扁平文件：基础层 = light 解析结果的显式字段，`dark:` = dark 解析结果的显式字段，`mobile:` 与 `dark.mobile:` 同理。`ui:` 中不写已烘焙的 `accentColor`、`cornerRadius`、`backgroundColor`，保留本机设置。
+3. 写入 `version: 2`、`themeId`、`themeHash`（源文件 canonical JSON 的 SHA-256 前 16 位十六进制）、`compiledHash`（编译外观字段哈希）与 `resolvedUi`。
 
-因为两种外观都写满显式字段，旧解析器（先内置默认 base+dark，再用户 base+dark，`lib.rs:806-841`）得到的结果与新解析器逐字段相同。旧解析器遇到未知的 `mobile:`、`themeId`、`themeHash` 会忽略（`PartialTheme` 未启用 `deny_unknown_fields`）。
+App 升级后启动时会自动重新编译当前主题，使新版默认值生效。
 
-App 版本升级后在启动时重新编译一次当前主题，让新版内置默认值生效。
-
-**真源冲突**：应用主题前，先读 theme.yaml 的内容，按编译规则重算一次 hash 与 `themeHash` 比对。不一致说明用户手改过 theme.yaml，弹出：**另存为新主题**（把当前 theme.yaml 按 B.4 迁移成新源文件）或**丢弃手改**。
+**真源冲突**：应用主题前比对编译外观与 `themeHash`/`compiledHash`，不一致说明用户手改过 `theme.yaml`，提示**另存为新主题**（默认，按 B.4 迁移成新源文件）或**丢弃手改**。
 
 ### B.3 顶层结构（源文件）
 
@@ -219,281 +186,245 @@ dark:
   common: { accentColor: "#92B8F5" }
 ```
 
-`pc` 可包含 `font`、`panel`、`candidate`、`navigation`、`modeHint`。`mobile` 可包含 `keyboard` 和 `candidateBar`，字段见 A.3、A.4 和 B.7。`light` 与 `dark` 可分别覆盖 `common`、`pc`、`mobile`。
+`pc` 包含 `font`、`panel`、`candidate`、`navigation`、`modeHint`。`mobile` 包含 `keyboard`、`candidateBar`。`light` 与 `dark` 可分别覆盖 `common`、`pc`、`mobile`。
 
-`THEME_SCHEMA_VERSION`（`lib.rs:38`）保持 2，它描述的是 theme.yaml 与 resolved JSON；新增常量 `THEME_SOURCE_VERSION = 3`，用于源文件和分享串前缀。
+`THEME_SCHEMA_VERSION` 保持 `2`（描述 `theme.yaml` 与 resolved JSON），`THEME_SOURCE_VERSION` 为 `3`（用于源文件和分享串前缀）。
 
 ### B.4 从 v2 迁移与写回函数
 
-**迁移入口**：首次启动新版 App 时，当前 theme.yaml 迁移为 `themes/my.current.yaml`，然后编译回 theme.yaml。迁移是一次性的。
+**迁移入口**：存在历史手改 `theme.yaml` 且未迁移时，由 `theme_store::migrate_v2_theme` 迁移为 `themes/my.current.yaml` 再编译回 `theme.yaml`。
 
 字段映射：
 
 | v2 | v3 源 |
 |---|---|
 | `ui.accentColor` / `cornerRadius` / `backgroundColor` | `common.*` |
-| `ui.colorScheme`、`nightMode`、`embeddedComposition`、`hideCandidatePanel`、`showTrayModeIndicator` | 留在 theme.yaml `ui:`，不进源 |
+| `ui.colorScheme`、`nightMode`、`embeddedComposition`、`hideCandidatePanel`、`showTrayModeIndicator`、`candidatePanelMaxWidth` | 留在 `theme.yaml` `ui:`，不进源 |
 | `font.family`、`weight` | `common.font.*` |
 | `font.size`、`labelSize`、`commentSize`、`preeditSize` | `pc.font.*` |
 | `panel`、`candidate`、`navigation`、`modeHint`（含 `maxWidth`） | `pc.*` |
 | `dark:` / `light:` 下的同名块 | `dark.pc.*` / `light.pc.*` |
-| `keyboard:`（旧布局块，`lib.rs:1171`） | 迁出到 keyboard.yaml（仅当 keyboard.yaml 不存在） |
+| `keyboard:`（旧布局块） | 迁出到 `keyboard.yaml`（仅当 `keyboard.yaml` 不存在） |
 
-**外观等价保证**：现行三个旋钮最后施加并覆盖显式值——accent 覆盖 selected/pressed/hover 系列和 modeHint 前景（`lib.rs:887-889,1077-1094`），cornerRadius 覆盖四处圆角（`lib.rs:846-851`），backgroundColor 按对比度整套换成另一变体的配色（`lib.rs:852-884`）。v3 改为“未设才派生”（B.6），所以迁移按下列步骤做：
-1. 按上表机械映射得到源 S。
-2. 用**旧解析器**对原 theme.yaml 分别解析 light、dark，得到 O_light、O_dark。
-3. 用新解析器解析 S，得到 N_light、N_dark。
-4. 凡是 N 与 O 不相等的字段，把 O 的值显式写进 S 的 `light:` / `dark:` 块。
-5. 必须有一个 golden 测试：一组 v2 夹具（含“浅色模式选深色背景”、“accent + 显式 selectedBackground”、“cornerRadius + 显式 candidate 圆角”）迁移后，新旧解析结果在两种外观下逐字段相等。
+**外观等价保证**：v2 旋钮覆盖显式值，而 v3 为“未设才派生”（B.6）。迁移时先机械映射，再分别用旧解析器和新解析器解析 light/dark；凡结果不等的字段显式补写进 `light:` / `dark:`，确保迁移前后在两种外观下逐字段一致。
 
 **写回函数**：
+- `lib::write_ime_ui_settings_to_path`、`lib::write_theme_appearance_to_path`：本机设置写 `theme.yaml` 的 `ui:`；强调色、圆角、背景、方向、字号写入 `themes/.theme-adjustments.json` 后重新编译。
+- Android（`KeytaoNativeBridge.writeThemeUi` / `writeThemeAppearance`）和 iOS（`keytao_write_theme_ui` / `appearance`）调用上述 Rust 函数。
 
-| 函数 | 现在写什么 | 改为 |
-|---|---|---|
-| `write_ime_ui_settings_to_path`（`lib.rs:46-92`） | `ui`、`panel.orientation`、`font.size` | `colorScheme` 等本机设置写 theme.yaml `ui:`；accent、圆角、背景、方向、字号写入 `themes/.theme-adjustments.json`，再由 `adjusted(source, record)` 重新编译 |
-| `write_theme_appearance_to_path`（`lib.rs:106`） | `ui` 外观项 | accent、圆角、背景写入 `themes/.theme-adjustments.json`，`colorScheme` 写 theme.yaml，然后重新编译 |
-| IME 内的调用方：Android `KeytaoNativeBridge.writeThemeUi/writeThemeAppearance`（`flutter_app/android/app/src/main/kotlin/ink/rea/keytao_app/KeytaoNativeBridge.kt:48-60`），iOS `keytao_write_theme_ui/appearance`（`crates/keytao-ios-ime/Sources/KeyTaoIOSIME/KeyTaoIOSEngine.swift:719-727`） | 直接改 theme.yaml | 签名不变，行为随上面两个 Rust 函数改变；源文件目录与 theme.yaml 同目录，扩展可写 |
-
-**resolved JSON 冻结**：`resolved_theme_json`（`lib.rs:893`）的现有结构不变——`version`、`ui`（含 `colorScheme`、`effectiveColorScheme` 等，macOS 用 `try decode` 读取，`ImeTheme.swift:273-276`）、`panel.maxWidth` 和 `candidate.maxWidth`（macOS 非可选，`ImeTheme.swift:108,132`）、`font.family` 为字符串（`ImeTheme.swift:89`）。**只允许追加** `mobile` 子对象。
+**resolved JSON 兼容**：`resolved_theme_json` 保持 `version`、`ui`、`font`、`panel`、`candidate`、`navigation`、`modeHint` 既有结构，并在顶层附加 `mobile` 子对象。
 
 ### B.5 明暗变体
 
-- 每个字段都可以在 `light:` / `dark:` 块里按同路径覆盖。不支持内联 `{light, dark}` 值。
-- **解析顺序**（每个字段先命中先用）：`源[外观].path` → `源.path` → 内置默认 `[外观].path` → 内置默认 `.path` → B.6 派生。
-- **外观推断**：源文件没有 `meta.appearance` 时：
-  - 有 `dark:` 或 `light:` 块，或者基础层没有设置任何颜色字段 → `both`。
-  - 否则（基础层设了颜色，但没有变体块）→ 按解析后 `pc.panel.background` 的相对亮度推断：小于 0.18 为 `dark`，否则 `light`（阈值与 `lib.rs:1080` 一致）。
-- `appearance: light` 时，系统处于深色也用浅色解析结果，两个外观都**不从内置另一变体补字段**。`dark` 同理。这防止“用户只在基础层设了深色文字，到深色模式拿到内置深色背景”的混色。
-- 移动端明暗判断（边框、回退底色等写死值）一律以**生效外观**为准，即 resolved JSON 新增的 `mobile.isDark`，不再按 `panel.background` 亮度猜（现状：`KeytaoKeyboardView.kt:7190-7193`、`mobile_keyboard_preview.dart:54-56`）。
+- 每个字段都可以在 `light:` / `dark:` 块按同路径覆盖，不支持内联 `{light, dark}`。
+- **解析顺序**（先命中先用）：`源[外观].path` → `源.path` → 内置默认 `[外观].path` → 内置默认 `.path` → B.6 派生。
+- **外观推断**：源文件未设 `meta.appearance` 时：
+  - 有 `dark:` 或 `light:` 块，或基础层未设任何颜色字段 → `both`。
+  - 否则按解析后 `pc.panel.background` 相对亮度推断：`< 0.18` 为 `dark`，否则为 `light`。
+- `appearance: light` 时，系统处于深色也使用浅色解析结果，不从另一变体补字段；`dark` 同理。
+- 移动端明暗判断一律以 resolved JSON 的 `mobile.isDark`（生效外观）为准，不按背景亮度猜测。
 
 ### B.6 默认、继承与派生
 
-允许部分主题。最小合法源只需 `version: 3` 和 `meta.id`、`meta.name`。
-
-派生只在 Rust 实现一次。Kotlin `withAccentHex`（`KeytaoTheme.kt:79`）、Swift `withAccent`（`crates/keytao-ios-ime/Sources/KeyTaoIOSIME/KeyTaoIOSTheme.swift:223`）、Flutter 预览里的派生改为读取 resolved JSON 的 `mobile` 对象。
+允许部分主题，最小合法源只需 `version: 3` 和 `meta.id`、`meta.name`。所有默认值与派生只在 Rust 中计算一次，各平台渲染器直接消费 resolved JSON。
 
 | 未设字段 | 派生自 |
 |---|---|
-| `pc.candidate.selectedLabelColor`、`selectedBorderColor`、`selected/pressed/hoverBackground`，`pc.modeHint.borderColor`、`foreground` | `common.accentColor`，公式同 `lib.rs:1077-1094` |
-| `pc.panel` / `candidate` / `navigation` / `modeHint` 的圆角 | `common.cornerRadius` × 1、11/16、10/16、14/16 |
-| `pc.panel.background` | `common.backgroundColor`（保留原 alpha）。若该外观下源未设置 `pc.candidate.foreground`，按对比度选用内置 light 或 dark 的整套前景与交互色，规则同 `lib.rs:852-884` |
-| `mobile.keyboard.background` | 渐变色标的 RGBA 平均值；未设渐变或用 `[]` 关闭时取 `pc.panel.background` 混 accent 7% |
-| `mobile.keyboard.key.background` | 优先取非透明的 `pc.candidate.background`（iOS 调整 alpha）；否则浅色 `#FFFFFFD2`、深色 `#2A303AAA`，iOS 分别为 `#FFFFFF94`、`#1C222A61` |
-| `keyTypes.function.background`、`keyClasses.accent.background` | Rust 从背景与强调色派生柔和底色，并检查派生颜色的对比度，见 [`mobile_theme.rs`](../crates/keytao-theme/src/mobile_theme.rs) |
-| `keyStates.selected.background` | 默认沿用 `pc.candidate.selectedBackground` |
-| `mobile.keyboard.key.cornerRadius` | `pc.candidate.cornerRadius` × 10/11 |
+| `pc.candidate.selectedLabelColor`、`selectedBorderColor`、`selected/pressed/hoverBackground`，`pc.modeHint.borderColor`、`foreground` | `common.accentColor`（见 `ResolvedImeTheme::apply_accent_color`） |
+| `pc.panel` / `candidate` / `navigation` / `modeHint` 的圆角 | `common.cornerRadius` × `1`、`9/13`、`8/13`、`11/13` |
+| `pc.panel.background` | `common.backgroundColor`（未写 alpha 时保留面板原 alpha）。若源未设 `pc.candidate.foreground`，按对比度选用内置 light 或 dark 的前景与交互色 |
+| `mobile.keyboard.background` | 渐变色标的 RGBA 平均值；无渐变或 `[]` 关闭时取 `pc.panel.background` 混 accent 7% |
+| `mobile.keyboard.key.background` | 优先取非透明 `pc.candidate.background`（iOS 调整 alpha）；否则浅 `#FFFFFFD2`、深 `#2A303AAA`（iOS 为 `#FFFFFF94`、`#1C222A61`） |
+| `keyTypes.function.background`、`keyClasses.accent.background` | 从背景与强调色派生柔和底色，并校验派生对比度 ≥ 4.5:1（见 `mobile_theme::ensure_derived_mobile_contrast`） |
+| `keyStates.selected.background` | 沿用 `pc.candidate.selectedBackground` |
+| `keyStates.shiftOn.*` | 继承 `keyClasses.accent` 颜色，`background` 取 `mobile.keyboard.key.background`，`borderColor` 取 `pc.candidate.selectedBorderColor` |
+| `mobile.keyboard.key.cornerRadius` | `pc.candidate.cornerRadius` × `10/9` |
+| `mobile.candidateBar.cornerRadius` | `pc.candidate.cornerRadius` × `8/9` |
 | `mobile.candidateBar.*` 颜色 | `pc.candidate.*` 同名字段 |
 
-**alpha 规则**：显式配色保留自己的 alpha。输出时，`mobile.keyboard.backgroundOpacity` 统一缩放移动端各层底色和渐变色标的 alpha，文字与阴影色保持原值。
+**alpha 规则**：显式配色保留自身 alpha。输出渲染 JSON 时，`mobile.keyboard.backgroundOpacity` 统一缩放移动端各层背景色、渐变色标和纹理颜色的 alpha，文字、高光、阴影与特效色保持原值。
 
 ### B.7 按键样式与选择器
 
-`KeyStyle` 字段（都可选）：
+`KeyStyle` 字段（均可选）：
 
-| 字段 | 类型 |
+| 字段 | 类型与说明 |
 |---|---|
 | `background`、`foreground`、`hintForeground` | color |
-| `backgroundGradient` | 2–3 个 color，等距排列，`[]` 关闭。同一层里渐变优先于 `background`；跨层时，最后叠加且设置了其中任一项的层生效，所以 `keyTypes.function`、`keyRows`、`keyIds` 的纯色会盖住 `key` 的渐变。未设 `background` 时取色标平均色。可设在 `key`、`keyTypes.*`、`keyClasses.*`、`keyStates.*` |
-| `backgroundGradientAngle` | 0–360°，CSS 约定，0° 向上，默认 180° |
+| `backgroundGradient`、`backgroundGradientAngle` | 2–3 个 color（`[]` 关闭）；0–360°（CSS 约定，默认 180°）。同层渐变优先于 `background`；跨层最后设置了任一项的层生效，纯色层会盖住下层渐变。未设 `background` 时取色标平均色。可设在 `key`、`keyTypes.*`、`keyClasses.*`、`keyStates.*` |
 | `pressedBackground`、`pressedForeground` | color |
-| `borderColor` | color |
-| `borderWidth` | 0–2 |
+| `borderColor`、`borderWidth` | color、0–2 |
 | `cornerRadius` | 0–24 |
-| `shadowColor` | color，基础样式默认 `#1A222C1C` |
-| `shadowOffsetX` | -4–4 dp/pt，默认 0，正值向右 |
-| `shadowOffsetY` | 0–4 dp/pt，基础样式默认 1.6 |
-| `shadowBlur` | 0–8 dp/pt，默认 0。Android 需 API 28 或更高版本才绘制模糊 |
-| `pressedShadowColor` | color，按压时使用，缺省沿用 `shadowColor` |
-| `highlightColor` | color，解析为 RGBA。缺省或 alpha 为 0 时不画高光。按下且换成按下配色时不画（默认的下沉、`scale` 等）；`lift`、`glow`、`bounce` 等不换色的按键特效在按住时保留高光。`backgroundOpacity` 不缩放它。可设在 `key`、`keyTypes.*`、`keyClasses.*`、`keyStates.*` |
-| `highlightOffsetX`、`highlightOffsetY` | -4–4 dp/pt，默认 0，正值向右、向下 |
-| `highlightBlur` | 0–8 dp/pt，默认 0。Android 需 API 28 或更高版本才绘制模糊 |
-| `fontScale`、`hintFontScale` | 0.8–1.3 |
-| `fontWeight` | 9 档字重 |
-| `pressEffect` | string，`none`、`sink`、`scale`、`bounce`、`jelly`、`lift`、`glow`、`flash`、`ripple`、`outline`、`labelPop`、`colorCycle`、`shine`、`swing`，默认 `sink`。可设在 `key`、`keyTypes.*`、`keyClasses.*` |
-| `pressOverlay` | string，`none`、`ring`、`sparkle`、`confetti`、`stars`、`bubble`、`wave`、`ink`、`charFly`、`firework`、`snow`、`petals`、`hearts`、`coins`、`lanterns`、`bolt`、`pixels`，默认 `none`。可设在 `key`、`keyTypes.*`、`keyClasses.*` |
-| `pressNeighbors` | string，`none`、`avoid`、`shrink`、`domino`、`shake`、`lightWave`、`rainbowWave`，默认 `none`。可设在 `key`、`keyTypes.*`、`keyClasses.*` |
-| `pressDuration` | number，0–200 ms，默认 80 ms，超出范围时取最近边界。可设在 `key`、`keyTypes.*`、`keyClasses.*` |
-| `pressEffectColor` | color，采用 [B.8](#b8-颜色尺寸字体) 的颜色格式，解析为 RGBA。启用特效时默认取当前外观的强调色。可设在 `key`、`keyTypes.*`、`keyClasses.*`、`keyStates.*` |
-| `motion.keyPressDuration` | number，0–250 ms，默认 95 ms（0 为关闭）。按键按压/抬起过渡时长，采用非线性缓动 `cubic-bezier(0.22, 1.0, 0.36, 1.0)` |
-| `motion.panelTransitionDuration` | number，0–500 ms，默认 220 ms（0 为关闭）。面板展开/切换过渡时长，默认非线性缓动 |
-| `motion.tabSwitchDuration` | number，0–400 ms，默认 180 ms（0 为关闭）。顶部标签与符号分类切换时长，默认非线性缓动 |
-| `motion.popupEnterDuration` | number，0–350 ms，默认 140 ms（0 为关闭）。长按候选弹窗入场时长，默认非线性缓动 |
+| `shadowColor`、`shadowOffsetX`、`shadowOffsetY`、`shadowBlur`、`pressedShadowColor` | color、-4–4、0–4（默认 1.6）、0–8（默认 0，Android 需 API 28+）、color（缺省沿用 `shadowColor`） |
+| `highlightColor`、`highlightOffsetX`、`highlightOffsetY`、`highlightBlur` | color、-4–4、-4–4、0–8（Android 需 API 28+）。缺省或 alpha 为 0 时不画；按下换色时不画，不换色的按键特效保留；不受 `backgroundOpacity` 缩放 |
+| `fontScale`、`hintFontScale`、`fontWeight` | 0.8–1.3、0.8–1.3、9 档字重 |
+| `pressEffect` | `none`、`sink`、`scale`、`bounce`、`jelly`、`lift`、`glow`、`flash`、`ripple`、`outline`、`labelPop`、`colorCycle`、`shine`、`swing`，默认 `sink`。可设在 `key`、`keyTypes.*`、`keyClasses.*` |
+| `pressOverlay` | `none`、`ring`、`sparkle`、`confetti`、`stars`、`bubble`、`wave`、`ink`、`charFly`、`firework`、`snow`、`petals`、`hearts`、`coins`、`lanterns`、`bolt`、`pixels`，默认 `none`。可设在 `key`、`keyTypes.*`、`keyClasses.*` |
+| `pressNeighbors` | `none`、`avoid`、`shrink`、`domino`、`shake`、`lightWave`、`rainbowWave`，默认 `none`。可设在 `key`、`keyTypes.*`、`keyClasses.*` |
+| `pressDuration` | 0–200 ms，默认 80 ms。可设在 `key`、`keyTypes.*`、`keyClasses.*` |
+| `pressEffectColor` | color。启用任一特效时基础 `key` 缺省补入当前外观强调色。可设在 `key`、`keyTypes.*`、`keyClasses.*`、`keyStates.*` |
 
-**叠加顺序（低 → 高）**：`key` → `keyTypes.function` 或 `keyTypes.character` → `keyRows.<行号>` → `keyTypes.space/enter/backspace/shift` → `keyClasses.accent` → `keyIds.<键值>` → `keyStates.selected` → `keyStates.shiftOn`。高层只覆盖自己设置了的字段。每层都可以在 `light:` / `dark:` 中覆盖。布局 `keyGroups` 的配色仍在最后叠加。
+**叠加顺序（低 → 高）**：`key` → `keyTypes.function` 或 `keyTypes.character` → `keyRows.<行号>` → `keyTypes.space/enter/backspace/shift` → `keyClasses.accent` → `keyIds.<键值>` → `keyStates.selected` → `keyStates.shiftOn`。高层只覆盖自身设置的字段，每层均可分明暗覆盖。布局 `keyGroups` 的配色最后叠加。
 
-`key`、`keyTypes` 和 `keyClasses` 都接受完整的阴影字段。`keyStates` 只覆盖颜色，支持 `shadowColor`、`pressedShadowColor` 和 `highlightColor`，偏移和模糊值沿用前面叠加出的样式。移动端候选项、工具栏按钮和按键预览气泡使用同一套阴影绘制逻辑。候选项和工具栏按钮绘制阴影时用基础 `key` 的阴影，气泡用对应键的样式及按下色。
+`key`、`keyTypes`、`keyClasses` 接受完整阴影与高光字段；`keyStates` 覆盖颜色和渐变（含 `shadowColor`、`pressedShadowColor`、`highlightColor`、`pressEffectColor`、`backgroundGradient`、`backgroundGradientAngle`），偏移与模糊沿用下层。候选项与工具栏按钮用基础 `key` 阴影，预览气泡用对应键样式与按下色。
 
-**按键类型**：按**当前模式下生效的 action** 决定（与 `actionForMode` 一致，`KeytaoKeyboardView.kt:6999`；字段来源 `action`/`ascii_action`，`mobile_layout.rs:67-70,81`）。`MobileCommand.type` 是自由字符串（`mobile_layout.rs:132-139`），映射：
-- `function`：`mode`、`keyboardMode`、`space`、`enter`、`backspace`（即现行柔和强调集合，`KeytaoKeyboardView.kt:7000-7011`，`KeyTaoIOSKeyboardView.swift:6816-6828`）
+**按键类型**（按当前模式生效命令 `action`/`asciiAction` 决定，单一真相源见 `mobile_theme::FUNCTION_KEY_COMMANDS`，同步输出在 resolved JSON 的 `mobile.keyboard.functionCommands`）：
+- `function`：`mode`、`keyboardMode`、`space`、`enter`、`backspace`、`reset`、`keyboardPicker`、`nextInputMethod`
 - `space`、`enter`、`backspace`：各自类型；未设字段继承 `function`
 - `shift`：未设字段继承 `character`
-- `character`：其余所有类型，包括 `input`、`directInput`、无 action、`openPage`、`floating`、`reset`、`nextInputMethod` 和任何未知类型
+- `character`：其余所有类型（含 `input`、`directInput`、无 action、`openPage`、`floating`、`handwriting` 等）
 
-**内置键类（v1 只允许该类名，其他类名忽略并报告）**：
-- `accent`：键的 `style == "accent"`（`mobile_layout.rs:77`）。
+**内置键类**：仅允许 `accent`（对应布局中 `style == "accent"`），其余键类忽略并报告。
 
-**行与单键（只覆盖颜色，字段同 `keyStates`）**：
-- `keyRows."0"`–`"7"`：行号是布局 JSON 中 `rows` 的下标，只作用于字母层中键值为单个 `a`–`z` 或 `0`–`9` 的字符键（键值取法同 `keyIds`），不含 Shift。`，`、`。`、方向键等其他字符键，功能键、自动加入的数字行和其他层都不受影响。
-- `keyIds.<键值>`：键值取当前模式下的 value（英文模式优先 `asciiValue`），缺省时取 label。只接受 `a`–`z` 和 `0`–`9`。
-- 其他行号、键值和非颜色字段都会忽略并写入导入报告。
+**行与单键（仅颜色子集）**：
+- `keyRows."0"`–`"7"`：按布局 `rows` 下标，仅作用于字母层中键值为单个 `a`–`z` 或 `0`–`9` 的非 Shift 字符键。
+- `keyIds.<键值>`：按当前模式键值（英文优先 `asciiValue`，缺省取 `label`）匹配，只接受 `a`–`z`、`0`–`9`。
+- 其他行号、键值或非颜色字段忽略并写入导入报告。
 
 **状态**：
-- `keyStates.selected`：键处于选中态时。
-- `keyStates.shiftOn`：**只作用于 shift 键本身**。
-- 原有按压反馈使用 `pressedBackground`、`pressedForeground` 和 `pressedShadowColor`。配置按键特效后的换色规则见下文。
+- `keyStates.selected`：键处于选中态时生效。
+- `keyStates.shiftOn`：仅作用于 Shift 键本身。
 
 #### 按键特效规则与常量
 
-每个键可以同时使用一个键帽、一个叠加和一个邻键特效。将字段直接写在 `key`、`keyTypes.*` 或 `keyClasses.*` 里，根层、浅色和深色均可设置。省略字段会沿用前一层的值，使用 `none` 可关闭继承的对应特效。空格、回车、退格继承 `function`，Shift 继承 `character`，键类可再覆盖键型。`keyStates.*`、`keyRows`、`keyIds` 只能改特效色。
+每个键可同时组合一个键帽、一个叠加和一个邻键特效（共 13 种键帽、16 种叠加、6 种邻键特效，外加 `none`）。字段写在 `key`、`keyTypes.*` 或 `keyClasses.*` 中，省略沿用前一层，`none` 关闭继承。`keyStates.*`、`keyRows`、`keyIds` 仅改特效色。
 
-三个枚举区分大小写，非法值从源移除并写入导入报告。缺少时长时使用 80 ms，导入时丢弃非数值和 NaN。编译后的样式如果包含未知特效值，绘制时键帽回退到 `sink`，叠加和邻键回退到 `none`。编译样式的时长也限制在 0–200 ms，缺省或 NaN 使用 80 ms。
+三个枚举区分大小写，非法值导入时移除并报告；编译样式中若遇未知值，键帽回退到 `sink`，叠加和邻键回退到 `none`。时长限制在 0–200 ms，缺省或 NaN 用 80 ms。任一特效字段在某外观生效且基础 `key.pressEffectColor` 缺省时，自动补入该外观强调色；特效色保留原 alpha，不受 `backgroundOpacity` 缩放。
 
-每个外观各自判断是否设置了 `pressEffect`、`pressOverlay`、`pressNeighbors` 或 `pressDuration`，其中任一字段生效且基础 `key.pressEffectColor` 缺省时，会补入该外观的强调色。键型、键类和状态仍可覆盖特效色，`shiftOn` 可继承 `keyClasses.accent` 的特效色。特效色保留自身 alpha，`backgroundOpacity` 不缩放它。缺少特效色时，依赖该颜色的特效跳过绘制。
+`none`、`sink`、`scale` 按住时切到按下底色和前景色（`none` 仅取消几何动画）；`ripple` 用 `pressedBackground` 画圆涟漪并切前景色；`colorCycle` 仅给底色着色；其余键帽特效保留原底色（含渐变）与前景色。
 
-`none`、`sink` 和 `scale` 按住时切换到按下底色和前景色。`none` 只取消键帽动画，若希望按下时颜色也保持一致，可把按下色设为对应的原色。`ripple` 用 `pressedBackground` 绘制圆形涟漪并切换前景色，`colorCycle` 只给底色着色。其余键帽特效保留原底色（含渐变）和前景色。
+`pressDuration: 0`、系统开启「减少动态效果」或 Android 动画时长缩放为 0 时，停用全部动画并在按住时即刻换色。Flutter 仅在编辑器的测试模式播放特效。
 
-设置 `pressDuration: 0` 或开启系统「减少动态效果」时，已配置特效的键按住时即刻换色，全部动画停用。Android 动画时长缩放为 0 时行为相同，非零缩放乘到时长后仍受特效时长上限约束。没有配置四个动画字段的主题沿用原来的反馈。Flutter 只在键盘编辑器的测试模式播放特效。
+特效不作用于堆叠键、工具栏、候选、预览气泡或备用键面板。叠加特效画在键盘内容上方（Android 位于气泡与备用键面板上方，iOS 在其下方）。分类符号层禁用邻键特效与 `wave` 下沉；展开候选面板或打开功能面板时暂停全部特效。`bubble` 和 `charFly` 仅在普通输入命令派发后显示解析出的单个字素簇，`charFly` 需要可见的候选栏。
 
-特效不作用于堆叠键、工具栏、候选、按键预览气泡或备用键面板。叠加特效画在键盘内容上方。安卓上还盖过预览气泡和备用键面板，iPhone 上在它们下面。分类符号层只禁用邻键特效和 `wave` 的键帽下沉，展开候选面板或打开功能面板时暂停全部特效。
+iOS 26 玻璃键保留 `ripple`（着色强度 × 0.48）、`colorCycle`、`flash`、`outline`、`labelPop`、`shine`、全部叠加特效、`shake`、`lightWave`、`rainbowWave`；不执行 `sink`、`scale`、`bounce`、`jelly`、`lift`、`glow`、`swing` 及邻键位移/缩放（含 `wave` 下沉）。
 
-`bubble` 和 `charFly` 在普通输入命令派发后显示命令解析所得的单个字素簇，取值包含滑动等操作对键值的影响。它们不显示选中候选后由 Rime 上屏的文本，组合键和备用键面板也不触发。Flutter 测试模式使用松手时的单字素键面标签。`charFly` 需要可见的候选栏。
-
-iOS 26 玻璃键的绘制约定保留 `ripple`（玻璃着色强度乘 0.48）、`colorCycle`（玻璃着色）、`flash`、`outline`、`labelPop`、`shine`、全部叠加特效、`shake`、`lightWave` 和 `rainbowWave`。`sink`、`scale`、`bounce`、`jelly`、`lift`、`glow`、`swing` 及邻键位移或缩放（包括 `wave` 下沉）在玻璃键上不生效。
-
-以下尺寸为逻辑像素，`D` 为按压时长，单位是毫秒。`p` 为按压进度，`r` 为释放进度，`t` 为对应特效的动画进度，三个进度均取 0–1。
-
-- 缓出函数 `e(t)` 为 `cubic-bezier(0.22, 1.0, 0.36, 1.0)`（iPhone 上原有的键帽和邻键特效用 `1 − (1 − t)³`），回弹函数为 `back(t) = 1 + 2.70158(t − 1)³ + 1.70158(t − 1)²`。
-- 单次动画通用时长为 `L(m) = clamp(m × D, 120, 600)`，`m ≤ 3`；飞行类叠加粒子时长为 `F = clamp(5D, 480, 900)`。`domino` 的下限为 160 ms，其他专用时长见表。零时长关闭动画，所有时长下限都不生效。
-- 调色函数 `tone(c, Δh, w)`：将特效色 `c` 的色相旋转 `Δh°`（按正模落入 `[0, 360)`，保留原 alpha），再向纯白 `#FFFFFFFF` 线性插值比例 `w`（缺省 `w = 0`）。
-- 固定抖动表 `J = [.12, .83, .45, .67, .29, .91, .05, .58, .36, .74, .18, .97]`，粒子 `i` 使用索引 `(i + pressCounter) % 12`。`pressCounter` 是该键盘视图的按压计数。
-- 原点是触点，滑到另一个键时取重新命中时的触点。`d` 是原点到目标键中心的距离，`R_kb` 是原点到键盘最远角的距离，`w`、`h` 是触发键的宽、高。键帽每侧最多扩张 6 个逻辑像素，附加阴影另计。
+常量与公式（逻辑像素，`D` 为按压时长 ms，`p` 按压进度、`r` 释放进度、`t` 动画进度均在 0–1）：
+- 缓出 `e(t) = cubic-bezier(0.22, 1.0, 0.36, 1.0)`（iOS 原有键帽与邻键特效用 `1 − (1 − t)³`）；回弹 `back(t) = 1 + 2.70158(t − 1)³ + 1.70158(t − 1)²`。
+- 通用时长 `L(m) = clamp(m × D, 120, 600)`（`m ≤ 3`）；飞行粒子时长 `F = clamp(5D, 480, 900)`；`domino` 下限 160 ms。`D = 0` 时关闭动画，所有下限不生效。
+- 调色 `tone(c, Δh, w)`：色相旋转 `Δh°`（正模 `[0, 360)`，保留 alpha），再向 `#FFFFFFFF` 线性插值 `w`（缺省 0）。
+- 固定抖动表 `J = [.12, .83, .45, .67, .29, .91, .05, .58, .36, .74, .18, .97]`，粒子 `i` 取索引 `(i + pressCounter) % 12`。
+- 原点为触点（滑键时取重新命中触点）；`d` 为原点到目标键心距离，`R_kb` 为原点到键盘最远角距离，`w`、`h` 为触发键宽高。键帽每侧最多扩张 6 逻辑像素（阴影另计）。
 
 | 键帽特效 | 绘制规则 |
 |---|---|
 | `none` | 保持几何尺寸和位置，按住时换色 |
-| `sink` | 向下移动 `d × e(p)`，其中有硬阴影（`shadowBlur == 0` 且 `shadowOffsetY > 0`）时 `d = max(1, shadowOffsetY)`，其余情况 `d = 1`；硬阴影随下沉缩入键帽底部直至完全消失，按下和恢复各用 `D` |
-| `scale` | 绕键心缩放至 `1 − 0.08 × e(p)`，可逆且无过冲，按下和恢复各用 `D` |
-| `bounce` | 按下时缩放至 `1 − 0.10 × e(p)`，松开后用 `back(r)` 从当前缩放值插值回 1，时长 `D`，约过冲 1% |
-| `jelly` | `clamp(2D, 200, 400)` 内依次到达 0%、30%、50%、70%、100% 的横纵缩放 `(1,1)`、`(1.18,.82)`、`(.9,1.1)`、`(1.05,.95)`、`(1,1)`。各轴缩放上限为 `1 + 12 / 该轴尺寸` |
-| `lift` | 上移 `3 × e(p)`，叠加 `#00000040` 阴影，向下偏移 `3 × e(p)`，模糊 6 |
-| `glow` | 叠加特效色阴影，偏移 0、模糊 8，alpha 乘 `e(p)`，松手后在 `D` 内淡出 |
-| `flash` | 从按下开始在标签之上绘制按键轮廓内的特效色，alpha 乘 `0.6 × (1 − t)`，时长 `L(1.6)` |
-| `ripple` | 以触点为圆心绘制按下底色，裁切到键帽轮廓。半径为 `R × e(p)`，`R` 为触点到键帽最远角的距离。松开后在 `D` 内扩张到 `R` 并淡出，再按会替换旧涟漪 |
-| `outline` | 特效色内描边宽 `2.5 × e(p)`，松手后在 `D` 内淡出 |
+| `sink` | 下移 `d × e(p)`：硬阴影（`shadowBlur == 0` 且 `shadowOffsetY > 0`）时 `d = max(1, shadowOffsetY)`，其余 `d = 1`；硬阴影随下沉缩入键帽底部，按下与恢复各用 `D` |
+| `scale` | 绕键心缩放至 `1 − 0.08 × e(p)`，可逆无过冲，按下与恢复各用 `D` |
+| `bounce` | 按下缩至 `1 − 0.10 × e(p)`，松开后用 `back(r)` 回到 1，时长 `D`（约过冲 1%） |
+| `jelly` | `clamp(2D, 200, 400)` 内依次到达 0%/30%/50%/70%/100% 缩放 `(1,1)`、`(1.18,.82)`、`(.9,1.1)`、`(1.05,.95)`、`(1,1)`，各轴上限 `1 + 12 / 该轴尺寸` |
+| `lift` | 上移 `3 × e(p)`，叠加 `#00000040` 阴影，下移 `3 × e(p)`、模糊 6 |
+| `glow` | 叠加特效色阴影，偏移 0、模糊 8，alpha × `e(p)`，松手在 `D` 内淡出 |
+| `flash` | 在标签之上按轮廓绘制特效色，alpha × `0.6 × (1 − t)`，时长 `L(1.6)` |
+| `ripple` | 以触点为圆心画 `pressedBackground` 裁切到键帽轮廓，半径 `R × e(p)`（`R` 为到最远角距离），松开在 `D` 内扩至 `R` 并淡出 |
+| `outline` | 特效色内描边宽 `2.5 × e(p)`，松手在 `D` 内淡出 |
 | `labelPop` | 仅标签缩放 `1 + k × (min(1.45, 1 + 12/w) − 1)` 并上移 `3k`，`k = sin(πt)`，时长 `clamp(2D, 120, 400)` |
-| `colorCycle` | 按住时将特效色色相旋转 `47° × pressCounter` 后作为底色，松开后在 `clamp(3D, 300, 600)` 内插值回底色 |
-| `shine` | 宽 `band = max(14, 0.45w)`、高 `h` 的倾斜光带（横向斜切 `−0.35`）裁切在键帽圆角轮廓内，中心横坐标由 `−band` 按 `e(t)` 扫至 `w + band`；水平渐变色标为特效色 alpha 依次乘 `0`、`0.75`、`0`，时长 `L(2.6)` |
-| `swing` | 绕键心按等距关键帧 `[0, −6, 5, −3, 1.5, 0]°` 摇摆，时长 `clamp(3D, 240, 480)`，iPhone 上长键两端位移最多约 12 逻辑像素 |
+| `colorCycle` | 按住时特效色色相旋转 `47° × pressCounter` 作为底色，松开在 `clamp(3D, 300, 600)` 内插值回原底色 |
+| `shine` | 宽 `band = max(14, 0.45w)`、高 `h` 的倾斜光带（横向斜切 `−0.35`）裁切在圆角内，中心由 `−band` 按 `e(t)` 扫至 `w + band`；水平渐变 alpha × `0`、`0.75`、`0`，时长 `L(2.6)` |
+| `swing` | 绕键心按等距关键帧 `[0, −6, 5, −3, 1.5, 0]°` 摇摆，时长 `clamp(3D, 240, 480)`，iPhone 长键两端位移最多约 12 逻辑像素 |
 
 | 叠加特效 | 绘制规则 |
 |---|---|
 | `none` | 关闭叠加 |
-| `ring` | 键帽圆角矩形从 1 倍扩大到 1.7 倍，特效色描边保持 2，alpha 从 0.9 降到 0，时长 `L(1.8)` |
-| `sparkle` | 8 个半径为 3 的特效色圆点沿 `i × π/4 + 0.5J` 飞出 `(30 + 22J) × e(t)`，缩至 0.5 倍并淡出，时长 `L(2.2)` |
-| `confetti` | 12 个 5×9 的矩形径向飞出，再下落 18，旋转 `J × 360°`。固定调色板为 `#FF6FA5`、`#3CCFA8`、`#FFC93C`、`#6C8CFF`、`#B98CFF`，时长 `L(2.2)` |
-| `stars` | 5 颗四角星路径，横向偏移为 `(J[(i + c) % 12] − 0.5) × 1.8w`，纵向偏移为 `(J[(2i + c + 8) % 12] − 0.5) × 1.6h`，其中 `c` 为按压计数。尺寸为 `10 + 8 × J[(i + c) % 12]`。alpha 在各自进度 30% 时达到峰值，再淡出。缩放从 0.2 到 1，旋转 90°。每颗延迟 `40 × i`，各持续 `max(120, L(2.4) − 160)` |
-| `bubble` | 特效色字形以主题字体、字号 18 显示，上升 40，缩放从 1 到 1.4，逐渐淡出，时长 `L(3)` |
-| `wave` | 以触点为圆心，线宽 3，半径从 0 线性增至 `R_kb`，alpha 从 0.8 降到 0，时长 `L = L(3)`。其他键在 `(d/R_kb) × max(0, L − 180 ms)` 后开始缩至 0.94 倍，缩小与恢复各用 90 ms |
-| `ink` | 3 个旋转的椭圆，尺寸 `w × (0.9 + 0.7J)`，长宽比 0.8–1.2。缩放在 `L(2.4)` 内从 0.2 到 1.3，alpha 在 `L(3)` 内从 0.35 淡出 |
-| `charFly` | 特效色字形用 `e(t)` 从键心飞到候选栏固定位置 `(20, barH/2)`，其中 `barH` 是候选栏高度。缩至 0.6 倍并淡出，时长 `L(2.5)` |
-| `firework` | 顶点为 `(x₀, max(18, y₀ − 54))`，时长 `F`。前 26% 进度内按 `up = e(t/0.26)` 上升绘制 `tone(c, 0, 0.4)` 尾迹线，线宽 `2.4`、尾长 `14(1 − up) + 3`（圆头圆角）；后 74%（`q = (t − 0.26)/0.74`）从顶点沿 `i × π/6 + 0.35J[i]` 炸开 12 条射线，最远距离 `(30 + 20J[i]) × e(q)`，尾端取 `mix(0.25, 0.8, q)` 倍距离，下落 `12q²`，线宽由 `2.8` 线性降至 `1`，颜色按 `i % 3` 取 `tone(c, [0, 0, 42], [0, 0.5, 0.1])`，alpha 乘 `1 − q²` |
-| `snow` | 8 片 6 瓣分叉雪花（主枝长 1，在半径 0.5 处向两侧分叉至 `(0.76, ±0.26)`），时长 `F`。第 `i` 片进度 `p = (t − 0.05 × ((3i) % 8)) / 0.65`（仅 `0 < p < 1` 绘制），尺寸 `s = 5 + 7J[3i + 4]`，偏移 `((i/7 − 0.5) × 104 + 12(J[i] − 0.5) + 5 sin(2π(p + J[i])), −34 + 26J[2i + 5] + (40 + 26J[i])p)`，旋转 `J[i]π + 1.2p` 弧度，特效色圆头描边宽 `1.5`（局部 `1.5/s`），alpha 在 `p < 0.2` 从 0 增至 1，其余取 `min(1, (1 − p)/0.4)` |
-| `petals` | 8 片顶端带缺口的花瓣路径（底尖 `(0, 0.5)`，左右三次贝塞尔控制点 `(±0.62, 0.15)`、`(±0.5, −0.45)`，顶缺口 `(−0.14, −0.5) → (0, −0.36) → (0.14, −0.5)`），时长 `F`。尺寸 `s = 10 + 5J[3i + 4]`，先沿 `i × π/4 + 0.6J[i]` 飞出 `(20 + 22J[i]) × e(min(1, 2.2t))`，再叠加 `(26t, 46t² + 4 sin(2π(t + J[i])))`；翻转 `f = cos(2π(1.1t + J[i]))`，横缩放取 `|f| < 0.3 ? 0.3s : fs`、纵缩放 `s`，旋转 `2πJ[i] + 2.6t` 弧度；颜色按 `i % 3` 取 `tone(c, 0, [0, 0.35, 0.15])`，`t ≥ 0.6` 后按 `(1 − t)/0.4` 淡出 |
-| `hearts` | 6 颗心形路径（底尖 `(0, 0.46)`，左右对称双段三次贝塞尔经 `(±0.75, −0.06)`、`(±0.48, −0.56)`、`(±0.2, −0.46)`、`(±0.08, −0.42)`、`(0, −0.3)` 汇至顶凹 `(0, −0.22)`），时长 `F`。每颗延迟 `40i` ms、持续 `F − 200` ms（仅 `0 < p < 1` 绘制），尺寸 `(11 + 8J[3i + 4]) × clamp(back(min(1, p/0.3)), 0, 1.3)`，偏移 `((i/5 − 0.5) × 70 + 5 sin(2π(p + J[i])), −6 − (34 + 30J[i])e(p))`，旋转 `0.8(J[i] − 0.5)` 弧度；颜色按 `i % 2` 取 `tone(c, 0, [0, 0.3])`，`p ≥ 0.55` 后按 `(1 − p)/0.45` 淡出 |
-| `coins` | 5 枚方孔古铜钱（奇偶填充：半径 `0.5`、`0.41`、`0.36` 三个同心圆加 `[−0.13, 0.13]²` 中心方孔），时长 `F`。尺寸 `s = 17 + 5J[3i + 4]`，抛物线 `arc = (t − 0.4)/0.4`，偏移 `(((i/4 − 0.5) × 128 + 14(J[i] − 0.5))e(min(1, 1.3t)), −(30 + 30J[i])(1 − arc²))`；翻转 `f = cos(2π(1.6t + J[i]))`，横缩放 `s × max(0.18, |f|)`、纵缩放 `s`，旋转 `0.7(J[i] − 0.5)` 弧度；`f > 0` 用 `tone(c, 0, 0.25)` 否则用原色，`t ≥ 0.65` 后按 `(1 − t)/0.35` 淡出 |
-| `lanterns` | 3 盏灯笼（顶盖 `[−0.2, −0.5, 0.2, −0.38]`、灯身椭圆 `[−0.5, −0.4, 0.5, 0.32]`、底托 `[−0.2, 0.3, 0.2, 0.42]`、穗子 `[−0.04, 0.42, 0.04, 0.72]`），时长 `F`。尺寸 `s = 19 + 7J[3i + 4]`，偏移 `((i/2 − 0.5) × 78 + 3 sin(2π(t + J[i])), −4 − (30 + 32J[i])e(t))`，摆角 `0.12 sin(2π(t + J[i]))` 弧度，透明度 `a` 在 `t < 0.15` 淡入、`< 0.6` 为 `1`、其余 `(1 − t)/0.4`；依次绘制半径 `1.15s` 与 `0.8s` 的光晕（`tone(c, 25, 0.2)`，alpha 乘 `0.12a`）、特效色灯身（alpha 乘 `a`）与中心上移 `0.04s` 的 `0.42s × 0.5s` 亮芯椭圆（`tone(c, 30, 0.6)`，alpha 乘 `0.75a`） |
-| `bolt` | 4 条 5 段折线电光，时长 `clamp(2D, 200, 360)`。步进 `step = ⌊age/55⌋`，闪烁系数 `[1, 0.45, 0.95, 0.3, 0.7, 0.4, 0.2][min(step, 6)]`；第 `i` 条方向 `i × π/2 + 1.1J[i + step]`、长度 `34 + 26J[2i + step + 1]`，第 `k = 1..4` 节点向法向交替偏移 `(−1)^(k+1) × (3 + 6J[i + k + step])`，`k = 5` 归零；先画线宽 `6` 的特效色光晕（alpha 乘 `0.32 × flicker`），再画线宽 `2` 的 `tone(c, 0, 0.65)` 电芯（alpha 乘 `flicker`），均圆头圆角 |
-| `pixels` | 12 颗像素方块，时长 `L(3)`。边长 `J[i] > 0.5 ? 8 : 5`，沿 `i × π/6 + 0.5J[i]` 飞出 `(28 + 26J[i])e(t)` 并下落 `16t²`，中心对齐到 `4` 逻辑像素网格；颜色按 `i % 4` 取 `tone(c, [0, 60, 180, −60])`，alpha 按 4 阶递减 `1 − ⌊4t⌋/4` |
+| `ring` | 键帽圆角矩形从 1× 扩至 1.7×，特效色描边宽 2，alpha `0.9 → 0`，时长 `L(1.8)` |
+| `sparkle` | 8 个半径 3 的特效色圆点沿 `i × π/4 + 0.5J` 飞出 `(30 + 22J) × e(t)`，缩至 0.5× 并淡出，时长 `L(2.2)` |
+| `confetti` | 12 个 5×9 矩形径向飞出、下落 18、旋转 `J × 360°`，固定调色板 `#FF6FA5`、`#3CCFA8`、`#FFC93C`、`#6C8CFF`、`#B98CFF`，时长 `L(2.2)` |
+| `stars` | 5 颗四角星，偏移 `((J[(i+c)%12]−0.5)×1.8w, (J[(2i+c+8)%12]−0.5)×1.6h)`，尺寸 `10 + 8×J[(i+c)%12]`，30% 达峰值再淡出，缩放 `0.2 → 1` 旋转 90°；每颗延迟 `40i`，持续 `max(120, L(2.4)−160)` |
+| `bubble` | 特效色字形以主题字体、字号 18 上升 40，缩放 `1 → 1.4` 淡出，时长 `L(3)` |
+| `wave` | 以触点为圆心、线宽 3、半径 `0 → R_kb`、alpha `0.8 → 0`，时长 `L = L(3)`；其他键在 `(d/R_kb)×max(0, L−180 ms)` 后缩至 0.94×，缩小与恢复各 90 ms |
+| `ink` | 3 个旋转椭圆，尺寸 `w × (0.9 + 0.7J)`、长宽比 0.8–1.2；缩放在 `L(2.4)` 内 `0.2 → 1.3`，alpha 在 `L(3)` 内从 0.35 淡出 |
+| `charFly` | 特效色字形按 `e(t)` 从键心飞至候选栏 `(20, barH/2)`，缩至 0.6× 淡出，时长 `L(2.5)` |
+| `firework` | 顶点 `(x₀, max(18, y₀ − 54))`，时长 `F`。前 26% 按 `up = e(t/0.26)` 上升画 `tone(c, 0, 0.4)` 尾迹（宽 2.4、尾长 `14(1−up)+3`）；后 74%（`q = (t−0.26)/0.74`）沿 `i×π/6 + 0.35J[i]` 炸开 12 条射线，最远 `(30+20J[i])e(q)`，尾端 `mix(0.25, 0.8, q)` 倍，下落 `12q²`，线宽 `2.8 → 1`，按 `i%3` 取 `tone(c, [0, 0, 42], [0, 0.5, 0.1])`，alpha × `1−q²` |
+| `snow` | 8 片 6 瓣分叉雪花（主枝长 1，半径 0.5 处分叉至 `(0.76, ±0.26)`），时长 `F`。进度 `p = (t − 0.05×((3i)%8))/0.65`，尺寸 `s = 5 + 7J[3i+4]`，偏移 `((i/7−0.5)×104 + 12(J[i]−0.5) + 5 sin(2π(p+J[i])), −34 + 26J[2i+5] + (40+26J[i])p)`，旋转 `J[i]π + 1.2p`，描边宽 `1.5`，alpha 在 `p < 0.2` 淡入、其余 `min(1, (1−p)/0.4)` |
+| `petals` | 8 片顶端带缺口花瓣（底尖 `(0, 0.5)`，控制点 `(±0.62, 0.15)`、`(±0.5, −0.45)`，顶缺口 `(−0.14, −0.5) → (0, −0.36) → (0.14, −0.5)`），时长 `F`。尺寸 `s = 10 + 5J[3i+4]`，先沿 `i×π/4 + 0.6J[i]` 飞出 `(20+22J[i])e(min(1, 2.2t))`，再叠加 `(26t, 46t² + 4 sin(2π(t+J[i])))`；翻转 `f = cos(2π(1.1t+J[i]))`，横缩放 `|f| < 0.3 ? 0.3s : fs`、纵缩放 `s`，旋转 `2πJ[i] + 2.6t`；颜色 `tone(c, 0, [0, 0.35, 0.15][i%3])`，`t ≥ 0.6` 淡出 |
+| `hearts` | 6 颗心形（底尖 `(0, 0.46)`，双段贝塞尔经 `(±0.75, −0.06)`、`(±0.48, −0.56)`、`(±0.2, −0.46)`、`(±0.08, −0.42)`、`(0, −0.3)` 至 `(0, −0.22)`），时长 `F`。延迟 `40i` ms、持续 `F−200` ms，尺寸 `(11+8J[3i+4]) × clamp(back(min(1, p/0.3)), 0, 1.3)`，偏移 `((i/5−0.5)×70 + 5 sin(2π(p+J[i])), −6 − (34+30J[i])e(p))`，旋转 `0.8(J[i]−0.5)`，颜色 `tone(c, 0, [0, 0.3][i%2])`，`p ≥ 0.55` 淡出 |
+| `coins` | 5 枚方孔铜钱（奇偶填充：半径 `0.5`/`0.41`/`0.36` 同心圆加 `[−0.13, 0.13]²` 方孔），时长 `F`。尺寸 `s = 17 + 5J[3i+4]`，抛物线 `arc = (t−0.4)/0.4`，偏移 `(((i/4−0.5)×128 + 14(J[i]−0.5))e(min(1, 1.3t)), −(30+30J[i])(1−arc²))`；翻转 `f = cos(2π(1.6t+J[i]))`，横缩放 `s×max(0.18, |f|)`、纵缩放 `s`，旋转 `0.7(J[i]−0.5)`；`f > 0` 用 `tone(c, 0, 0.25)`，否则原色，`t ≥ 0.65` 淡出 |
+| `lanterns` | 3 盏灯笼（顶盖 `[−0.2, −0.5, 0.2, −0.38]`、灯身椭圆 `[−0.5, −0.4, 0.5, 0.32]`、底托 `[−0.2, 0.3, 0.2, 0.42]`、穗子 `[−0.04, 0.42, 0.04, 0.72]`），时长 `F`。尺寸 `s = 19 + 7J[3i+4]`，偏移 `((i/2−0.5)×78 + 3 sin(2π(t+J[i])), −4 − (30+32J[i])e(t))`，摆角 `0.12 sin(2π(t+J[i]))`，透明度 `t < 0.15` 淡入、`< 0.6` 为 1、其余 `(1−t)/0.4`；依次画半径 `1.15s`/`0.8s` 光晕（`tone(c, 25, 0.2)`，alpha × `0.12a`）、灯身（alpha × `a`）与上移 `0.04s` 的 `0.42s×0.5s` 亮芯（`tone(c, 30, 0.6)`，alpha × `0.75a`） |
+| `bolt` | 4 条 5 段折线电光，时长 `clamp(2D, 200, 360)`。`step = ⌊age/55⌋`，闪烁 `[1, 0.45, 0.95, 0.3, 0.7, 0.4, 0.2][min(step, 6)]`；方向 `i×π/2 + 1.1J[i+step]`、长 `34 + 26J[2i+step+1]`，`k = 1..4` 法向交替偏移 `(−1)^(k+1)×(3+6J[i+k+step])`，`k = 5` 归零；先画宽 6 光晕（alpha × `0.32×flicker`），再画宽 2 `tone(c, 0, 0.65)` 电芯 |
+| `pixels` | 12 颗像素块，时长 `L(3)`。边长 `J[i] > 0.5 ? 8 : 5`，沿 `i×π/6 + 0.5J[i]` 飞出 `(28+26J[i])e(t)` 并下落 `16t²`，中心对齐 `4` 逻辑像素网格；颜色 `tone(c, [0, 60, 180, −60][i%4])`，alpha 按 4 阶递减 `1 − ⌊4t⌋/4` |
 
 | 邻键特效 | 绘制规则 |
 |---|---|
 | `none` | 关闭邻键特效 |
-| `avoid` | 半径 `R = 2.1 × min(w,h)` 内的键沿原点到键心方向推出 `7f`，`f = 1 − d/R`。推出用 `max(D, 60)`，恢复用 `D`，按住不会延长动画。每键位移合计最多 7，Android 还受横向键距限制 |
-| `shrink` | 沿用 `avoid` 的范围、衰减和时间，绕各自键心缩至 `1 − 0.12f`，合成缩放至少为 0.88 |
-| `domino` | `L = clamp(3D, 160, 600)`，每个其他键延迟 `(d/R_kb) × 0.6L` 后开始，持续 `0.4L`。竖向偏移在起点、40%、终点依次为 0、−6、0 |
-| `shake` | 键盘内容横向偏移依次为 `[0, −4, 4, −3, 2, 0]`，时长 `clamp(1.6D, 180, 600)`。只在按下时启动，连发不触发 |
-| `lightWave` | 需存在特效色，时长 `L = clamp(5D, 400, 900)`，绘制在键帽之上、叠加粒子之下。对键盘全部键（含触发键）按归一化距离 `d = clamp(dist/R_kb, 0, 1)` 计算波前进度 `k = (age − 0.6Ld)/(0.4L)`（仅 `0 < k < 1` 绘制），强度 `a = sin(πk)(1 − 0.45d)`；特效色填充键帽圆角矩形（alpha 乘 `0.34a`）并内缩 `0.75` 绘制线宽 `1.5` 的描边（alpha 乘 `a`） |
-| `rainbowWave` | 几何、时序与强度同 `lightWave`，基色改为按距离与按压计数 `c` 计算的满明度彩虹色 `HSV(h = (330d + 47c) % 360, s = 0.78, v = 1)`（不透明基色分别乘 `0.34a` 和 `a` 绘制填充与描边） |
+| `avoid` | 半径 `R = 2.1 × min(w,h)` 内的键沿原点到键心推出 `7f`（`f = 1 − d/R`），推出 `max(D, 60)`、恢复 `D`，每键合计最多 7（Android 受横向键距限制） |
+| `shrink` | 同 `avoid` 的范围、衰减与时间，绕键心缩至 `1 − 0.12f`，合成缩放 ≥ 0.88 |
+| `domino` | `L = clamp(3D, 160, 600)`，延迟 `(d/R_kb) × 0.6L`，持续 `0.4L`，竖向偏移 0 → −6 → 0 |
+| `shake` | 键盘内容横向偏移 `[0, −4, 4, −3, 2, 0]`，时长 `clamp(1.6D, 180, 600)`，连发不触发 |
+| `lightWave` | 需特效色，时长 `L = clamp(5D, 400, 900)`，画在键帽之上、叠加粒子之下。按归一化距离 `d = clamp(dist/R_kb, 0, 1)` 算 `k = (age − 0.6Ld)/(0.4L)`，`a = sin(πk)(1 − 0.45d)`；特效色填充（alpha × `0.34a`）并内缩 0.75 画宽 1.5 描边（alpha × `a`） |
+| `rainbowWave` | 几何、时序与强度同 `lightWave`，基色取 `HSV(h = (330d + 47c) % 360, s = 0.78, v = 1)` |
 
-预览中每个键最多一个键帽状态。平台的状态上限为 iOS 4 个、Android 8 个，满时结束最早进入释放阶段的状态，全部按住时新按键使用普通 `sink`。叠加特效同时最多 6 组、72 个图元，超出时移除最早的一组。`lightWave` 和 `rainbowWave` 共用上限，同时最多保留 2 道光浪，超出时移除最早的一道，触发时跳过 `wave` 的键帽下沉。`wave` 和 `domino` 各只保留最新一次，`shake` 从头重播且位移不叠加，`avoid` 和 `shrink` 每键最多叠加两个脉冲。全键盘动效适合放在回车、空格或退格，字符键也可配置。
+并发上限：键帽状态 iOS 4 个、Android 8 个（满时结束最早释放态，全按住时新键用 `sink`）；叠加特效最多 6 组、72 图元；`lightWave` 与 `rainbowWave` 共用上限 2 道（触发时跳过 `wave` 下沉）；`wave` 与 `domino` 各保留最新一次；`shake` 从头重播不叠加；`avoid` 与 `shrink` 每键最多 2 脉冲。
 
-**角标提示内缩（圆角避让）**：当键帽圆角较大（如胶囊键帽）时，角落里的小提示字按如下公式向内缩进，避免被圆角裁切：
-
+**角标提示内缩（圆角避让）**：大圆角键帽的角标按以下公式内缩：
 - `e = max(0, min(cornerRadius, keyWidth / 2) − 8)`
-- `x = 5 + e × 0.45`（距左/右边距）
-- `y = 3 + e × 0.18`（距上/下边距）
+- `x = 5 + e × 0.45`（左右边距），`y = 3 + e × 0.18`（上下边距）
 
 ### B.8 颜色、尺寸、字体
 
-- **颜色**：`#RGB`、`#RRGGBB`、`#RRGGBBAA`（RGBA 顺序，`crates/keytao-theme/default-theme.yaml:27`）或 `transparent`。大小写不敏感，导出统一大写 8 位。
+- **颜色**：`#RGB`、`#RRGGBB`、`#RRGGBBAA`（RGBA 顺序）或 `transparent`。大小写不敏感，导出统一大写 8 位。
 - **尺寸**：逻辑像素（Apple pt、Android dp、Windows/Linux DIP）。
-- **字体族**：规范形式是逗号分隔字符串，例如 `"PingFang SC, Microsoft YaHei UI"`。解析时也接受字符串数组，拼接成逗号分隔字符串。resolved JSON 永远输出字符串。最多 8 项，每项最多 64 字符。
+- **字体族**：规范形式为逗号分隔字符串（如 `"PingFang SC, Microsoft YaHei UI"`），解析时也接受字符串数组。resolved JSON 固定输出字符串。最多 8 项，每项最多 64 字符。
 - **字重**：9 档全部保留，平台不支持时向下取最近一档。
 
-桌面候选框和中英文模式提示共用 `pc.panel.backgroundImage`。候选框的图片透明度取自 `pc.panel.background` 的 alpha，模式提示取自 `pc.modeHint.background` 的 alpha。移动键盘用 `mobile.keyboard.backgroundImage`。内置背景以 PNG 随 App 提供（共 12 张，存放在 `crates/keytao-theme/backgrounds/`），图片 ID 是原图去掉 `.png` 后的文件名，包括 `ridge-day`、`ridge-day-panel`、`ridge-night`、`ridge-night-panel`、`sky-day`、`sky-day-panel`、`sky-night`、`sky-night-panel`、`leaves-day`、`leaves-day-panel`、`leaves-night`、`leaves-night-panel`。旧版已安装到用户目录 `theme-backgrounds/` 的历史配图（`ink-mist`、`tidal-blue`、`dune-light`）仍可被用户副本读取，但不再随 App 捆绑，导出、分享和同步时按用户自选图片处理。两个图片字段都可在 `light`、`dark` 中分别覆盖，空字符串清除该外观继承的图。
+**背景图与市场配图**：
+- 桌面候选框和模式提示共用 `pc.panel.backgroundImage`（候选框不透明度取 `pc.panel.background` 的 alpha，模式提示取 `pc.modeHint.background` 的 alpha）；移动键盘用 `mobile.keyboard.backgroundImage`。两个字段均可在 `light:` / `dark:` 覆盖，空字符串清除继承图。
+- **内置背景图**：共 12 张基线 JPEG（`.jpg`），位于 `crates/keytao-theme/backgrounds/`，图片 ID 为去掉 `.jpg` 后的文件名：`ridge-day`、`ridge-day-panel`、`ridge-night`、`ridge-night-panel`、`sky-day`、`sky-day-panel`、`sky-night`、`sky-night-panel`、`leaves-day`、`leaves-day-panel`、`leaves-night`、`leaves-night-panel`。历史配图 `ink-mist`、`tidal-blue`、`dune-light` 不再随 App 捆绑，旧用户目录 `theme-backgrounds/` 中若仍存在可继续读取，导出与同步时按用户自选图处理。
+- **本地导入图片**：编辑器「导入图片」接受 PNG、JPEG、WebP，上限 24 MiB、6400 万像素；按比例缩至最长边 ≤ 1600 px，保存为用户数据目录下的 `theme-backgrounds/custom-<SHA-256>.png`（哈希取自转换后的 PNG）。
+- **市场主题配图**（见 `crates/keytao-app-core/src/market_pictures.rs`、`market.rs`）：上传主题到市场时，会自动打包主题引用的自定义图片（每个主题最多 **4 张**不同的 `custom-<SHA-256>` 图片）。上传前会剥离元数据并检查尺寸（最短边 ≥ 16 px、最长边 ≤ 1600 px、单张 ≤ 1 MiB）：合规范的无元数据 PNG 或基线 JPEG 直接复用，其余按槽位底色展平透明通道并重编码为基线 JPEG（质量逐级降至 ≤ 1 MiB），并按实际上传字节重写图片 ID。市场预览缩略图上限 480 px / 256 KiB，本机市场图片缓存位于 `market-pictures/`（预览 8 MiB + 原图 24 MiB）。从市场安装含配图主题时，App 自动下载对应图片到本地 `theme-backgrounds/`（支持 `.png` 与 `.jpg`）。
+- **云同步与离线分享**：账号云同步同样将用户自选配图打包进主题归档（`crates/keytao-app-core/src/cloud_items/archive.rs`，单主题归档上限 12 MiB）。离线分享串与导出的 `.keytao-theme.json` 只携带图片 ID，跨设备使用自选图时需附带对应图片文件或在目标设备重新选图。
 
-编辑器的「导入图片」接受 PNG、JPEG 和 WebP，最大 24 MiB、6400 万像素。导入会按比例缩至最长边 1600 像素以内，保存为用户数据目录下的 `theme-backgrounds/custom-<SHA-256>.png`。哈希取自转换后的 PNG。分享串和导出的主题 JSON 携带图片 ID；跨设备使用自选图片时，还需带上该 PNG，或在目标设备的编辑器里重新选择照片。
-
-图片居中裁切铺满，按对应 `background` 颜色的 alpha 显示。桌面候选高亮的透明度由 `pc.candidate.selectedBackground` 独立控制。手机可将 `mobile.candidateBar.background` 和 `itemBackground` 设为透明或半透明，让候选项下方露出键盘图片。整体不透明度乘到键盘、键帽、工具栏和候选栏各自的背景 alpha 上，文字与图标保留原色。
-
-横排候选之间的细竖线、竖排候选之间的细横线，均由 `pc.candidate.separatorVisible` 控制。带背景图的示例配方默认关闭分隔线，靠间距和选中底色区分词条。需要显示时可单独打开，并用八位颜色指定线条透明度。下面的片段将重新开启时的线色设为大约 13% 不透明度。
+图片居中裁切铺满，按对应背景色 alpha 显示。带背景图时通常关闭候选分隔线（`pc.candidate.separatorVisible: false`），需要时可打开并用 8 位色指定不透明度：
 
 ```yaml
 version: 3
 meta: { id: example.image-separators, name: 背景图与候选分隔线 }
 pc:
   panel:
-    backgroundImage: dune-light
+    backgroundImage: ridge-day-panel
   candidate:
     separatorVisible: false
 light:
   pc:
-    candidate: {separatorColor: "#593C3220"}
+    candidate: { separatorColor: "#593C3220" }
 dark:
   pc:
-    candidate: {separatorColor: "#F5CFB320"}
+    candidate: { separatorColor: "#F5CFB320" }
 ```
 
 ### B.9 默认值单一来源
 
-`crates/keytao-theme/default-theme.yaml` 是唯一真源，Rust 已嵌入并总是先应用它（`lib.rs:39,792`）。
-- Android `KeytaoImeTheme.fallback()`（`KeytaoTheme.kt:95`）和 iOS `fallback`（`KeyTaoIOSTheme.swift:158`）改为调用一次 Rust resolve（路径全传 nil；Android 走 `KeytaoNativeBridge.resolveThemeJson`，`KeytaoNativeBridge.kt:37`；iOS 走 `keytao_resolve_theme_json_with_system_scheme`，`KeyTaoIOSTheme.swift:274`）。
-- 只在 FFI 失败时用硬编码常量。这些常量由脚本从 YAML 生成，并有一个一致性测试比对生成结果与 YAML。
-- 漂移修正：注释色、accent（`#4A8DF6`，替换回退里的 `#3B73D9`）以 YAML 为准。
+`crates/keytao-theme/default-theme.yaml` 是基础默认值唯一真源，Rust 编译内嵌并在解析链最底层应用。Android 与 iOS 通过 FFI 调用 Rust 解析获取默认主题，仅在 FFI 失败时回退到由测试校验一致性的静态回退 JSON。
 
 ### B.10 解析、未知字段与版本
 
-**导入解析**：先解析成 `serde_json::Value`，逐字段校验类型与取值，合法的字段组装成 Partial，非法字段丢弃并写入导入报告。不直接用 `Deserialize` 结构体，因为现有结构体任一字段类型错误都会让整份文档失败（`lib.rs:798`）。
-必须有一个测试：同一主题里一个坏颜色加一个好颜色，好颜色保留。
+导入解析（`source::parse_theme_source_json` / `parse_theme_source_yaml`）先反序列化为 `serde_json::Value`，再按 schema 逐字段校验：合法字段保留，非法字段丢弃并记入 `ImportReport`。
 
 | 情况 | 处理 |
 |---|---|
-| 未知字段 | 忽略并报告；源文件落盘时原样保留 |
-| `version` 等于 3 | 正常解析 |
-| `version` 大于 3 | 拒绝导入，提示更新 App，不保存 |
-| `version` 小于等于 2 或缺失 | 拒绝导入（v2 只来自本机 theme.yaml，走 B.4 迁移） |
-| 字段类型错误、颜色不合法 | 丢弃该字段并报告。fail closed：非法值从不当作“不限制” |
+| 未知字段 | 忽略并报告；源文件落盘与分享时原样保留 |
+| `version == 3` | 正常解析 |
+| `version > 3` | 拒绝导入，提示更新 App |
+| `version <= 2` 或缺失 | 拒绝导入（v2 仅用于本机 `theme.yaml` 迁移） |
+| 字段类型错误、颜色不合法 | 丢弃该字段并报告（fail closed，不视为“无限制”） |
 
 ### B.11 校验上限
 
-- 数值：按 Rust 校验范围 clamp 并报告（A 表）。
-- 字符串：`meta.name`、`meta.author` 最多 64 个字素簇；`labelSuffix`、`chineseText`、`englishText` 最多 4 个字素簇。
+- 数值：按 `PC_NUMBER_BOUNDS` 与 `sanitize_mobile_number` clamp 并报告。
+- 字符串：`meta.name`、`meta.author` 最多 64 字素簇；`labelSuffix`、`chineseText`、`englishText` 最多 4 字素簇。
 - 结构：canonical JSON 最多 64 KiB，嵌套深度最多 8。
-- 可读性：前景与背景对比度低于 3:1 时只警告。按键底色 alpha 为 0 允许（命中区域由几何决定）。
+- 可读性：前景与背景对比度低于 3:1 时写入警告。按键底色 alpha 为 0 允许。
 
 ### B.12 安全与 id
 
-主题是不可信输入。
-- 不执行脚本或表达式，不做网络访问。
-- 背景图仅接受上述内置 ID、`custom-` 加 64 位小写十六进制哈希，或用于清除的空字符串。读取基于本机资源目录；源文件里的绝对路径和 URL 都不能充当图片 ID。
-- `meta.name`、`meta.author`：去掉控制字符和 bidi 覆盖字符（U+202A–U+202E、U+2066–U+2069），按纯文本渲染，不自动识别链接。
-- `meta.id`：正则 `^[a-z0-9][a-z0-9_-]*(\.[a-z0-9_-]+)*$`，长度 3–64；并拒绝任一点分段等于 Windows 保留名（`con`、`prn`、`aux`、`nul`、`com1`–`com9`、`lpt1`–`lpt9`）。文件名直接用 id。
-- 解压后上限 64 KiB，超出立即中止。
-- 导入永远不写 theme.yaml 的 `ui:` 本机设置。
+主题视为不可信输入：不执行脚本或表达式，不做网络访问。
+- 背景图仅接受上述 12 个内置 ID、3 个历史 ID、`custom-` 加 64 位小写十六进制哈希，或用于清除的空字符串；拒绝路径与 URL（见 `lib::is_theme_background_id`）。
+- `meta.name`、`meta.author`：过滤控制字符和 bidi 覆盖字符（U+202A–U+202E、U+2066–U+2069），按纯文本渲染。
+- `meta.id`：匹配 `^[a-z0-9][a-z0-9_-]*(\.[a-z0-9_-]+)*$`，长度 3–64，拒绝含 Windows 保留名分段（`con`、`prn`、`aux`、`nul`、`com1`–`com9`、`lpt1`–`lpt9`）。文件名直接用 `<id>.yaml`。
+- 分享串解压上限 64 KiB，超出立即中止。导入永不写入 `theme.yaml` 的 `ui:` 本机设置。
 
 ### B.13 JSON Schema 草图
 
-Schema 只描述类型和结构，**不写数值上下限**（范围由 `sanitized()` clamp，严格校验器会把 clamp 变成拒绝），也不写 `additionalProperties: false`（未知字段只报告）。
+Schema 只描述类型和结构，数值上下限由校验器 clamp，未知字段只报告不拒绝。
 
 ```json
 {
@@ -520,6 +451,7 @@ Schema 只描述类型和结构，**不写数值上下限**（范围由 `sanitiz
   },
   "$defs": {
     "color": { "type": "string", "pattern": "^(transparent|#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8}))$" },
+    "colorList": { "type": "array", "items": { "$ref": "#/$defs/color" }, "oneOf": [{ "maxItems": 0 }, { "minItems": 2, "maxItems": 3 }] },
     "imageId": { "type": "string", "pattern": "^(|(ridge|sky|leaves)-(day|night)(-panel)?|ink-mist|tidal-blue|dune-light|custom-[0-9a-f]{64})$" },
     "weight": { "enum": ["ultralight", "thin", "light", "regular", "medium", "semibold", "bold", "heavy", "black"] },
     "common": {
@@ -528,15 +460,21 @@ Schema 只描述类型和结构，**不写数值上下限**（范围由 `sanitiz
         "accentColor": { "$ref": "#/$defs/color" },
         "backgroundColor": { "$ref": "#/$defs/color" },
         "cornerRadius": { "type": "number" },
-        "font": { "type": "object", "properties": {
-          "family": { "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
-          "weight": { "$ref": "#/$defs/weight" } } }
+        "font": {
+          "type": "object",
+          "properties": {
+            "family": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+            "weight": { "$ref": "#/$defs/weight" }
+          }
+        }
       }
     },
     "keyStyle": {
       "type": "object",
       "properties": {
         "background": { "$ref": "#/$defs/color" },
+        "backgroundGradient": { "$ref": "#/$defs/colorList" },
+        "backgroundGradientAngle": { "type": "number" },
         "foreground": { "$ref": "#/$defs/color" },
         "hintForeground": { "$ref": "#/$defs/color" },
         "pressedBackground": { "$ref": "#/$defs/color" },
@@ -545,9 +483,14 @@ Schema 只描述类型和结构，**不写数值上下限**（范围由 `sanitiz
         "borderWidth": { "type": "number" },
         "cornerRadius": { "type": "number" },
         "shadowColor": { "$ref": "#/$defs/color" },
+        "shadowOffsetX": { "type": "number" },
         "shadowOffsetY": { "type": "number" },
         "shadowBlur": { "type": "number" },
         "pressedShadowColor": { "$ref": "#/$defs/color" },
+        "highlightColor": { "$ref": "#/$defs/color" },
+        "highlightOffsetX": { "type": "number" },
+        "highlightOffsetY": { "type": "number" },
+        "highlightBlur": { "type": "number" },
         "fontScale": { "type": "number" },
         "hintFontScale": { "type": "number" },
         "fontWeight": { "$ref": "#/$defs/weight" },
@@ -558,6 +501,11 @@ Schema 只描述类型和结构，**不写数值上下限**（范围由 `sanitiz
         "pressEffectColor": { "$ref": "#/$defs/color" }
       }
     },
+    "keyColors": {
+      "type": "object",
+      "propertyNames": { "enum": ["background", "foreground", "hintForeground", "pressedBackground", "pressedForeground", "borderColor", "shadowColor", "pressedShadowColor", "highlightColor", "pressEffectColor"] },
+      "additionalProperties": { "$ref": "#/$defs/color" }
+    },
     "mobile": {
       "type": "object",
       "properties": {
@@ -566,25 +514,43 @@ Schema 只描述类型和结构，**不写数值上下限**（范围由 `sanitiz
           "properties": {
             "background": { "$ref": "#/$defs/color" },
             "backgroundImage": { "$ref": "#/$defs/imageId" },
-            "backgroundGradient": { "type": "array", "items": { "$ref": "#/$defs/color" }, "oneOf": [
-              { "maxItems": 0 }, { "minItems": 2, "maxItems": 3 } ] },
+            "backgroundGradient": { "$ref": "#/$defs/colorList" },
             "backgroundGradientAngle": { "type": "number" },
             "backgroundOpacity": { "type": "number" },
+            "backgroundTexture": { "enum": ["none", "grain", "dots", "grid", "scanlines"] },
+            "backgroundTextureColor": { "$ref": "#/$defs/color" },
+            "backgroundTextureScale": { "type": "number" },
+            "keySurface": { "const": "flat" },
             "pageBackground": { "$ref": "#/$defs/color" },
-            "key": { "allOf": [ { "$ref": "#/$defs/keyStyle" }, { "properties": {
-              "swipeHintForeground": { "$ref": "#/$defs/color" },
-              "swipeHintVisible": { "type": "boolean" } } } ] },
-            "keyTypes": { "type": "object",
+            "motion": { "type": "object" },
+            "key": {
+              "allOf": [
+                { "$ref": "#/$defs/keyStyle" },
+                { "properties": { "swipeHintForeground": { "$ref": "#/$defs/color" }, "swipeHintVisible": { "type": "boolean" } } }
+              ]
+            },
+            "keyTypes": {
+              "type": "object",
               "propertyNames": { "enum": ["character", "function", "space", "enter", "backspace", "shift"] },
-              "additionalProperties": { "$ref": "#/$defs/keyStyle" } },
-            "keyClasses": { "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/keyStyle" }
+            },
+            "keyClasses": {
+              "type": "object",
               "propertyNames": { "enum": ["accent"] },
-              "additionalProperties": { "$ref": "#/$defs/keyStyle" } },
-            "keyStates": { "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/keyStyle" }
+            },
+            "keyStates": {
+              "type": "object",
               "propertyNames": { "enum": ["selected", "shiftOn"] },
-              "additionalProperties": { "type": "object",
-                "propertyNames": { "enum": ["background", "foreground", "hintForeground", "pressedBackground", "pressedForeground", "borderColor", "shadowColor", "pressedShadowColor", "pressEffectColor"] },
-                "additionalProperties": { "$ref": "#/$defs/color" } } },
+              "additionalProperties": {
+                "allOf": [
+                  { "$ref": "#/$defs/keyColors" },
+                  { "properties": { "backgroundGradient": { "$ref": "#/$defs/colorList" }, "backgroundGradientAngle": { "type": "number" } } }
+                ]
+              }
+            },
+            "keyRows": { "type": "object", "propertyNames": { "pattern": "^[0-7]$" }, "additionalProperties": { "$ref": "#/$defs/keyColors" } },
+            "keyIds": { "type": "object", "propertyNames": { "pattern": "^[a-z0-9]$" }, "additionalProperties": { "$ref": "#/$defs/keyColors" } },
             "toolbar": { "type": "object" },
             "floating": { "type": "object" },
             "keyInsetX": { "type": "number" },
@@ -609,9 +575,9 @@ Schema 只描述类型和结构，**不写数值上下限**（范围由 `sanitiz
 ```yaml
 version: 3
 meta:
-  id: rea.mint-glass
+  id: example.mint-glass
   name: 薄荷玻璃
-  author: rea
+  author: example
   appearance: both
 
 common:
@@ -690,11 +656,11 @@ dark:
 
 ## 使用说明
 
-每段 YAML 都可以保存为用户数据目录下的 `themes/<meta.id>.yaml`，再从主题库的「DIY」选用。每个主题使用独立的 `meta.id`。
+每段 YAML 都可以保存为用户数据目录下的 `themes/<meta.id>.yaml`，再从主题库的「定制」分组选用。每个主题使用独立的 `meta.id`。
 
 ### 按键发光
 
-把 `shadowOffsetY` 设为 0，并搭配非零的 `shadowBlur` 和带颜色的 `shadowColor`，即可在键帽周围画出光晕。按住时使用 `pressedShadowColor`，Android 仅在 API 28 及以上支持模糊。
+将 `shadowOffsetY` 设为 0，搭配非零 `shadowBlur` 与彩色 `shadowColor`，即可在键帽周围画光晕；按住时用 `pressedShadowColor`。Android 模糊需 API 28+。
 
 ```yaml
 version: 3
@@ -710,7 +676,9 @@ mobile:
 
 ### 按键特效
 
-在 `key` 配置基础特效，再用 `keyTypes` 给指定键型叠加不同特效。在键盘编辑器切到「效果测试」即可查看。下面的配方让键帽在按下时发光，并为回车额外画出扩散的圆角描边。
+在 `key` 配置基础特效，再用 `keyTypes` 为指定键型叠加不同特效，可在键盘编辑器「效果测试」中预览。
+
+![按键特效三层组合演示](images/demo/press-effects.gif)
 
 ```yaml
 version: 3
@@ -722,7 +690,7 @@ mobile:
       enter: { pressOverlay: ring }
 ```
 
-糖果胶囊键帽可以用 `bounce` 做按下回弹，回车加上彩纸，退格单独使用果冻形变和横向晃动。
+糖果胶囊键帽可用 `bounce` 回弹，回车加彩纸，退格用果冻和横向晃动：
 
 ```yaml
 version: 3
@@ -735,7 +703,7 @@ mobile:
       backspace: { pressEffect: jelly, pressNeighbors: shake }
 ```
 
-墨水屏可以把 `pressDuration` 设为 0，保留按住时的换色并关闭所有动画。
+墨水屏可将 `pressDuration` 设为 0，保留按住换色并关闭全部动画：
 
 ```yaml
 version: 3
@@ -747,7 +715,7 @@ mobile:
 
 ### 键盘背景渐变
 
-`backgroundGradient` 接受两到三个等距色标，示例用 135° 斜向渐变。显式设置 `background`，让不识别渐变的旧版本也能使用合适的底色。
+`backgroundGradient` 接受两到三个等距色标，同时设置 `background` 作为不识别渐变时的纯色回退。
 
 ```yaml
 version: 3
@@ -761,7 +729,7 @@ mobile:
 
 ### 渐变上的半透明键帽
 
-用 `#RRGGBBAA` 控制键帽底色的透明度，让渐变透出来。示例的 `B3` 约为 70% 不透明度，搭配深色键字。
+用 `#RRGGBBAA` 控制键帽透明度让渐变透出（`B3` 约 70% 不透明度）：
 
 ```yaml
 version: 3
@@ -775,7 +743,7 @@ mobile:
 
 ### 按类型和键类分色
 
-用 `keyTypes` 给字符、功能、空格和回车键分配键帽颜色，再用 `keyClasses` 单独强调标点或布局中标为 `accent` 的键。键类样式可覆盖类型样式，顺序见 [B.7](#b7-按键样式与选择器)。
+用 `keyTypes` 给字符、功能、空格、回车分色，再用 `keyClasses` 强调 `style: accent` 按键，叠加顺序见 [B.7](#b7-按键样式与选择器)。
 
 ```yaml
 version: 3
@@ -794,7 +762,7 @@ mobile:
 
 ### 渐变键帽
 
-给 `key` 设置 `backgroundGradient`，按键未按下时显示渐变。同时设置 `background`，不识别渐变的旧版本会用它作为纯色。功能键和强调键默认有自己的纯色底色，会盖住 `key` 的渐变，可在对应的 `keyTypes` 或 `keyClasses` 中单独设置渐变。
+给 `key` 设 `backgroundGradient`，未按下时画渐变；功能键和强调键默认有纯色底色，会盖住 `key` 渐变，可分别覆盖：
 
 ```yaml
 version: 3
@@ -820,7 +788,7 @@ dark:
 
 ### 衬线字体回退链
 
-在 `common.font.family` 中按优先顺序列出字体，用逗号分隔。解析器依序寻找设备上可用的字体，找不到时尝试等价字体，再回到平台默认字体。
+在 `common.font.family` 按优先级用逗号分隔列出字体，解析器依序查找可用字体与等价字体，最终回退系统默认字体：
 
 ```yaml
 version: 3
@@ -833,7 +801,7 @@ common:
 
 ### 胶囊键帽与彩色柔影
 
-将 `cornerRadius` 设为 24，短边较窄的键帽会呈胶囊形。给阴影少量向下偏移和模糊，得到贴近键帽的彩色柔影。
+`cornerRadius: 24` 可让短边较窄的键帽呈胶囊形，配合下移与模糊得到彩色柔影：
 
 ```yaml
 version: 3
@@ -850,7 +818,7 @@ mobile:
 
 ### 新拟态与键帽高光
 
-让键帽与键盘同色，阴影投向右下，高光投向左上，键帽就像从面板里浮起。功能键和强调键默认有派生的柔和底色，示例一并改为键盘色。`pressedShadowColor` 设为 `transparent` 后，按下的键既无阴影也无高光，看起来像被按进面板。
+键帽与键盘同色，右下投阴影、左上投高光；将 `pressedShadowColor` 设为 `transparent` 后，按下时既无阴影也无高光：
 
 ```yaml
 version: 3
@@ -887,7 +855,7 @@ dark:
 
 ### 在一个外观中关闭渐变
 
-基础层放浅色渐变，深色变体用 `[]` 清除继承的色标并设置深色底色。在 App 将「外观」设为「自动」，即可随系统在两版之间切换。
+深色变体用 `[]` 清除基础层继承的渐变色标：
 
 ```yaml
 version: 3
@@ -905,7 +873,7 @@ dark:
 
 ### 检查明暗对比度
 
-文字与实际底色的对比度建议至少为 4.5:1，半透明键帽应在叠加背景后检查。在预览中分别切到浅色和深色，核对键字、提示字、候选文字和选中项。
+文字与实际叠加背景后的对比度建议 ≥ 4.5:1。可在预览中分别切到浅色和深色核对键字、提示字、候选文字与选中项：
 
 ```yaml
 version: 3
@@ -922,23 +890,19 @@ dark:
 
 ### 分享与导入主题
 
-在 App 的「皮肤与键盘 → 主题库」选中主题，点「复制分享串」或「导出文件」。接收方用「粘贴导入」读取分享串或 JSON，也可以用「导入文件」选择 `.keytao-theme.json`，导入后出现在「定制」分组的内置主题之后。[分享格式与自选配图规则](#c-分享与导入)
+在 App「皮肤与键盘 → 主题库」选中主题，点「复制分享串」「导出文件」或上传至市场。接收方可「粘贴导入」分享串或 JSON，也可「导入文件」选择 `.keytao-theme.json`，导入后出现在「定制」分组内置主题之后。[分享格式与自选配图规则](#c-分享与导入)
 
 ### 在键盘里切换主题
 
-在手机键盘点工具栏的功能面板键（默认在左上角，可在工具栏设置里调整顺序或隐藏）打开功能面板，在「键盘切换」下方的「主题 · 纯色」「主题 · 定制」中点选，当前键盘立即应用。iOS 需要开启「允许完全访问」，未开启时会显示提示行。
-
-列表沿用 App 主题库的分类和隐藏设置，当前主题即使已移出仍会显示。内置图片主题可直接使用 App 安装的配图。
+点手机键盘工具栏功能面板键（默认左上角）打开功能面板，在「键盘切换」下方的「主题 · 纯色」「主题 · 定制」点选即可换肤。iOS 需开启「允许完全访问」。列表沿用 App 主题库分类与隐藏设置，内置图片主题直接使用随 App 提供的 12 张配图。
 
 ### Material You
 
-Material You（`keytao.material-you`）在 Android 12+ 的有效系统调色板可用时出现在「定制」分组，并作为 Android 的默认主题排在「定制」首位。App 和输入法把系统从壁纸提取的颜色写入 `themes/.system-palette.json`，主题由它生成浅色和深色配色。更换壁纸使系统调色板更新后，处于未选主题状态或已选中 Material You 时随之重新编译，键盘按新配色重绘。
-
-使用 Material You 时，App 的强调色覆盖暂停生效。iOS 和桌面端不列出此主题。
+Material You（`keytao.material-you`）在 Android 12+ 系统调色板可用时出现在「定制」分组并作为 Android 默认主题排在首位。系统壁纸颜色写入 `themes/.system-palette.json`；壁纸更新后，处于未选主题或选中 Material You 时自动重新编译。使用 Material You 时 App 的强调色覆盖暂停生效。iOS 与桌面端不列出此主题。
 
 ### 默认主题
 
-没有选过主题时，由当前平台决定默认主题（单一规则 `default_theme_id_for`）：
+未选过主题时，由 `theme_store::default_theme_id_for` 按当前平台决定默认主题：
 
 | 平台 | 默认主题 | 名称 |
 | --- | --- | --- |
@@ -949,28 +913,27 @@ Material You（`keytao.material-you`）在 Android 12+ 的有效系统调色板�
 | Android（有有效系统调色板） | `keytao.material-you` | Material You |
 | Android（无有效系统调色板） | `keytao.flow` | 流光 |
 
-未选主题状态不向 `theme.yaml` 写入 `themeId`，也不会作为已选主题通过云同步传给其他平台设备；只有用户显式选过主题时才记录并同步。
+未选主题状态不向 `theme.yaml` 写入 `themeId`，也不会作为已选主题同步到其他平台；仅显式选过主题时记录并同步。
 
-以下情况视为未选主题，迁移到当前平台的默认主题：
+以下情况视为未选主题，使用当前平台默认主题：
+- 无 `theme.yaml` 或文件不可读；
+- 无 `themeId`（含仅改过外观模式或行为开关）；
+- 历史 `keytao.system`、未改动的 `keytao.standard`、自动生成且未改动的 `my.current`，或未知 `keytao.*` ID。
 
-- 没有 `theme.yaml`，或文件无法读取；
-- 文件没有 `themeId`（含仅改过浅色/深色/自动或行为开关）；
-- 旧版的 `keytao.system`、未改动的 `keytao.standard`、自动生成的未改动 `my.current`，或任何未知的 `keytao.*` ID。
+已显式选过 `keytao.macos`、`keytao.windows`、`keytao.gnome` 的安装直接保留该内置主题；其他已退役内置主题（含 `keytao.default` 与改动过的 `keytao.standard`）自动保留同名用户副本并保持选中。
 
-已显式选过 `keytao.macos`、`keytao.windows` 或 `keytao.gnome` 的用户直接保留该内置主题（不生成副本）。其他已退役内置主题（含 `keytao.default` 与改动过的 `keytao.standard`）会自动保留为同名用户副本并保持选中，日夜外观与个人设置不变。
-
-在主题上通过快捷控件改强调色、底色、圆角、字体、字重、字号或横竖排时，改动记在 `themes/.theme-adjustments.json`（不改原主题文件也不生成副本），编译时从原主题源叠加计算：凡与原主题 `accentColor` 相同的强调表面/指示器一并换色，`selectedForeground` 与 `selectedBackground` 协同变化，确保明暗模式下文字对比度 ≥ 4.5:1。
+快捷控件改强调色、底色、圆角、字体、字重、字号或横竖排时，改动记在 `themes/.theme-adjustments.json`，编译时从原主题源叠加计算：与原 `accentColor` 相同的强调表面与指示器一并换色，`selectedForeground` 与 `selectedBackground` 协同保持对比度 ≥ 4.5:1。
 
 ### 主题库分类与展示规则
 
-全库共 **13 款内置主题**，分为「纯色」与「定制」两组（由单一列表决定，不按是否带图片推断）：
+全库共 **13 款内置主题**，分为「纯色」与「定制」两组（见 `theme_store::BUILT_IN_THEMES` 与 `SOLID_BUILT_IN_IDS`）：
 
 | 分类 | 内置主题与收录规则 |
 | --- | --- |
 | 纯色 | 留白（`keytao.blank`）、蜜桃（`keytao.peach`）、荧屏（`keytao.phosphor`） |
-| 定制 | 流光（`keytao.flow`）、键帽（`keytao.keycap`）、远山（`keytao.ridge`）、晴空（`keytao.sky`）、叶影（`keytao.leaves`）、Material You（`keytao.material-you`，仅 Android 有调色板时提供）、液态玻璃（`keytao.liquid-glass`）、macOS（`keytao.macos`，仅 macOS 提供）、Windows 11（`keytao.windows`，仅 Windows 提供）、GNOME（`keytao.gnome`，仅 Linux 提供），以及所有用户主题（排在内置主题之后） |
+| 定制 | 流光（`keytao.flow`）、键帽（`keytao.keycap`）、远山（`keytao.ridge`）、晴空（`keytao.sky`）、叶影（`keytao.leaves`）、Material You（`keytao.material-you`，仅 Android 有系统调色板时提供）、液态玻璃（`keytao.liquid-glass`）、macOS（`keytao.macos`，仅 macOS 提供）、Windows 11（`keytao.windows`，仅 Windows 提供）、GNOME（`keytao.gnome`，仅 Linux 提供），以及所有用户主题（排在内置主题之后） |
 
-「定制」分组中，当当前平台的默认主题属于「定制」时排在该组第一位，其余按上表顺序排列。如果某台设备当前已选中或同步了另一款桌面系统主题（如在 macOS 上选中 `keytao.windows`），该主题仍会在列表中保留并可正常解析渲染。内置主题可用「移出主题库」隐藏，再用右上角菜单恢复；删除和改名仅适用于用户主题。[主题图鉴](themes/README.md)
+当前平台默认主题属于「定制」时排在该组第一位，其余按上表顺序排列。若设备已选中或同步了另一桌面系统主题（如在 macOS 上选中 `keytao.windows`），该主题仍在列表保留并正常渲染。内置主题可「移出主题库」隐藏并从菜单恢复；删除和改名仅适用于用户主题。[主题图鉴](themes/README.md)
 
 ---
 
@@ -982,110 +945,61 @@ Material You（`keytao.material-you`）在 Android 12+ 的有效系统调色板�
 keytao-theme:3:<base64url_nopad(zlib(canonical_json(source)))>
 ```
 
-- `3` 是 `THEME_SOURCE_VERSION`，不解压就能判断版本。
-- 分享串在 Rust 中用 zlib 压缩，导入时有界解压并校验主题源文件。[分享串编解码实现](../crates/keytao-theme/src/share.rs)
-- **导出的是主题源 partial，不是解析后的完整结果**，否则 accent 等派生值会被固化。
-- canonical JSON：
-  - 按 RFC 8785（JCS）序列化：键按 UTF-16 码元排序，数字按 JCS 规则输出（`20` 与 `20.0` 相同）。
-  - 所有字符串做 Unicode NFC 归一化。
-  - 颜色统一大写 8 位；`font.family` 统一为逗号分隔字符串。
-  - 等于默认值的字段保留。
-- **粘贴解码前清洗**：去掉所有空白、零宽字符（U+200B–U+200D、U+FEFF）和 BOM。
-- **长度**：“典型主题 1–3 KB”和 QQ、微信的单条长度上限尚未实测，P1 开发时先在两端实测记录。分享串超过 4000 字符时，界面引导改用文件分享。
+- `3` 是 `THEME_SOURCE_VERSION`，不解压即可判断版本。实现见 [share.rs](../crates/keytao-theme/src/share.rs)。
+- 导出的是主题源 partial（非解析结果），避免固化派生值。
+- canonical JSON：按 RFC 8785（JCS）序列化（键按 UTF-16 码元排序），字符串经 Unicode NFC 归一化，颜色统一大写 8 位，`font.family` 统一为逗号分隔字符串，等于默认值的显式字段保留。
+- 粘贴解码前清洗所有空白、零宽字符（U+200B–U+200D、U+FEFF）与 BOM（保留纯 JSON 字符串内空格）。
+- 分享串超过 `4000` 字符（`THEME_SHARE_FILE_THRESHOLD`）时，界面引导改用文件分享。
 
-**粘贴导入只接受两种文本**：分享串，或以 `{` 开头的 JSON（`serde_json`）。不接受 YAML 粘贴（聊天软件会把缩进换成 NBSP、把标点换成全角，且 serde_yaml 0.9 无法关闭锚点和别名，`crates/keytao-core/Cargo.toml:9`）。YAML 只用于本机源文件。
+**粘贴导入**只接受分享串或以 `{` 开头的 JSON，不接受 YAML（避免聊天软件破坏缩进与标点）。只在用户点击“粘贴导入”时读取剪贴板。
 
-**剪贴板**：只在用户点击“粘贴导入”时读取，启动时不探测，避免 iOS 粘贴授权弹窗和 Android 13 剪贴板提示。
-
-**文件**：导出 `<id>.keytao-theme.json`，内容为 canonical JSON，通过系统分享面板发送。
+**文件导出**为 `<id>.keytao-theme.json`（canonical JSON）。带自选背景图的跨设备分享可使用市场或账号云同步，见 [B.8](#b8-颜色尺寸字体)。
 
 ### C.2 上限
 
 | 检查 | 规则 |
 |---|---|
 | 前缀版本号 | 大于 3 拒绝 |
-| 分享串长度 | 清洗后不超过 96 KiB，超出不解码 |
-| 解压后大小 | 不超过 64 KiB，超出立即中止 |
+| 分享串长度 | 清洗后 ≤ 96 KiB（`THEME_SHARE_MAX_TEXT_BYTES`） |
+| 解压后大小 | ≤ 64 KiB（`MAX_THEME_SOURCE_BYTES`），超出立即中止 |
 | 内容校验 | B.10、B.11、B.12 |
-| 导入报告 | 丢弃的字段、clamp 的值、对比度警告 |
+| 导入报告 | 丢弃字段、clamp 字段、未知字段与对比度警告 |
 
 ### C.3 冲突规则
 
-判重用 canonical JSON 的 sha256。
+判重基于便携源 canonical JSON 的 SHA-256（`share::resolve_import_conflict`）：
 
 | 情况 | 处理 |
 |---|---|
 | id 不存在 | 直接安装 |
 | id 相同且哈希相同 | 提示“已安装”，不写入 |
-| id 相同但内容不同 | **另存为副本**（默认）或覆盖。副本 id 加 `-2`、`-3` 后缀，名称加“（副本）” |
-| id 与内置主题（`keytao.*`）相同 | 只能另存为副本 |
-| 覆盖的是当前主题 | 立即重新编译 theme.yaml |
+| id 相同但内容不同 | 默认**另存为副本**（id 加 `-2`、`-3` 后缀，名称加“（副本）”），也可选覆盖 |
+| id 与内置主题（`keytao.*`）相同 | 只能另存为副本（迁入 `my.*` 命名空间） |
+| 覆盖的是当前主题 | 立即重新编译 `theme.yaml` |
 
 ### C.4 分享时排除的内容
 
-theme.yaml 的 `ui:` 本机设置、`themeId`/`themeHash`、keyboard.yaml 的布局与几何、本机路径。
+`theme.yaml` 的 `ui:` 本机设置、`themeId`/`themeHash`/`compiledHash`/`resolvedUi`、`keyboard.yaml` 布局与几何、按键行为字段及本机路径字段。
 
 ---
 
 ## D. App 编辑体验
 
-打开「皮肤 → 编辑主题」，在「编辑目标」选择浅色或深色，然后修改对应外观。编辑器里的桌面候选和移动键盘可直接用来核对背景、文字、选中项和注释。[查看编辑器截图与操作步骤](themes/README.md#编辑主题)
-
-### D.1 控件与字段
+打开「皮肤 → 编辑主题」，在「编辑目标」选浅色或深色即可修改对应外观并实时预览。[查看编辑器截图与操作步骤](themes/README.md#编辑主题)
 
 | 区块 | 控件 | 字段 |
 |---|---|---|
-| 主题库 | 纯色、定制两组同页展示；卡片菜单提供复制、导出、移出内置主题或删除用户主题 | `themes/*.yaml`、`themeId` |
-| 顶部操作 | 粘贴导入、复制分享串、导出文件、导入文件；有隐藏预设时可恢复内置主题 | C.1、C.3 |
-| 外观 | 分段控件：自动 / 浅色 / 深色 | theme.yaml `ui.colorScheme`（本机） |
-| 编辑目标 | 分段控件：编辑浅色或深色，决定写 `light:` 还是 `dark:` | B.5 |
-| 通用 | 现有 `AccentPicker`、`BackgroundPicker`（`flutter_app/lib/src/ui/color_picker.dart:19,195`）、圆角滑块、字体族输入、字重分段 | `common.*` |
-| PC 面板 | 方向、字号（现有）；“高级”折叠区：背景、边框、内边距、间距、阴影、各文字色 | `pc.*` |
-| 键盘 | 键盘背景；按键、功能键、空格、回车、强调键的底色和字色；圆角、边框、阴影；字号缩放 | `mobile.keyboard.*` |
-| 候选栏 | 字号缩放、显示注释、栏背景 | `mobile.candidateBar.*` |
+| 主题库 | 纯色、定制两组同页展示；菜单提供复制、导出、移出内置主题或删除用户主题 | `themes/*.yaml`、`themeId` |
+| 顶部操作 | 粘贴导入、复制分享串、导出文件、导入文件、恢复内置主题 | C.1、C.3 |
+| 外观 | 分段控件：自动 / 浅色 / 深色 | `theme.yaml` `ui.colorScheme`（本机） |
+| 编辑目标 | 分段控件：浅色 / 深色，决定写 `light:` 还是 `dark:` | B.5 |
+| 通用 | 强调色、背景色、圆角、字体族、字重 | `common.*` |
+| PC 面板 | 方向、材质、字号、背景与背景图、边框、四边内边距、间距、阴影、候选/翻页/模式提示配色与开关 | `pc.*` |
+| 键盘 | 背景、渐变、背景图、纹理、键帽/键型/键类/状态配色、边框、阴影、高光、特效、动效时长、工具栏 | `mobile.keyboard.*` |
+| 候选栏 | 字号缩放、注释字号与位置、栏背景、展开背景、词条与边框配色 | `mobile.candidateBar.*` |
 
-**平台能力**：控件按当前平台显示“本平台不支持”灰态。数据来自 Rust 单一能力表，替代 `UiCapabilities`（`lib.rs:459-487`）。同时修正 Windows 声明 `full_custom()`（`crates/keytao-windows-ime/src/panel.rs:645`）、却没渲染 hover 和 shadow 的问题。Linux kimpanel 路径整页灰态。
+**平台能力**：编辑器字段可用性由 `editor::editor_capabilities`（[editor.rs](../crates/keytao-theme/src/editor.rs)）统一返回，不支持的平台控件显示灰态，Linux kimpanel 路径桌面项全灰。
 
-**实时预览**：`candidate_panel_preview.dart`、`mobile_keyboard_preview.dart` 读 Rust 解析后的 JSON，不再自行派生。每项提供“恢复默认”（删除该字段）。
+**实时预览**：桌面候选与移动键盘预览直接读取 Rust 解析后的 JSON，每项支持恢复默认（移除该字段）。
 
-**编辑内置主题**：第一次改动时自动 fork 为 `my.<base>-N`。
-
-### D.2 分期
-
-| 期 | 内容 |
-|---|---|
-| P0 | v3 源解析（Value 逐字段校验）；`compile_theme`；B.4 迁移与 golden 测试；写回函数改造；派生收敛到 Rust，resolved JSON 追加 `mobile`；移动端读 `mobile` 并删除 `style=="accent"` 死代码；回退改调 Rust（B.9） |
-| P1 | 主题库、分享串、粘贴导入、导入报告、真源冲突提示；键盘和候选栏 P0/P1 控件；能力表；分享串长度实测 |
-| P2 | 分隔线可在编辑器调整，按下态等细项见 A 表 |
-| 后续设计 | 带资源的 zip 包、内嵌字体、自定义键类、`keyStates.capsLock`、从 Squirrel/Weasel/Trime/fcitx5 导入 |
-
----
-
-## 附录：评审意见处理
-
-30 条全部采纳，以下为部分采纳或改写的条目：
-
-| # | 处理 | 理由 |
-|---|---|---|
-| 1 | 部分采纳：不加 `specVersion`，源文件用 `version: 3`；但 `THEME_SCHEMA_VERSION` 保持 2，新增 `THEME_SOURCE_VERSION = 3` | 采纳第 2 条后 theme.yaml 和 resolved JSON 仍是 v2 结构，把它们标成 3 会误导 |
-| 5 | 采纳两个方案的组合：迁移时用旧解析器结果补显式字段，同时保留 backgroundColor 的对比度派生 | 只补字段能保证迁移等价，派生规则让新建主题也能用“只设背景色” |
-| 12 | 选择删除死代码，以柔和混色为准 | 这是用户现在实际看到的效果 |
-| 15 | 柔和强调的基色取 `pc.panel.background`，Flutter 预览对齐它 | Android/iOS IME 是实际渲染方，预览应跟随 |
-| 18 | `keyOverrides` 部分随第 30 条移到 v2 | — |
-| 22 | 采纳去掉 `shadowRadius`，实心偏移阴影两端都做 | 实心阴影只是多画一个偏移圆角矩形，开销可忽略 |
-| 25 | `themeHash` 用源 canonical JSON 的 sha256 前 16 位 | 足够判别手改 |
-| 26 | 选 zlib 而不是 CRC32 前缀 | Dart `dart:io` 自带，少一段格式 |
-| 29 | 文件名直接用 id，靠正则和保留名拒绝保证安全 | 比哈希文件名更便于用户手动管理 |
-
-### 未采纳的意见
-
-无。
-
-## 已定决策（2026-11-19）
-
-1. 柔和强调色的基色定为 `pc.panel.background`，与 Android/iOS IME 一致；Flutter 预览改为跟随。
-2. 主题文件名直接用 id（`themes/<id>.yaml`），靠 id 正则与 Windows 保留名拒绝保证安全。
-3. 检测到 `theme.yaml` 被手改时，默认按钮为「另存为新主题」。
-4. 实心按键阴影为 P1，Android 与 iOS 两端都做。
-5. 分享串超过 4000 字符时引导改用文件分享（待 QQ/微信实测后调整）。
-6. 各平台实现以视觉一致为目标：所有默认值与派生只在 Rust 计算一次，平台只按 resolved 结果渲染，不再自行改色或改 alpha；用同一份主题在各平台渲染对比验收。
+**编辑内置主题**：首次改动时自动复制为 `my.<slug>-<10位十六进制>`（见 `theme_store::unused_copy_id`）再保存修改。

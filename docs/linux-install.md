@@ -1,65 +1,65 @@
 # Linux 安装与使用
 
-本文面向官方发布的 deb/rpm：包含自启动项和 KDE 启动项，退出 App 后输入法继续运行。
+官方发布提供 `deb` 和 `rpm` 安装包，内置完整 Rime / 键道运行时、登录自启动项和 KDE 虚拟键盘入口，关闭 App 窗口后输入法继续在后台运行。
 
 ## 1. 安装
 
-从 [KeyTao Releases](https://github.com/xkinput/keytao-app/releases) 下载对应架构的 deb 或 rpm。x64 对应 x86_64，arm64 对应 aarch64。
+### 一键安装脚本（推荐）
 
-Release 文件名如下，`<version>` 不带前缀 `v`：
+支持 Ubuntu 24.04+、Debian 13+、Fedora 40+、openSUSE Tumbleweed、Arch Linux：
 
-| 架构 | Debian / Ubuntu | Fedora 等使用 rpm 的发行版 |
+```bash
+curl -fsSL https://keytao.rea.ink/install.sh | bash
+```
+
+常用参数：
+
+- 测试版：`curl -fsSL https://keytao.rea.ink/install.sh | bash -s -- --alpha`
+- 指定版本：`curl -fsSL https://keytao.rea.ink/install.sh | bash -s -- --version <version>`
+- 检查环境：`curl -fsSL https://keytao.rea.ink/install.sh | bash -s -- --check`
+- 卸载（保留用户方案和词库）：`curl -fsSL https://keytao.rea.ink/install.sh | bash -s -- --uninstall`
+
+### 手动下载安装包
+
+从 [KeyTao Releases](https://github.com/xkinput/keytao-app/releases) 下载对应架构的包（`x64` 对应 `x86_64`，`arm64` 对应 `aarch64`，`<version>` 不带 `v`）：
+
+| 架构 | Debian / Ubuntu | Fedora / openSUSE |
 | --- | --- | --- |
 | x64 | `keytao-app-<version>-linux-x64.deb` | `keytao-app-<version>-linux-x64.rpm` |
 | arm64 | `keytao-app-<version>-linux-arm64.deb` | `keytao-app-<version>-linux-arm64.rpm` |
 
-将下面的文件名替换为实际下载的文件；arm64 用户同时替换架构。
-
-Debian / Ubuntu：
-
 ```bash
+# Debian / Ubuntu
 sudo apt install "./keytao-app-<version>-linux-x64.deb"
-```
 
-Fedora（使用 dnf 的系统）：
-
-```bash
+# Fedora
 sudo dnf install "./keytao-app-<version>-linux-x64.rpm"
-```
 
-openSUSE（安装包未签名，需要加参数）：
-
-```bash
+# openSUSE（包未签名）
 sudo zypper install --allow-unsigned-rpm "./keytao-app-<version>-linux-x64.rpm"
 ```
 
-安装后包含：
+安装内容包括：
 
-- `keytao-app`：图形应用，安装、更新和部署方案，查看输入法状态。
-- `keytao-ime`：系统输入法守护进程，不依赖 Fcitx5 进程。
-- 包内 runtime：合并 Lua 的单个 `librime.so.1`、OpenCC 数据、基础 rime-data；无需另装系统 librime 或 Lua 插件。librime 在 `ubuntu:24.04` 中通过 `scripts/build-linux-librime.sh` 从源码构建，版本由 [librime-versions.env](../scripts/librime-versions.env) 固定。
-- `/usr/share/ibus/component/keytao.xml`：供 IBus 发现并按需启动 KeyTao。
-- `/etc/xdg/autostart/keytao-ime.desktop`：登录后自启动，设置 `NotShowIn=GNOME;`；GNOME 由系统 IBus 启动。
-- `/usr/share/applications/keytao-wayland-launcher.desktop`：供 KDE 的虚拟键盘设置选择。
-
-包安装完成后，仍需在 App 中安装并部署键道方案，再按桌面启用输入法。
-
-升级 librime 后，daemon 启动时会比较用户目录中的版本记录；已有部署数据会由独立子进程重新部署，完成后自动重载，以重建旧版本不兼容的 prism 文件。失败会记录日志并在下次启动重试，不阻止 daemon 运行；无方案时只记录版本。
+- `keytao-app`：方案安装、部署、外观、语音与状态管理应用。
+- `keytao-ime`：系统输入法守护进程（不依赖 Fcitx5）。
+- `/usr/lib/KeyTao/keytao-voice` 与 `/usr/lib/KeyTao/runtime/`：离线语音助手、合并插件的 `librime.so.1`、`libjd-engine.so`、OpenCC 与基础 `rime-data`，无需额外安装系统 librime。
+- `/usr/share/ibus/component/keytao.xml`：IBus 引擎描述。
+- `/etc/xdg/autostart/keytao-ime.desktop`：非 GNOME 桌面的登录自启动项。
+- `/usr/share/applications/keytao-wayland-launcher.desktop`：KDE 虚拟键盘入口。
 
 ### Nix / NixOS
 
-[flake](../flake.nix) 的默认包 `keytao-app-bin` 重新打包**官方已发布的 deb**，支持 `x86_64-linux` 和 `aarch64-linux`，包含 Flutter App、`keytao-ime` 与包内 Rime runtime，不从源码编译 App。版本以 `flake.nix` 的 `releaseVersion` 为准；两种架构分别校验 SHA-256，版本独立于工作区的 `Cargo.toml`。
-
-在仓库目录运行：
+仓库 [flake](../flake.nix) 的默认包 `keytao-app-bin` 重新打包官方已发布的 `deb`（支持 `x86_64-linux` 与 `aarch64-linux`），包含 App、`keytao-ime`、`keytao-voice` 与内置 runtime。版本以 `flake.nix` 中的 `releaseVersion` 为准。
 
 ```bash
 nix build .#keytao-app-bin
 nix run .
-# Optional: install into the current user's Nix profile.
+# 可选：安装到当前用户 Nix profile
 nix profile install .#keytao-app-bin
 ```
 
-NixOS 配置导入 [module](../nix/nixos.nix)：
+NixOS 可直接导入 [NixOS 模块](../nix/nixos.nix)：
 
 ```nix
 { inputs, ... }: {
@@ -68,7 +68,9 @@ NixOS 配置导入 [module](../nix/nixos.nix)：
 }
 ```
 
-module 默认安装 `keytao-app-bin`，将自启动项接入 `/etc/xdg/autostart`，并通过系统包提供应用菜单、KDE 虚拟键盘启动项和 IBus 描述，设置 `XMODIFIERS=@im=keytao`。桌面项和 IBus 的启动路径均指向 Nix store 中的 wrapper。普通 Nix profile 安装不会写入 `/etc`；如需登录自启动，可将包内启动项复制到用户配置目录：
+该模块会安装 `keytao-app-bin`、暴露 `/share/ibus` 描述文件、写入 `/etc/xdg/autostart/keytao-ime.desktop`，并默认设置 `XMODIFIERS=@im=keytao`。
+
+普通 `nix profile` 安装不会写入 `/etc`，如需登录自启动可复制包内桌面项（更新后需重新复制以刷新 store 路径）：
 
 ```bash
 nix build .#keytao-app-bin
@@ -76,173 +78,122 @@ mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
 cp result/etc/xdg/autostart/keytao-ime.desktop "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/"
 ```
 
-更新时，先更新仓库 checkout（NixOS flake 用户更新 `keytao-app` input），然后重新构建、更新 Nix profile 或执行 `nixos-rebuild switch`。手动复制的自启动项也需重复制，以更新其中的 store 路径。
+如需仅从源码构建输入法守护进程（不含 Flutter App），使用 `nix build .#keytao-linux-ime`。
 
-维护者发布后更新 `flake.nix` 的流程见 [发版流程](development.md#发版流程)。
+## 2. 装好后启用
 
-仅需从源码构建输入法守护进程时，仍可使用独立包（不含 Flutter App）：
+安装完成后**注销并重新登录一次**，打开 KeyTao（菜单或终端运行 `keytao-app`），按引导安装并部署方案，再按桌面确认启用方式。
 
-```bash
-nix build .#keytao-linux-ime
-```
-
-## 2. 分桌面启用
-
-先在终端确认当前会话：
+查看当前桌面与会话类型：
 
 ```bash
 printf '%s\n' "$XDG_CURRENT_DESKTOP" "$XDG_SESSION_TYPE"
 ```
 
-### KDE Plasma：Wayland
+### KDE Plasma（Wayland）
 
-1. 打开「系统设置 → 键盘 → 虚拟键盘」，选择 **KeyTao / 键道输入法 (Wayland)**。
-2. 按下一节设置 `XMODIFIERS=@im=keytao`，供 XWayland 应用使用；不要全局设置 `GTK_IM_MODULE`、`QT_IM_MODULE`。
-3. 注销后重新登录，再打开应用测试输入。
-
-KWin 会单独启动原生 Wayland 输入进程；包的自启动项另开普通 `keytao-ime`，服务 XIM/IBus 客户端。两类进程同时存在是正常现象。终端手动运行 `keytao-ime` 不能代替 KWin 虚拟键盘进程。
-
-列表里没有 KeyTao 时，先检查包内启动项：
+- 登录后 `keytao-ime` 会自动配置并启用 KWin 虚拟键盘；如果系统之前已选择其他虚拟键盘（如 Fcitx5、Maliit），KeyTao 不会覆盖它。
+- 需要手动切换时，打开「系统设置 → 键盘 → 虚拟键盘」选择 **键道输入法 (Wayland)**，或执行命令后注销重登（Plasma 5 将 `kwriteconfig6` 改为 `kwriteconfig5`）：
 
 ```bash
-ls /usr/share/applications/keytao-wayland-launcher.desktop
+kwriteconfig6 --notify --file "${XDG_CONFIG_HOME:-$HOME/.config}/kwinrc" \
+  --group Wayland --key InputMethod /usr/share/applications/keytao-wayland-launcher.desktop
 ```
 
-文件存在但选择未保存时，Plasma 6 可用以下命令设置，然后注销重登：
+- XWayland 应用需按下一节设置 `XMODIFIERS=@im=keytao`；**不要**全局设置 `GTK_IM_MODULE` 或 `QT_IM_MODULE`。
+- KWin 会单独拉起一个原生 Wayland `keytao-ime` 进程，自启动项另起一个普通 `keytao-ime` 服务 XIM/IBus 客户端，看到两个进程是正常的。
 
-```bash
-kwriteconfig6 --file "$HOME/.config/kwinrc" \
-  --group Wayland --key InputMethod keytao-wayland-launcher.desktop
-```
+### GNOME（Wayland / X11）
 
-### KDE Plasma：X11
-
-使用普通 `keytao-ime` 的 XIM/IBus 前端，无需配置 Wayland 虚拟键盘。按下一节设置 XIM 环境变量，注销重登后由自启动项运行；需要 IBus 模块的应用再单独配置。
-
-### GNOME：Wayland / X11
-
-两种会话都使用系统 IBus 的 KeyTao engine：
-
-1. 安装包后注销重登，让 IBus 读取 `keytao.xml`。
-2. 打开「设置 → 键盘 → 输入源 → 添加」，在「其他 / 中文」中选择 **KeyTao / 键道**；也可用 `ibus-setup` 添加。
-3. 用 `Super+Space` 切换到 KeyTao，`Shift+Super+Space` 切到上一个输入源。快捷键来源：[GNOME 帮助](https://help.gnome.org/users/gnome-help/stable/keyboard-layouts.html.en)。
-
-没有找到输入源时，在当前 GNOME 会话中检查：
+- **保留系统 `ibus-daemon`**，不要设置覆盖 `IBUS_ADDRESS` 的环境变量。
+- 注销重登后，打开「设置 → 键盘 → 输入源 → 添加」，在「中文 / 其他」中添加 **键道**（或使用 `ibus-setup`），按 `Super+Space` 切换。
+- 列表中找不到时检查：
 
 ```bash
 ls /usr/share/ibus/component/keytao.xml
-ibus restart
-ibus list-engine | grep keytao
+ibus restart && ibus list-engine | grep keytao
 ```
 
-**保留系统 `ibus-daemon`。** GNOME 不通过 KeyTao 的通用 Wayland 后端接入，也不使用 KDE launcher。不要把下文非 GNOME 的 `IBUS_ADDRESS` 覆盖设置带进 GNOME；KeyTao 需要连接系统 IBus 的总线。
+GNOME 使用系统自带 IBus 候选面板，KeyTao 自绘主题不会覆盖系统面板样式。
 
-GNOME 有系统 IBus 面板时使用系统候选窗，KeyTao 的自绘主题不能完全控制其外观。
+### Sway / Hyprland 与其他桌面
 
-### 其他桌面
+- **Sway**：在 `~/.config/sway/config` 添加 `exec keytao-ime`，执行 `swaymsg reload`。
+- **Hyprland**：在 `~/.config/hypr/hyprland.conf` 添加 `exec-once = keytao-ime`，执行 `hyprctl reload`。
+- **其他 Wayland 合成器**：合成器须支持 `input-method-v2`；如不执行 XDG 自启动，请手动将 `keytao-ime` 加入会话启动项。
+- **KDE X11 及其他 X11 桌面（XFCE、MATE、i3 等）**：使用自启动的 `keytao-ime`（XIM / IBus 兼容层），按下一节设置 `XMODIFIERS=@im=keytao`。
+- **Unity / Budgie / Pantheon / Cinnamon**：走系统 IBus engine 路径，保留系统 IBus 并在桌面输入源设置中添加 KeyTao。
 
-- Unity、Budgie、Pantheon、Cinnamon：代码选择 IBus engine 路径，通过桌面的输入源设置或 `ibus-setup` 选择 KeyTao，并保留 IBus。
-- 其他 Wayland 会话：合成器须支持 `input-method-v2`；有 XWayland 时还会启用 XIM/IBus，纯 Wayland 会话只启用 Wayland 前端。不能仅凭“使用 Wayland”判断兼容。
-- 其他 X11 会话：使用 XIM/IBus，按下一节设置环境变量。
+常用快捷键：单按 `Shift` 切换中英文，`F4` 打开 Rime 方案菜单。
 
-非 GNOME 的 XDG 自启动由包提供；若窗口管理器没有执行 XDG 自启动，需在它的会话启动配置中运行 `keytao-ime`。诊断时也可在该图形会话的终端运行此命令。
+## 3. 环境变量
 
-## 3. 环境变量：设置什么、写在哪里
+deb/rpm 包不自动修改用户环境变量，按实际场景配置即可（无需设置 `RIME_LIB_DIR` 或 `LD_LIBRARY_PATH`）：
 
 | 场景 | 设置 |
 | --- | --- |
-| 使用 KeyTao XIM 的 X11 / XWayland 应用 | `XMODIFIERS=@im=keytao`；前提是 daemon 已启用 XIM |
-| KDE 原生 Wayland、GTK 原生 Wayland | 不全局设置 `GTK_IM_MODULE` / `QT_IM_MODULE`；不要把 X11 应用的设置扩散到整个会话 |
-| 非 GNOME 的 GTK / Qt 应用需要 IBus 兼容路径 | 只为目标应用设置 `GTK_IM_MODULE=ibus` / `QT_IM_MODULE=ibus`；GTK 需要可用的 `im-ibus.so` |
-| 非 GNOME 应用需要显式连接 KeyTao IBus 兼容层 | 只在应用 wrapper 中设置 `IBUS_ADDRESS` 为当前 session bus；见 QQ 示例 |
-| GNOME 的正常输入源流程 | 沿用桌面管理的 IBus 环境，不照搬非 GNOME wrapper |
+| X11 / XWayland 应用使用 KeyTao XIM | `XMODIFIERS=@im=keytao` |
+| KDE / GTK 原生 Wayland | 不全局设置 `GTK_IM_MODULE`、`QT_IM_MODULE` |
+| 非 GNOME 的 GTK / Qt 应用走 IBus 兼容层 | 仅对该应用设 `GTK_IM_MODULE=ibus` / `QT_IM_MODULE=ibus` |
+| GNOME 正常使用 | 沿用系统 IBus 环境，不设置非 GNOME 覆盖项 |
 
-不需要为普通安装设置 `RIME_LIB_DIR`、`LD_LIBRARY_PATH` 或共享数据目录变量；包内 runtime 由程序定位。
+写入会被当前桌面会话读取的一处，保存后**注销重登**（仅在终端 `source` 不会影响已启动的桌面）：
 
-选择**会被当前会话读取的一处**保存环境变量：
-
-| 文件 | 写法与适用范围 |
-| --- | --- |
-| `~/.config/environment.d/keytao.conf` | `NAME=value`，不写 `export`。survey 核实的图形会话范围为 GDM 或 Plasma 5.22+；其他登录方式不能直接套用 |
-| `~/.profile` | Shell 写法 `export NAME=value`，仅在登录 shell / 图形会话确实读取它时适用；survey 未核实各登录管理器读取此文件的链路，不能作为通用兜底 |
-| `/etc/environment` | survey 未核实其加载范围，仓库也没有配套配置；本指南不提供通用写入步骤。需先确认发行版的会话配置规则，不能假定它与前两者等价 |
-
-例如，适用 `environment.d` 的会话可创建 `~/.config/environment.d/keytao.conf`，内容为：
+- 支持 `systemd` 用户环境的会话（如 GDM、Plasma）：创建 `~/.config/environment.d/keytao.conf`：
 
 ```ini
 XMODIFIERS=@im=keytao
 ```
 
-若已确认会话读取 `~/.profile`，则在该文件添加：
+- 读取 `~/.profile` 的 X11 会话：在 `~/.profile` 添加：
 
 ```sh
 export XMODIFIERS="@im=keytao"
 ```
 
-保存后**注销并重新登录**，重新启动目标应用；仅在终端 `source ~/.profile` 不会更新已运行桌面和应用的环境。新会话中可用 `printenv XMODIFIERS` 核对；若仍未继承，检查文件是否被加载，必要时重启。
+重登后运行 `printenv XMODIFIERS` 确认生效。
 
-环境变量机制参考 survey 已核对的 [Fcitx Setup](https://fcitx-im.org/wiki/Setup_Fcitx_5) 与 [Wayland 说明](https://fcitx-im.org/wiki/Using_Fcitx_5_on_Wayland)。这里只采用通用会话机制，变量值按 KeyTao 设置。
-
-## 4. 启动与使用
-
-1. 从应用菜单打开 KeyTao，或在终端运行 `keytao-app`。
-2. 首次打开按引导选择键道方案和版本，点击「安装方案」，等待安装完成。
-3. 点击「部署方案」，确认部署完成后结束引导；随后按前面的桌面步骤启用 KeyTao。
-4. 在输入框中测试：单独按下再松开 `Shift` 切换中英文；`F4` 打开 Rime 方案 / 选项菜单。
-5. 更新方案或修改配置后，回到「方案」页点击「部署」，完成重新部署；「检查本地」可刷新方案状态。
-
-部署后 App 写入重载通知，daemon 读取后加载新方案；IBus 路径中已有的预编辑内容可能到下一次按键才刷新。新包按发布决定在退出 `keytao-app` 后保留 `keytao-ime`，不必一直开着 App 窗口。
-
-在「输入法」页查看「Linux 系统输入法」状态。KDE Wayland 重点确认 `KWIN_WAYLAND` 与 `XIM+IBUS` 两类进程；仅“运行中”不能证明所有应用的输入路径都已启用。也可检查：
-
-```bash
-pgrep -af keytao-ime
-```
-
-## 5. 数据与日志
+## 4. 数据与日志
 
 | 内容 | 默认位置 |
 | --- | --- |
-| KeyTao 方案、词库和用户配置 | `~/.local/share/keytao`（设置了 `XDG_DATA_HOME` 时为 `$XDG_DATA_HOME/keytao`） |
-| 输入法重载通知 | 数据目录内的 `keytao-ime.reload` |
-| 输入法日志目录 | `~/.local/state/keytao/log`（设置了有效的绝对路径 `XDG_STATE_HOME` 时为 `$XDG_STATE_HOME/keytao/log`） |
-| 当前输入法日志 | 日志目录内的 `keytao-ime.log`，按日滚动 |
+| 方案、词库、主题与配置 | `~/.local/share/keytao`（或 `$XDG_DATA_HOME/keytao`） |
+| 重载通知文件 | 数据目录下的 `keytao-ime.reload` |
+| 输入法日志 | `~/.local/state/keytao/log/keytao-ime.log`（或 `$XDG_STATE_HOME/keytao/log/keytao-ime.log`） |
 
-默认路径下查看日志：
+查看实时日志：
 
 ```bash
-tail -f "$HOME/.local/state/keytao/log/keytao-ime.log"
+tail -f "${XDG_STATE_HOME:-$HOME/.local/state}/keytao/log/keytao-ime.log"
 ```
 
-KeyTao 的数据目录与下文手动 ibus-rime 的目录独立。不要把方案安装到 ibus-rime 目录后，期待 `keytao-ime` 自动读取。
+升级 librime 后，`keytao-ime` 会在独立子进程自动重新部署已有方案并重载，无需手动干预。
 
-## 6. 常见问题与避坑
+## 5. 排查与常见应用
 
-### 登录后没有输入法，或只有部分应用能输入
+先运行诊断脚本，它会检查进程、桌面配置与环境变量并给出修复提示：
 
-先看进程和日志，再确认桌面启用方式及应用实际运行在 Wayland 还是 X11 / XWayland。KDE 的原生 Wayland 和 XWayland 分属不同进程；GNOME 要检查输入源是否选中了 KeyTao。
+```bash
+curl -fsSL https://keytao.rea.ink/install.sh | bash -s -- --check
+```
 
-可用于定位前端的日志：`KWin Virtual Keyboard mode`、`X11 XIM server running`、`IBus D-Bus backend started`。需要详细日志时，可在非 GNOME 图形会话中运行 `RUST_LOG=keytao_ime=trace keytao-ime`；它会替换普通 daemon，仍不能代替 KWin 私有进程。
+### 常见冲突
 
-### IBus / Fcitx5 冲突
+- **非 GNOME 桌面**：停用 Fcitx5 及多余的 `ibus-daemon` 自启动，避免抢占 Wayland 输入法槽位（日志出现 `zwp_input_method_v2: Unavailable`）或 `org.freedesktop.IBus`（日志出现 `IBus: failed to request IBus name`）。
+- **GNOME 及其他 IBus 桌面**：保留系统 `ibus-daemon`，不要同时启用 Fcitx5。
+- 需要详细日志时，可在非 GNOME 图形会话终端临时执行 `RUST_LOG=keytao_ime=trace keytao-ime`（不会替代 KWin 私有进程）。
 
-- 非 GNOME、使用 KeyTao IBus 兼容层时，不要同时启动另一套 `ibus-daemon`；它们可能争用 `org.freedesktop.IBus`。对应日志是 `IBus: failed to request IBus name`。
-- 停用其他输入法的自动启动，避免 Fcitx5 等占用 Wayland 输入法槽位；`zwp_input_method_v2: Unavailable` 表示该前端不可用。KDE 虚拟键盘应选择 KeyTao。
-- **GNOME 以及使用 IBus engine 的桌面是例外：保留系统 IBus。** 无需为使用 KeyTao 再运行 Fcitx5 或选择 ibus-rime。
+### Chromium / Electron（原生 Wayland）
 
-### Chromium / Electron
+应用原生运行于 Wayland 时可按需附加参数：
 
-survey 已核对上游的以下参数规则，但未实测 KeyTao 与这些应用的原生 Wayland 组合；以下用于排查，不代表逐应用兼容承诺：
+- 通用：`--enable-wayland-ime`
+- Chromium：`--wayland-text-input-version=3`（KWin 上优先 `--wayland-text-input-version=1`）
+- Electron：通常仅支持 text-input-v1；原生 Wayland 异常时改走 XWayland / IBus 兼容路径。
 
-- 应用已运行于原生 Wayland 时，需添加 `--enable-wayland-ime`。
-- Chromium 可配 `--wayland-text-input-version=3`，KWin 上优先使用 `--wayland-text-input-version=1`。
-- survey 所核对的 Electron 只支持 text-input-v1，不能照搬 Chromium 的 v3 参数。原生路径不通时，改走 XWayland / IBus 兼容路径。
+### QQ / 微信（非 GNOME XWayland wrapper）
 
-参数依据：[Fcitx Wayland 说明](https://fcitx-im.org/wiki/Using_Fcitx_5_on_Wayland)。
-
-### QQ / 微信的 XWayland 路径
-
-这是非 GNOME、使用 KeyTao IBus 兼容层时的应用级 wrapper。先用 `pgrep -af keytao-ime` 确认普通 daemon 已启动，再用以下脚本启动 QQ：
+先用 `pgrep -af keytao-ime` 确认普通 daemon 已运行，再用应用级启动脚本（不要写进全局环境，GNOME 不使用此脚本）：
 
 ```bash
 #!/usr/bin/env bash
@@ -258,24 +209,14 @@ export IBUS_ADDRESS="${IBUS_ADDRESS:-${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/
 exec qq --ozone-platform-hint=x11 "$@"
 ```
 
-微信将最后一行改成 `exec wechat "$@"`。这些设置仅作用于该应用，不要写进全局环境文件；GNOME 应用应连接系统 IBus，不使用此 wrapper 的总线覆盖。
+微信将最后一行改为 `exec wechat "$@"`。如 GTK/Electron 仍无法连接 IBus，确认系统已安装 GTK 的 `im-ibus.so`，必要时在 `exec` 前生成 `immodules` 缓存并设置 `GTK_IM_MODULE_FILE`。
 
-若 GTK/Electron 仍未连接 IBus，检查系统是否提供 GTK 的 `im-ibus.so`。模块存在但未被发现时，可在 wrapper 的 `exec` 前生成并指定缓存；先把 `IBUS_SO` 改成发行版的实际路径：
+## 6. 备选：使用系统 `ibus-rime`
 
-```bash
-IBUS_SO="/usr/lib/gtk-3.0/3.0.0/immodules/im-ibus.so"
-mkdir -p "$HOME/.cache"
-gtk-query-immodules-3.0 "$IBUS_SO" > "$HOME/.cache/keytao-gtk-immodules.cache"
-export GTK_PATH="$(dirname "$(dirname "$IBUS_SO")")${GTK_PATH:+:$GTK_PATH}"
-export GTK_IM_MODULE_FILE="$HOME/.cache/keytao-gtk-immodules.cache"
-```
+如需使用系统自带 `ibus-rime`（独立路径，使用 `~/.config/ibus/rime`，不共用 KeyTao 数据目录）：
 
-## 7. 备选：手动 ibus-rime
+1. 安装 `ibus-rime`（如 `sudo apt install ibus-rime` 或 `sudo dnf install ibus-rime`）。
+2. 从 [键道方案 Releases](https://github.com/xkinput/KeyTao/releases) 下载 `keytao-linux` 方案包并解压到 `~/.config/ibus/rime`。
+3. 在系统 IBus 中添加 Rime，重新部署并在 Rime 菜单中选择键道。
 
-需要使用系统 ibus-rime 时，可选择这条独立路径：
-
-1. 通过发行版包管理器安装 `ibus-rime`，例如 Debian / Ubuntu 执行 `sudo apt install ibus-rime`，Fedora 执行 `sudo dnf install ibus-rime`。
-2. 从 [键道方案 Releases](https://github.com/xkinput/KeyTao/releases) 获取 Linux 方案包（文件名含 `keytao-linux`），将方案文件放入 `~/.config/ibus/rime`。
-3. 在系统 IBus 中添加并选择 Rime，重新部署方案，再通过 Rime 的方案菜单选择键道。
-
-这条路径使用系统 IBus/Rime 和 `~/.config/ibus/rime`，不使用 `keytao-ime` 的数据目录。若从 KeyTao 独立 daemon 切换过来，应先停用其自启动及 KDE 虚拟键盘选择，避免与系统 IBus 争用。
+切换前请停用 `keytao-ime` 自启动及 KDE 虚拟键盘配置，避免与系统 IBus 冲突。

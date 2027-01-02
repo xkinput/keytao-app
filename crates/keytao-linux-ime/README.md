@@ -1,56 +1,38 @@
 # keytao-linux-ime
 
-`keytao-linux-ime` 是 KeyTao 的 Linux 系统输入法 daemon。它不依赖 Fcitx5 进程，自己接入 Wayland、KDE、GNOME IBus、X11 XIM 和 IBus 兼容 D-Bus 路径。
+`keytao-linux-ime` 是 KeyTao 的 Linux 系统输入法守护进程 `keytao-ime`。它不依赖 Fcitx5，直接接入 Wayland input-method-v2、KDE input-method-v1、GNOME IBus engine、IBus D-Bus 兼容层和 X11 XIM，通过 `keytao-core` 使用 librime 与 `libjd-engine`，并配合同目录 `keytao-voice` 提供离线语音输入。
 
-跨平台通用契约先看 [输入法通用层实现规范](../../docs/ime-common-layer.md)，完整 Linux 实现细节看 [IMPL.md](IMPL.md)。
+跨平台通用契约见 [输入法通用层实现规范](../../docs/ime-common-layer.md)，协议契约与排障细节见 [IMPL.md](IMPL.md)，打包结构见 [packaging/linux/README.md](../../packaging/linux/README.md)，用户安装步骤见 [docs/linux-install.md](../../docs/linux-install.md)。
 
-## 当前实现逻辑
+## 整体流程
 
-Linux 入口是 `src/main.rs`：
+入口在 `src/main.rs`：
 
-1. 解析 `--backend=wayland,xim,ibus`、`--ibus-engine`、`--version` 等参数。
-2. 初始化 `$XDG_STATE_HOME/keytao/log/keytao-ime.log` 滚动日志（默认 `~/.local/state/keytao/log/keytao-ime.log`）。
-3. 创建 `CoreEngine`，也就是 `keytao_core::ImeRuntime` 的 Linux 侧别名，调用 `engine.init_without_deploy()` 初始化 librime。
-4. 启动 reload watcher，监听 `~/.local/share/keytao/keytao-ime.reload`。运行版本与用户目录记录不同时，已有部署交给同一 binary 的独立子进程重新部署；成功后写版本并触发重载，无方案时只记录版本。
-5. 根据 `WAYLAND_SOCKET`、`WAYLAND_DISPLAY`、`DISPLAY`、`XDG_CURRENT_DESKTOP` 选择后端。
-6. 为每个输入上下文创建独立 `ImeSession`，把平台按键转成 X11 keysym + Rime modifier mask。
-7. 调用通用层 `process_key_result()`，再把 `ImeState` 映射回平台提交、preedit 和候选 UI。
+1. 处理内部子命令（`--deploy`、`--reload`、`--preview-candidates`、`--deploy-librime-upgrade`）以及 `--version`、`--ibus-engine`、`--backend=wayland,xim,ibus` 等参数。
+2. 初始化滚动日志 `$XDG_STATE_HOME/keytao/log/keytao-ime.log`（默认 `~/.local/state/keytao/log/keytao-ime.log`，权限 `0700`，保留 3 天）。
+3. 非 KWin 私有进程时，通过 `$XDG_RUNTIME_DIR/keytao-ime*.lock`（`flock`）与 D-Bus 名称 `org.xkinput.keytao.ime.Daemon` 做单实例检查；已有实例运行时提示并退出。
+4. 启动热更新监控（`hot_update.rs`），初始化 `CoreEngine`（`keytao_core::ImeRuntime`）并调用 `init_without_deploy()`，挂载桌面云预测提供者。
+5. 启动 `inotify` 驱动的 reload watcher 监听 `~/.local/share/keytao/keytao-ime.reload`、Lua 词条请求与重部署请求；若检测到 librime 升级且存在已部署方案，在独立子进程执行 `--deploy-librime-upgrade`。
+6. 根据 `WAYLAND_SOCKET`、`WAYLAND_DISPLAY`、`DISPLAY`、`XDG_CURRENT_DESKTOP` 选择后端，所有后端各自在线程中运行，主线程通过 `frontend::wait_for_frontends` 维护 `$XDG_RUNTIME_DIR/keytao-ime*.ready` 就绪文件并处理终止信号。
+7. 非 KWin 私有进程同时启动系统托盘（`tray.rs`）；KDE Wayland 普通自启动进程会延迟 3 秒检查并按需自动启用 KWin 虚拟键盘（不覆盖已配置的其他输入法）。
 
-## 通用层与 librime 位置
-
-- Linux 平台编排：`crates/keytao-linux-ime/src/main.rs`
-- Linux runtime alias：`crates/keytao-linux-ime/src/engine.rs`
-- 通用 librime runtime/wrapper：`crates/keytao-core/src/runtime/` / `crates/keytao-core/src/rime/`
-- `ImeState` / `Candidate` / `KeyProcessResult`：`crates/keytao-core/src/state.rs`
-- librime 调用点：`keytao_core::deploy()` 里的 `setup()`、`initialize()`、`full_deploy_and_wait()`，以及 `Engine::process_key_result()` 里的 `session.process_key(KeyEvent::new(...))`
-- 候选窗像素渲染：`crates/keytao-linux-ime/src/panel.rs`
-
-Linux 后端只是系统协议 adapter：它们把 Wayland/XIM/IBus/KDE/GNOME 的事件统一成 X11 keysym + Rime modifier mask，再调用 `ImeSession`。真正的 librime deploy、session refresh 和 state extraction 都在 `keytao-core`。
-
-## Mermaid 简图
+## 架构简图
 
 ```mermaid
 flowchart TD
-    App["Flutter App<br/>crates/keytao-app-bridge/src/api/core.rs"]
+    App["Flutter 主 App<br/>crates/keytao-app-bridge/src/api/core.rs"]
     Stamp["reload stamp<br/>~/.local/share/keytao/keytao-ime.reload"]
-    Main["Linux daemon entry<br/>crates/keytao-linux-ime/src/main.rs"]
-    CoreEngine["CoreEngine / ImeSession aliases<br/>crates/keytao-linux-ime/src/engine.rs"]
-    Runtime["ImeRuntime / ImeRuntimeSession<br/>keytao-core"]
-    Core["通用层 keytao-core<br/>crates/keytao-core/src"]
-    Librime["librime<br/>setup / initialize / process_key"]
-    State["ImeState<br/>committed / preedit / candidates / ascii_mode"]
-    Panel["PanelRenderer<br/>src/panel.rs"]
+    Main["入口<br/>src/main.rs"]
+    ReloadBus["reload_bus.rs<br/>eventfd / tokio watch"]
+    Core["通用层 keytao-core<br/>ImeRuntime / librime / libjd-engine"]
+    Panel["PanelRenderer / VoicePainter<br/>src/panel.rs / voice_painter.rs"]
+    Voice["VoiceController<br/>src/voice.rs -> keytao-voice"]
 
     App -->|"安装方案 + deploy"| Core
     App -->|"部署后写入"| Stamp
-    Stamp -->|"watcher 触发 reload"| Main
-    Main -->|"创建 / 重载"| CoreEngine
-    CoreEngine --> Runtime
-    Runtime -->|"deploy + Engine session"| Core
-    Core --> Librime
-    Librime --> Core
-    Core --> State
-    State --> Panel
+    Stamp -->|"inotify 触发 reload"| Main
+    Main -->|"reload / 预测通知"| ReloadBus
+    Main --> Core
 
     subgraph Backends["Linux 平台后端"]
         Wayland["Wayland input-method-v2<br/>src/wayland_backend.rs"]
@@ -60,46 +42,24 @@ flowchart TD
         XIM["X11 XIM<br/>src/x11_backend.rs"]
     end
 
-    Main --> Wayland
-    Main --> KDE
-    Main --> Gnome
-    Main --> IBus
-    Main --> XIM
-    Wayland -->|"X11 keysym + modifiers"| CoreEngine
-    KDE -->|"X11 keysym + modifiers"| CoreEngine
-    Gnome -->|"X11 keysym + modifiers"| CoreEngine
-    IBus -->|"X11 keysym + modifiers"| CoreEngine
-    XIM -->|"X11 keysym + modifiers"| CoreEngine
-    State -->|"commit / preedit / lookup table"| Wayland
-    State -->|"commit / preedit / Kimpanel / overlay"| KDE
-    State -->|"IBus signals"| Gnome
-    State -->|"IBus signals + X11 overlay"| IBus
-    State -->|"XIM commit + XCB overlay"| XIM
+    Main --> Wayland & KDE & Gnome & IBus & XIM
+    ReloadBus --> Wayland & KDE & Gnome & IBus & XIM
+    Wayland & KDE & Gnome & IBus & XIM <-->|"X11 keysym + modifiers / ImeState"| Core
+    Wayland & KDE & IBus & XIM --> Panel
+    Wayland & KDE & Gnome & IBus & XIM --> Voice
 ```
 
-## 后端职责
+## 模块概览
 
-| 后端 | 文件 | 职责 |
+| 模块 | 文件 | 职责 |
 | --- | --- | --- |
-| Wayland input-method-v2 | `src/wayland_backend.rs` | wlroots/非 KDE Wayland，keyboard grab、virtual keyboard 转发、popup surface 候选窗 |
-| KDE input-method-v1 | `src/wayland_backend_kde.rs` | KWin 私有虚拟键盘进程，input panel overlay，Kimpanel/impanel2 候选服务 |
-| GNOME IBus engine | `src/gnome_ibus_engine.rs` | 连接现有 `ibus-daemon`，注册 KeyTao engine，发送 IBus preedit/lookup table signals |
-| IBus D-Bus shim | `src/ibus_backend.rs` | 给 Chromium/CEF/Electron 等 IBus 客户端提供轻量兼容服务 |
-| X11 XIM | `src/x11_backend.rs` | 注册 `@im=keytao`，处理 XIM input context，使用 XCB overlay 显示候选 |
-| Candidate renderer | `src/panel.rs` | 消费 `keytao-theme` 的主题/model，并用 FreeType + tiny-skia 渲染 BGRA buffer |
-
-## 数据流
-
-```text
-native key event
-  -> platform backend
-  -> X11 keysym + Rime modifier mask
-  -> ImeRuntimeSession::process_key_result()
-  -> keytao-core::Engine
-  -> librime session.process_key()
-  -> ImeState
-  -> platform commit/preedit/candidate adapter
-```
+| 入口与生命周期 | `src/main.rs`、`src/frontend.rs`、`src/hot_update.rs`、`src/upgrade_deploy.rs`、`src/reload_bus.rs` | 参数解析、单实例锁、就绪发布、升级自重启、librime 升级子进程部署、重载与预测广播 |
+| Wayland v2 | `src/wayland_backend.rs`、`src/wayland_common.rs`、`src/surrounding.rs` | wlroots / 非 KDE Wayland，`input-method-v2` 抓键、虚拟键盘转发、SHM 候选弹窗与周边文本纠错 |
+| KDE Wayland | `src/wayland_backend_kde.rs`、`src/kimpanel.rs` | KWin 私有 `WAYLAND_SOCKET` 启动的 `input-method-v1`、overlay 候选窗与 Kimpanel/impanel2 |
+| IBus 双前端 | `src/gnome_ibus_engine.rs`、`src/ibus_backend.rs`、`src/ibus_shared.rs` | GNOME 系统 IBus engine 与非 GNOME IBus D-Bus 兼容层（共享按键状态机、content-type 与异步重载） |
+| X11 XIM | `src/x11_backend.rs` | `@im=keytao` XIM 服务与 XCB override-redirect 候选窗 |
+| 渲染与缩放 | `src/panel.rs`、`src/panel_scale.rs`、`src/panel_hit.rs` | `keytao-theme` 加载、FreeType + tiny-skia BGRA 像素渲染与分数缩放 |
+| AI、语音与托盘 | `src/voice.rs`、`src/voice_wiring.rs`、`src/voice_painter.rs`、`src/session_watch.rs`、`src/ai_actions.rs`、`src/ai_key_tracker.rs`、`src/tray.rs` | `keytao-voice` 离线听写（SenseVoice / TinyASR）、休眠锁屏取消、AI 快捷键拉起主 App、StatusNotifierItem 托盘菜单 |
 
 ## 运行与排查
 
@@ -110,6 +70,4 @@ pgrep -af keytao-ime
 tail -f "${XDG_STATE_HOME:-$HOME/.local/state}/keytao/log/keytao-ime.log"
 ```
 
-正式发行走仓库根目录的 `scripts/build-linux.sh`，产物只包含 deb 和 rpm，不产出 AppImage 或 tarball。builder 保持 `ubuntu:24.04`，通过 `scripts/build-linux-librime.sh` 从源码构建 `scripts/librime-versions.env` 固定的 librime 和 librime-lua，不安装 apt librime。依赖静态合并，Lua 内置于单个 stripped `runtime/lib/librime.so.1`，Snappy 仍为系统运行依赖；`runtime/` 另含 OpenCC 数据和基础 `rime-data`。
-
-KDE 原生 Wayland 使用发行包安装的 `/usr/share/applications/keytao-wayland-launcher.desktop`，由用户在 KDE 虚拟键盘设置中选择，即 `kwinrc [Wayland] InputMethod=keytao-wayland-launcher.desktop`；App 只读取 `kwinrc` 显示状态。普通 daemon 仍负责 XIM/IBus fallback；KWin 私有进程只负责 KDE 原生 Wayland 输入法槽位。
+在 KDE Wayland 上，发行包安装的 `/usr/share/applications/keytao-wayland-launcher.desktop` 供 KWin 拉起私有 Wayland 进程，普通自启动进程负责 XIM/IBus 兼容路径；两者同时运行属于正常状态。打包构建与依赖细节见 [packaging/linux/README.md](../../packaging/linux/README.md)。

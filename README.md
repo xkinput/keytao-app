@@ -65,7 +65,7 @@ App 内置 13 套主题（分纯色和定制两组，含各系统默认外观与
 
 键位在布局编辑器里改：每个键显示什么、输入什么，点按、长按和向四个方向滑动各做什么，都由你定。键宽、键盘高度、数字行和候选工具栏也可以改。
 
-内置键盘有标准 26 键、键道6、Colemak DH、T9 键盘、李氏三拼、注音、笔画和日语。有些键盘带变体，比如键道6的 26 键和分号键盘、日语的 12 键和 26 键，在手机键盘左上角的面板里就能切换。
+内置键盘有标准 26 键、键道6、Colemak DH、T9 键盘、李氏三拼、注音、笔画、手写和日语。有些键盘带变体，比如键道6的 26 键和分号键盘、日语的 12 键和 26 键，在手机键盘左上角的面板里就能切换。
 
 <p align="center">
   <picture>
@@ -169,11 +169,11 @@ App 内置的方案、附加方案、模型和推荐的 Git 方案，以及 App 
 
 ## 文档索引
 
-- 使用与开发：[使用说明](docs/usage.md) · [开发与构建](docs/development.md) · [通用层契约](docs/ime-common-layer.md)
-- 皮肤与外观：[主题图鉴](docs/themes/README.md) · [编辑器与本地图片导入](docs/themes/README.md#编辑主题) · [主题文件规范](docs/theme-spec.md)
-- 用户与打包：[Linux 安装](docs/linux-install.md)、[iOS 安装](docs/ios-install.md)、[Linux 打包](packaging/linux/README.md)、[Windows 打包](packaging/windows/README.md)
-- 平台概览：[Linux IME](crates/keytao-linux-ime/README.md)、[macOS IME](crates/keytao-macos-ime/README.md)、[Windows IME](crates/keytao-windows-ime/README.md)、[主题](crates/keytao-theme/README.md)
-- 实现说明：[Linux](crates/keytao-linux-ime/IMPL.md)、[macOS](crates/keytao-macos-ime/IMPL.md)、[Windows](crates/keytao-windows-ime/IMPL.md)、[Android](flutter_app/android/app/IMPL.md)、[iOS](crates/keytao-ios-ime/IMPL.md)
+全部文档和开发规则见 [docs/README.md](docs/README.md)。常用的几份：
+
+- 使用：[使用说明](docs/usage.md) · [Linux 安装](docs/linux-install.md) · [iOS 安装](docs/ios-install.md)
+- 外观和键盘：[主题图鉴](docs/themes/README.md) · [主题文件规范](docs/theme-spec.md) · [移动端键盘规范](docs/mobile-keyboard-spec.md)
+- 开发：[开发与构建](docs/development.md) · [输入法通用层规范](docs/ime-common-layer.md)
 
 ## Code signing policy
 

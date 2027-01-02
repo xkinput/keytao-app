@@ -1,550 +1,241 @@
 # iOS IME 实现说明
 
-本文只记录 `crates/keytao-ios-ime` 里的 iOS 系统键盘 extension 前端实现，并按当前代码同步。
-
-跨平台通用契约见 [输入法通用层实现规范](../../docs/ime-common-layer.md)；本文只补充 iOS `UIInputViewController`、`UITextDocumentProxy`、App Group、移动端键盘配置和 C FFI 的平台差异。
-
-主 App 部署时按用户目录根部的 `<schema_name>.svg`、`<schema_name>.ico`、`<schema_id>.svg`、`<schema_id>.ico`、`logo.svg`、`logo.ico` 顺序渲染首个有效图像至 `.keytao-logo/<schema_id>.png`。键盘仅在后台读取 PNG，按稳定方案 ID、文件修改时间和引擎重载代次缓存；文件不可用时沿用内置标志。SVG 文字须转换为轮廓。访问权限沿用现有用户目录要求。
+本文记录 `crates/keytao-ios-ime` 里的 iOS 系统键盘扩展前端实现，补充 iOS `UIInputViewController`、`UITextDocumentProxy`、App Group、移动端键盘配置、本地语音/手写/AI 能力与 C FFI 的平台差异。跨平台通用契约见 [输入法通用层实现规范](../../docs/ime-common-layer.md)。
 
 ## 代码地图
 
-- `Package.swift`：SwiftPM 源码包，由 `flutter_app/ios/Runner.xcodeproj` 的键盘 extension target 引入。
-- `flutter_app/ios/KeyTaoKeyboard/Info.plist`：iOS custom keyboard extension 的 Info.plist，声明 `com.apple.keyboard-service`、`RequestsOpenAccess`、`PrimaryLanguage=zh-Hans` 和 `IsASCIICapable=true`。
-- `Sources/CKeytaoCore/module.modulemap`：把 `keytao-core-ffi/include/keytao_core.h` 暴露给 Swift。
-- `Sources/KeyTaoIOSIME/KeyTaoKeyboardViewController.swift`：`UIInputViewController` 前端，负责 extension 生命周期、`UITextDocumentProxy` 提交/删除、候选选择和键盘切换。
-- `Sources/KeyTaoIOSIME/KeyTaoIOSAppGroup.swift`：主 App 与扩展共用的 App Group 解析，根据包内配置和 iOS 授权定位共享用户目录。
-- `Sources/KeyTaoIOSIME/KeyTaoIOSEngine.swift`：iOS engine facade，解析 shared data、theme/config、reload stamp，并通过 C FFI 调用通用 runtime。
-- `Sources/KeyTaoIOSIME/KeyTaoIOSKeyboardView.swift`：UIKit 键盘视图，按移动端配置渲染字母/数字/符号层、候选栏、模式键、长按和上下滑动作。
-- `Sources/KeyTaoIOSIME/KeyTaoIOSConfig.swift`：解析用户目录 `ios_ime.json` 或 bundle 内置 `keytao_ios_ime.json`，字段与 Android `android_ime.json` 保持同形。
-- `Sources/KeyTaoIOSIME/KeyTaoIOSFloatingLayout.swift`：浮动/单手键盘的缩放契约（按方向 clamp）与持久化状态类型；刻意不引 UIKit / CKeytaoCore，`Tests/FloatingLayoutTests` 可以在 host 工具链上直接编译运行它。
-- `test-floating-layout.sh`：编译并运行 `Tests/FloatingLayoutTests`，校验 iOS 侧解码与 `keytao-theme::mobile_layout` 的 clamp 一致。
-- `test-touch-rollover.sh`：编译并运行 `Tests/TouchRolloverTests`，校验每根手指独立完成 `begin/move/finish` 并按抬起顺序产生命令。
-- `test-interaction-policy.sh`：编译并运行 `Tests/InteractionPolicyTests`，校验长按/连删时序、光标手势、退格分段与备选默认选择策略。
-- `Sources/KeyTaoIOSIME/KeyTaoIOSState.swift`：解析 FFI 返回的 Android-compatible state JSON，包括 `CandidatePanelModel` 和 `ModeHintModel`。
-- `Sources/KeyTaoIOSIME/KeyTaoIOSTheme.swift`：解析 `keytao-theme` resolved JSON，并映射到 UIKit 颜色、字号和圆角。
-- `Sources/KeyTaoIOSIME/Resources/keytao_ios_ime.json`：内置 iOS 移动端键盘布局，来源与 Android 默认配置同构。
+- `Package.swift`：SwiftPM 包（iOS 15+），由 `flutter_app/ios/Runner.xcodeproj` 的 `KeyTaoKeyboard` target 引入。
+- `Sources/CKeytaoCore/module.modulemap`：向 Swift 暴露 `crates/keytao-core-ffi/include/keytao_core.h`。
+- `flutter_app/ios/KeyTaoKeyboard/Info.plist` / `KeyTaoKeyboardPrincipalViewController.swift`：键盘扩展配置（`com.apple.keyboard-service`、`RequestsOpenAccess=true`、`PrimaryLanguage=zh-Hans`、`IsASCIICapable=true`）与 Objective-C 可见的薄 principal subclass。
+- `Sources/KeyTaoIOSIME/KeyTaoKeyboardViewController.swift`：`UIInputViewController` 前端，负责生命周期、`UITextDocumentProxy` 提交/删除、宿主 traits、剪贴板、语音、手写、AI、加词卡片与内存回收。
+- `Sources/KeyTaoIOSIME/KeyTaoIOSAppGroup.swift`：主 App 与扩展共用的 App Group 解析，定位共享用户目录及 `.keytao-input-habits` 备份排除。
+- `Sources/KeyTaoIOSIME/KeyTaoIOSEngine.swift`：iOS engine facade、异步初始化/reload、能力位探测、方案/键盘/主题列表、方案 logo 加载与 `KeyTaoLog` 运行日志。
+- `Sources/KeyTaoIOSIME/KeyTaoIOSKeyboardView.swift`：自绘键盘视图（CoreGraphics / CALayer + UIKit 控件），渲染键盘层、双行候选栏、内联 AI 条、功能面板、设置面板与 iOS 26+ Liquid Glass 效果。
+- `Sources/KeyTaoIOSIME/KeyTaoIOSConfig.swift` / `KeyTaoIMEInteractionPolicy.swift` / `KeyTaoTouchRolloverStore.swift`：移动端键盘配置解析、四向滑动/长按备选/退格手势/光标手势/剪贴板策略与多指 rollover。
+- `Sources/KeyTaoIOSIME/KeyTaoIOSFloatingLayout.swift` / `KeyTaoFloatingKeyboardInteraction.swift`：无 UIKit 依赖的浮动/单手键盘缩放契约、大屏手写高度计算（`KeyTaoHandwritingTallPadSizing`）与拖拽缩放交互。
+- `Sources/KeyTaoIOSIME/KeyTaoIOSState.swift` / `KeyTaoIOSTheme.swift` / `KeyTaoIOSPressFx.swift` / `KeyTaoIOSPressFxLayer.swift` / `KeyTaoIOSTexture.swift` / `KeyTaoIOSKeySoundPlayer.swift` / `KeyTaoIOSTextMetrics.swift`：state/theme 解码、按压动效、纹理、按键音效与字形度量缓存。
+- `Sources/KeyTaoIOSIME/KeyTaoCandidateAiRowModel.swift` / `KeyTaoIOSCloudBar.swift` / `KeyTaoIOSCloudPredictionClient.swift` / `KeyTaoIOSAiPanel.swift`：候选栏内联 AI 联想模型、云端联想客户端与润色/翻译面板。
+- `Sources/KeyTaoIOSIME/KeyTaoIOSHandwritingModel.swift` / `KeyTaoIOSHandwritingPadView.swift` / `KeyTaoIOSHandwritingDownloader.swift`：手写协调状态机、手写板绘制与扩展内模型下载器。
+- `Sources/KeyTaoIOSIME/KeyTaoIOSVoice.swift` / `KeyTaoIOSVoiceShared.swift`：扩展侧跨进程语音控制与 App Group 共享状态协议（与主 App `flutter_app/ios/Runner/KeyTaoVoiceService.swift`、`KeyTaoVoiceRecognizer.swift`、`KeyTaoVoiceCore.swift`、`KeyTaoVoiceOverlayWindow.swift` 配合）。
+- `Sources/KeyTaoIOSIME/KeyTaoWordCardModel.swift` / `KeyTaoIOSWordCardView.swift` / `KeyTaoRimeSwitchPanel.swift` / `KeyTaoMnemonicHints.swift` / `KeyTaoIOSMemoryReminder.swift`：快捷加词卡片（含联网荐码）、Rime 开关面板、助记提示与习惯记忆提醒。
+- `Sources/KeyTaoIOSIME/Resources/keytao_ios_ime.json`：内置 iOS 默认键盘配置，与 Android 默认配置同构。
+- `flutter_app/ios/Runner/AppDelegate.swift` / `KeyTaoStoreKitBilling.swift`：主 App Flutter 通道与 StoreKit 2 计费（详见 [BILLING.md](../../flutter_app/BILLING.md)）。
 
 ## Apple 官方契约对齐点
 
-iOS 系统键盘必须作为 containing app 内的 custom keyboard extension 发布：
+- 扩展主类继承 `UIInputViewController`，`Info.plist` 声明 `NSExtensionPointIdentifier = com.apple.keyboard-service`。
+- `needsInputModeSwitchKey` 为真时，`KeyTaoIOSKeyboardView.applyInputModeSwitchKey()` 保留或注入底行左侧的 🌐 键，并覆盖透明 `UIButton` 将 `handleInputModeList(from:with:)` 绑定到 `.allTouchEvents`（轻点切换下一键盘，长按弹出系统键盘列表）；不可用时回退 `advanceToNextInputMode()`。系统已提供切换入口时移除该键。
+- 候选栏右端固定收起键盘按钮，调用 `dismissKeyboard()`；全高符号页隐藏候选栏时一并隐藏。
+- 文本仅通过 `UITextDocumentProxy`（`insertText` / `deleteBackward` / `adjustTextPosition` 等）写入宿主；secure text input 与电话键盘等场景由系统强制切回系统键盘。
+- 扩展默认无网络和共享容器访问权限；`RequestsOpenAccess=true` 下仍需用户在系统设置中开启「允许完全访问」，才能访问 App Group 共享方案/主题、网络（AI 面板与联想、手写下载、荐码）、触觉反馈、自定义按键音效、语音输入和系统剪贴板。
+- 读取 `UIPasteboard` 前使用 `hasStrings` / `hasImages` 元数据预检，尽量避免不必要的系统粘贴提示。
+- iOS 26+ 支持原生 Liquid Glass（`UIGlassEffect` / `UIGlassContainerEffect`），发布脚本 `scripts/build-flutter-ios.sh` 会校验对应符号已编入 `KeyTaoKeyboard`。
 
-- extension 主类继承 `UIInputViewController`，键盘 UI 添加到 controller 的 primary view。
-- extension target 的 `Info.plist` 使用 `NSExtensionPointIdentifier = com.apple.keyboard-service`。
-- `needsInputModeSwitchKey` 为 true 时，`KeyTaoIOSKeyboardView.applyInputModeSwitchKey()` 保留布局中的 `keyboardPicker` 键，或者在底行左侧插入使用系统地球图标的切换键。系统已经提供切换入口时，键盘布局会移除该键。
-- 🌐 键上覆盖一个透明 `UIButton`，按 Apple 文档把 `handleInputModeList(from:with:)` 绑定到 `.allTouchEvents`：轻点切到下一个键盘，长按弹出系统键盘选择器。覆盖层不可用时（候选面板展开等）仍回落到 `advanceToNextInputMode()`。
-- 默认收起键盘按钮固定在候选栏右端，调用 `dismissKeyboard()`。全高符号页隐藏候选栏时同时隐藏该按钮。
-- 文本只能通过 `textDocumentProxy` 的 `insertText()` / `deleteBackward()` 等接口进入宿主输入框。
-- iOS 会在 secure text input、phone pad / name phone pad 等场景临时替换为系统键盘；宿主 App 也可以拒绝第三方键盘。
-- extension 只能在自己的主 view 内绘制，不能像 macOS/Windows/Linux 那样在光标附近显示独立候选窗；但从 iOS 13 起 `UITextDocumentProxy` 提供 `setMarkedText(_:selectedRange:)` / `unmarkText()`，宿主输入框内的 preedit 是可用的。
-- 默认没有网络、App Group 或 containing app shared container 权限；当前模板设置 `RequestsOpenAccess=true`，用户仍必须在系统设置里显式允许“完全访问”，KeyTao 才能读取 App Group 里的方案、主题和 reload stamp。
-- iOS 16+ 可能会在扩展读取 `UIPasteboard` 时弹出系统粘贴提示。「显示剪贴板提示」开启时，键盘显示或剪贴板变化会触发自动读取。关闭后仍可打开剪贴板面板或手动粘贴。剪贴板面板通过 `hasImages` 预检并按 pasteboard type 读取媒体原始字节。
+## 系统注册、App Group 与模拟器签名
 
-官方参考：
+Xcode 工程位于 `flutter_app/ios/Runner.xcworkspace`。`KeyTaoKeyboard` target 设置 `SKIP_INSTALL=YES`，随 `KeyTao.app/PlugIns/KeyTaoKeyboard.appex` 打包，静态链接 `libkeytao_core_ffi.a`（含 `librime.a` 与 `libjd-engine.a`）；`libkeytao_speech.a` 仅由主 App `Runner` 链接，键盘扩展绝不链接。
 
-- [App Extension Programming Guide: Custom Keyboard](https://developer.apple.com/library/archive/documentation/General/Conceptual/ExtensibilityPG/CustomKeyboard.html)
-- [Creating a custom keyboard](https://developer.apple.com/documentation/UIKit/creating-a-custom-keyboard)
-- [UIInputViewController](https://developer.apple.com/documentation/uikit/uiinputviewcontroller)
-- [UITextDocumentProxy](https://developer.apple.com/documentation/uikit/uitextdocumentproxy)
-- [Virtual keyboards - Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines/virtual-keyboards)
+App Group 解析（`KeyTaoIOSAppGroup.resolve`）按以下顺序定位共享容器：
 
-## 系统注册与工程接入
+1. `Info.plist` 显式声明的 `KeyTaoAppGroupIdentifier`。
+2. 默认 `group.ink.rea.keytao-app`，以及由主 App Bundle ID 推导的 `group.<appID>`。
+3. 侧载工具写入的 `ALTAppGroups`（匹配默认组前缀）。
+4. 读取主 App 与 `.appex` Mach-O 代码签名 entitlement，取两者共同授权的 `group.*` 交集（优先已存在 `keytao/` 子目录的容器）。
 
-SwiftPM 源码保存在 `crates/keytao-ios-ime`；Flutter containing app 和键盘 target 保存在 `flutter_app/ios`。通过 `Runner.xcworkspace` 打开已跟踪的 Xcode 工程。
+`librime-sys/build.rs` 按顺序查找 iOS runtime：`RIME_INCLUDE_DIR`/`RIME_LIB_DIR` → `KEYTAO_IOS_RIME_ROOT` → `vendor/librime/ios/<target>` → `vendor/librime/ios/{iphoneos-arm64,iphonesimulator-arm64,iphonesimulator-x86_64}`。存在 `lib/librime.a` 时默认静态链接（可用 `KEYTAO_RIME_LINK_KIND=static|dylib` 覆盖）。
 
-extension target 需要：
-
-1. 使用 `flutter_app/ios/KeyTaoKeyboard/Info.plist` 配置 custom keyboard extension target。
-2. 把 principal class 设成 Objective-C 可见的 `KeyTaoKeyboardPrincipalViewController`；`flutter_app/ios/KeyTaoKeyboard/KeyTaoKeyboardPrincipalViewController.swift` 定义这个薄子类，并继承 SwiftPM product 中的 `KeyTaoIOSIME.KeyTaoKeyboardViewController`。
-3. containing app 与 keyboard extension 同时开启 App Group，例如 `group.ink.rea.keytao-app`。
-4. extension entitlement 必须允许 App Group；否则只能使用 extension 自己的容器，无法读取主 App 安装的方案。
-5. extension 需要链接 iOS 目标的 `libkeytao_core_ffi` 及其 iOS librime/OpenCC/rime-plugins runtime 闭包。
-
-当前 `librime-sys/build.rs` 已支持 iOS runtime 查找：
-
-```text
-RIME_INCLUDE_DIR / RIME_LIB_DIR
-KEYTAO_IOS_RIME_ROOT
-vendor/librime/ios/<target>
-vendor/librime/ios/iphoneos-arm64
-vendor/librime/ios/iphonesimulator-arm64
-vendor/librime/ios/iphonesimulator-x86_64
-```
-
-如果 `lib/librime.a` 存在，iOS 默认按 static link 处理；也可以用 `KEYTAO_RIME_LINK_KIND=static|dylib` 覆盖。bindgen 会按 target 选择 `iphoneos` 或 `iphonesimulator` SDK。
-
-### Simulator 签名规则
-
-真机和 TestFlight/App Store 构建必须由对应描述文件为两个目标授权同一个 App Group。KeyTao 默认使用 `group.ink.rea.keytao-app`，其他团队可用自己的组重签 IPA。Xcode 的 simulator 包通常是 ad-hoc 签名，如果 `.appex` 带有 `com.apple.security.application-groups` 或自动注入的 `application-identifier`，CoreSimulator 的 AMFI 会拒绝加载键盘，表现为系统键盘切换菜单能看到 “KeyTao 输入法”，但点击后仍停留在 Emoji 或系统键盘。
-
-`flutter_app/ios/Flutter/KeyTao.xcconfig`、`flutter_app/ios/KeyTaoKeyboard/KeyTaoKeyboard.xcconfig` 和 `flutter_app/ios/scripts/sign-keyboard.sh` 对 simulator 做专门分流：
-
-- app 和 extension 各自使用已跟踪的空 simulator entitlement plist。
-- `CODE_SIGN_INJECT_BASE_ENTITLEMENTS[sdk=iphonesimulator*] = NO`，避免 Xcode 自动注入 `application-identifier`。
-- `CODE_SIGN_STYLE[sdk=iphonesimulator*] = Manual`、`CODE_SIGN_IDENTITY[sdk=iphonesimulator*] = -`、`DEVELOPMENT_TEAM[sdk=iphonesimulator*] = ""`。
-- embedded `KeyTaoKeyboard.appex` 在 containing app 构建阶段重新签名；`iphonesimulator` 下不复用 `.xcent`。
-
-这个分流只影响 simulator smoke 验证。真机仍使用 `flutter_app/ios/KeyTaoKeyboard/KeyTaoKeyboard.entitlements` 和主 App entitlement 中的 App Group。
+Simulator 签名分流：`flutter_app/ios/Flutter/KeyTao.xcconfig`、`flutter_app/ios/KeyTaoKeyboard/KeyTaoKeyboard.xcconfig` 与 `flutter_app/ios/scripts/sign-keyboard.sh` 为 `iphonesimulator*` 使用空 entitlement plist，关闭 `CODE_SIGN_INJECT_BASE_ENTITLEMENTS`，采用 ad-hoc 手动签名（`-`），避免 CoreSimulator AMFI 因 ad-hoc 包带 restricted entitlement 拒载键盘扩展。真机继续使用 `Runner.entitlements` 与 `KeyTaoKeyboard.entitlements` 声明同一 App Group。
 
 ## 用户目录和 shared data
 
-iOS 输入法优先使用 App Group 目录：
+正式环境使用 App Group 下的 `keytao/` 目录（无 App Group 时 `KeyTaoIOSPaths.userRoot()` 回退到扩展自身 Application Support 下的 `keytao/`，仅用于模拟器 smoke 或开发诊断）。常见文件：
 
-```text
-group.ink.rea.keytao-app/keytao
-```
+- 方案与运行时数据：`default.custom.yaml`、方案包与编译产物、可选附加方案 Easy English（`easy_en.*`）。
+- 配置文件：`keyboard.yaml`、`ios_ime.json`、`theme.yaml`、`keytao-ime.reload`。
+- 扩展资产与状态：`.keytao-logo/<schema_id>.png`（主 App 部署时按 `<schema_name>.svg/.ico` → `<schema_id>.svg/.ico` → `logo.svg/.ico` 顺序渲染首个有效图，SVG 文字转轮廓；键盘后台读取并按 `(schemaId, mtime, reloadGeneration)` 缓存）、`clipboard/history.json` 与 `clipboard/` 媒体文件、`voice/` 跨进程语音状态文件、`cloud-prediction-auth.json`、`.keytao-input-habits`（显式标记 `isExcludedFromBackup = true`）。
 
-常见文件：
+shared data 查找顺序（目录须含 `default.yaml`）：`KEYTAO_RIME_SHARED_DATA_DIR` → 用户目录本身 → `<userRoot>/rime-data` → `<userRoot>/shared` → 扩展 bundle 内的 `rime-data`。
 
-- `keytao.schema.yaml`、`default.custom.yaml`、`*.dict.yaml`、`lua/`、`opencc/`：用户方案和运行时数据。
-- `easy_en.schema.yaml`、`easy_en.dict.yaml`、`easy_en.custom.yaml`、`lua/easy_en.lua`：可选 Easy English 附加方案。主 App 的 `addon_schema_install` 从上游下载并安装到 App Group，记录版本并支持手动更新；键盘扩展只读取已部署的 App Group 数据，不直接修改 bundle。
-- `rime-data/default.yaml`：基础 shared data fallback。
-- `theme.yaml`：用户主题，交给 `keytao-theme` 解析。
-- `ios_ime.json`：iOS 移动端键盘布局和动作配置。
-- `keytao-ime.reload`：主 App 部署或主题/配置变更后写入的 reload stamp。
+## 通用 runtime C FFI 接入
 
-如果 App Group 不可用，`KeyTaoIOSPaths.userRoot()` fallback 到 extension 自己的 Application Support 下的 `keytao`。这个 fallback 只适合开发或内置数据测试；正式发行必须使用 App Group，否则主 App 安装的方案不会被 extension 看到。当前 simulator smoke 构建会刻意禁用 App Group entitlement，所以它依赖 bundle `rime-data`、内置 `keytao_ios_ime.json` 和 fallback 直接提交路径来验证“可安装、可切换、可输入”，不代表真机共享目录失效。
+iOS 通过 `keytao-core-ffi` per-session C ABI 接入通用层（含 `librime` 与 `libjd-engine` 双引擎）：
 
-shared data 查找顺序：
+- **运行时与会话**：`keytao_init`、`keytao_create_session`、`keytao_destroy_session`、`keytao_reload_if_stamp_changed`、`keytao_engine_enabled_at`、`keytao_engine_capabilities`、`keytao_session_capabilities`。
+- **按键与候选**：`keytao_session_state_json`、`keytao_session_process_key_json`、`keytao_session_process_enter_json`、`keytao_session_commit_composition_json`、`keytao_session_select_candidate_json`、`keytao_session_select_candidate_global_json`、`keytao_session_all_candidates_json`、`keytao_session_change_page_json`、`keytao_session_reset_json`、`keytao_session_set_ascii_mode_json`、`keytao_session_set_input_policy_json`、`keytao_text_to_keysym`、`keytao_utf16_offset_from_chars`。
+- **方案与词条**：`keytao_session_list_schemas_json`、`keytao_session_list_switcher_packages_json`、`keytao_session_current_schema_json`、`keytao_session_select_schema_json`、`keytao_session_select_package_schema_json`、`keytao_session_schema_switches_json`、`keytao_session_delete_candidate_json`、`keytao_session_candidate_is_user_phrase`、`keytao_session_candidate_word_action_global_json`、`keytao_quick_add_user_word_json`。
+- **主题、键盘、手写、语音模型与习惯**：`keytao_set_theme_paths`、`keytao_resolve_theme_json`、`keytao_resolve_keyboard_json`、`keytao_handwriting_*`、`keytao_speech_installed_model_json`、`keytao_memory_reminder_step`、`keytao_memory_reminder_shown`、`keytao_log_*`。
 
-1. `KEYTAO_RIME_SHARED_DATA_DIR`
-2. App Group 用户目录本身
-3. `group.../keytao/rime-data`
-4. `group.../keytao/shared`
-5. extension bundle 里的 `rime-data`
-
-目录至少要包含 `default.yaml`。
-
-## 通用 runtime 接入
-
-iOS 不走 Android JNI，而是复用 `keytao-core-ffi` per-session C ABI。
-
-本次通用层补齐：
-
-- `keytao-core` 的 librime runtime cfg 扩展到 `target_os = "ios"`。
-- `keytao-theme::default_user_theme_path()` 增加 iOS fallback。
-- `keytao-core-ffi` 不再排除 iOS。
-- `flutter_app/ios/Runner/AppDelegate.swift` 通过 `keytao/ios` channel 提供 App Group 路径。Flutter 将其传给 Rust bridge 的 host override，方案安装、部署、状态和主题设置都读写该组的 `keytao` 目录。
-- 主 App 会在 App Group 中种子写入默认 `ios_ime.json`，主题保存和方案部署后写 `keytao-ime.reload`。
-- 新增 JSON FFI：
-  - `keytao_set_theme_paths`
-  - `keytao_resolve_theme_json`
-  - `keytao_session_state_json`
-  - `keytao_session_process_key_json`
-  - `keytao_session_select_candidate_json`
-  - `keytao_session_select_candidate_global_json`
-  - `keytao_session_all_candidates_json`
-  - `keytao_session_change_page_json`
-  - `keytao_session_reset_json`
-  - `keytao_session_set_ascii_mode_json`
-  - `keytao_session_process_enter_json`（D5 唯一的 Enter 实现）
-  - `keytao_session_commit_composition_json`（Rime 拒收按键时先把已转换内容上屏）
-  - `keytao_session_set_input_policy_json`（D9 敏感输入）
-  - `keytao_text_to_keysym`（D10 text→keysym 唯一实现）
-  - `keytao_utf16_offset_from_chars`（D8 偏移换算）
-  - `keytao_reload_if_stamp_changed`（reload stamp 检测收敛到通用层）
-  - `keytao_engine_capabilities`（D4 能力探测，返回 `KEYTAO_CAP_*` 掩码；Swift 侧包成 `KeyTaoEngineCapabilities`）
-  - `keytao_session_capabilities`（同一套掩码的 per-session 版本，session 为 null / 已退役时返回 0）
-
-这些 JSON 与 Android JNI state JSON 同形，包含：
-
-- 原始 `ImeState` 字段：`committed`、`preedit`、`cursor`、`selStart`、`selEnd`、`candidates`、`highlightedCandidateIndex`、`page`、`isLastPage`、`selectKeys`、`asciiMode`、`schemaName`。`allCandidates` 已从通用层删除，完整候选改用 `keytao_session_all_candidates_json` 按需拉取。
-- `cursor` / `selStart` / `selEnd` 的单位是 Unicode 标量偏移；Swift 侧只用 `cursor`，按标量换算成 UTF-16 再交给 UIKit。
-- `KeyTaoImeState` 逐字段解码（缺字段回退到默认值），避免通用层加一个键就让整份 state 解析失败、键盘彻底失去状态。
-- `accepted`：本次按键是否被 librime 接受。
-- `candidatePanel`：由 `keytao-theme::ResolvedImeTheme::candidate_panel_model()` 生成。
-- `modeHint`：由 `keytao-theme::ResolvedImeTheme::mode_hint_model()` 生成。
-
-因此 Swift 层不直接读取 librime context/menu/status，也不自行决定候选 label、候选高亮、翻页能力或中英文案。
+`KeyTaoImeState` 逐字段解码（缺省回退默认值），消费通用层生成的 `CandidatePanelModel` 与 `ModeHintModel`，`cursor` 按 Unicode 标量偏移换算为 UTF-16。
 
 ## Composition 与提交
 
-打字组字完全在键盘顶部双行候选栏内渲染（编码行 + 候选行），**不**向宿主输入框调用 `setMarkedText`；只有确认上屏的文本才通过 `insertText` 写入宿主。`UITextDocumentProxy` 的 `setMarkedText(_:selectedRange:)` 与 `unmarkText()` 仅用于语音听写预览与退格选删会话。当前应用顺序：
+打字组字完全在键盘顶部双行候选栏内渲染（编码行 + 候选行），**不**向宿主调用 `setMarkedText`；确认上屏文本通过 `insertText` 写入宿主。`setMarkedText(_:selectedRange:)` 与 `unmarkText()` 仅用于语音听写预览与退格选删会话，且仅传光标位置（不传非空选区范围）。
 
-1. FFI 返回 `committed` 非空时，若存在退格选删会话的 marked text 先清除，再立即 `insertText` 写入提交文本；选区文本在打字组字期间保持不动，直到选词或提交时由 `insertText` 一次性替换。
-2. `preedit` 非空时只在键盘顶部候选栏的编码行与候选行渲染，`cursor` 按 Unicode 标量偏移驱动编码行内光标与左端截断；`preedit` 为空且无候选时，候选栏恢复为空闲 toolbar。
-3. 同一输入框（`documentIdentifier` 未变）内收到 `textWillChange` / `selectionWillChange`（以及 `did` 回调）时：
-   - 当前有未上屏编码时，**保留**编码、候选、冷启动排队按键与按住的并击键，只清绑定光标位置的缓存（撤销/重做栈、退格恢复栈、上次提交文本、双击空格追踪、云预测上下文、未完成的退格选删）。
-   - 当前无未上屏编码时，按传统上下文重置清理缓存与状态。
-4. 切换到另一个 `documentIdentifier`、键盘收起（`viewWillDisappear`）或重新显示（`viewWillAppear`）时，全部丢弃（包括未上屏编码，即使宿主 `documentIdentifier` 恒为 `nil`），且不向任何输入框写入内容。
+- FFI 返回非空 `committed` 时，先清理退格选删 marked text 再 `insertText`；打字期间宿主选区保持不动，选词或提交时一次性替换。
+- 同一 `documentIdentifier` 内收到 `textWillChange` / `selectionWillChange` 时：若有未上屏编码，保留编码、候选、冷启动队列与按住的并击键，只清绑定光标位置的缓存；无未上屏编码时按上下文重置清理。切换 `documentIdentifier`、`viewWillDisappear` 或 `viewWillAppear` 时全部丢弃（即使 `documentIdentifier` 为 `nil`）。
+- 退格选删、语音预览、按键、撤销、选词/删词、展开候选与剪贴板入口均复核可空 `documentIdentifier` 与重置 generation，避免切框后把旧操作写入新框。所有宿主写入经 `withHostTextMutation` 屏蔽自身触发的回调。「删除全部」按 Unicode 字符单次上限 4096，删除与恢复栈共用同一有界 batch。
+- 按通用层按键规范，除敏感/直通宿主外，**中英文模式下所有按键（含空格）均先送 Rime**，经 `keytao_text_to_keysym` 映射；Enter 统一走 `keytao_session_process_enter_json`。多字符 `rimeInput` 预检全部可映射后逐字符送入并逐次应用结果，中途被拒先 `commit_composition()` 再只插入未消费后缀。
+- `englishMode` 默认 `schema`：安装 Easy English 后中/英键切到英文候选，切回恢复原方案与选项；未安装或选 ASCII、敏感/直通宿主则用 `ascii_mode`。
+- 后台初始化期间，输入及后续依赖顺序的退格/编辑命令进入重放队列（上限 32），初始化完成后取快照回放；上下文重置时清空队列。
 
-`test-marked-text.sh` 用多种宿主模型（含合并回合、自动大写、smart dash、空/nil 上下文与无 `documentIdentifier` 宿主）直接驱动控制器的真实提交与宿主回调路径。
+## 宿主 traits 与敏感输入
 
-退格选删会话与语音预览都绑定 `UITextDocumentProxy.documentIdentifier`，通过 Objective-C 可空读取避免 Swift 桥接 nil 崩溃；输入框已切换时，只释放旧所有权，不对新文档清标记或恢复旧文档的选中文字；释放发生在宿主调用之前，避免同步重入重复处理。`setMarkedText` 清空与后续 `unmarkText` 之间也复核文档身份。
-
-普通按键、undo、选词/删除用户词、展开候选和剪贴板入口也复核文档身份；宿主 focus 通知延迟或遗漏时先清旧输入上下文并刷新新宿主策略，旧候选/媒体操作直接失效，不能把旧退格恢复栈或排队按键写进新框。
-
-上下文重置还递增 generation。插入提交、批量删除/恢复以及已复制到本地的启动队列，都在宿主调用之间复核 generation 与文档身份；任何一步同步切框或取消后，旧操作立即停止，不能继续写新框或恢复旧 UI。启动队列重放的纯策略回归覆盖首条命令触发重置后丢弃其余快照。
-
-「删除全部」以 Unicode 字符为单位，单次最多删除 4096 个；删除调用和退格恢复栈使用同一份有界 batch，预算中途耗尽时不能把仍留在宿主的前缀也记入恢复栈。纯策略测试覆盖超长上下文、组合字符、Emoji 以及跨文档 marked-text 所有权释放。
-
-所有对宿主的写入都经 `withHostTextMutation`，把 `hostTextMutationDepth` 维持到下一轮主队列，屏蔽同一回合内由我们自己触发的 `textWillChange` / `selectionWillChange`（保护语音预览、退格手势、AI 改写、撤销与联想）。
-
-Enter 走通用层唯一实现 `keytao_session_process_enter_json`（把 `XK_Return` 交给 Rime，未接受时由 core fallback 到 `commit_raw_input`），平台不再自己提交 preedit 字面量。
-
-按键的 text→keysym 转换走 `keytao_text_to_keysym`，与 Android/桌面同一份实现：单个可打印字符映射为 keysym（Latin-1 直通，其余 `0x01000000|cp`），返回 0 表示不要送 Rime。Rime 未接受该键时先 `commit_composition()` 把已转换内容上屏，再把原字符直接插入宿主，避免丢字。
-
-按 D6，**任何模式下按键都先进 Rime**：英文模式是 librime 的 `ascii_mode` 选项而不是键盘侧的捷径，iOS 不再按 `currentState.asciiMode` 直接提交字符，schema 的标点、`ascii_composer`、`key_binder` 规则在英文模式下同样生效；librime 拒绝该键时才走上面的宿主直插路径。唯一的旁路仍是 D9 的敏感/直通宿主（`hostTraits.bypassesRime`），那里 session policy 本来就不组字。这条契约的前提是 schema 的 processors 里有 `ascii_composer`（Rime 默认预设都有）：没有它时 `ascii_mode` 不会让 librime 拒绝字母键，英文模式会继续组字——这一点五个前端一致，不是 iOS 独有。
-
-移动端 `englishMode` 默认 `schema`。安装 Easy English 后，中/En 会在当前 Rime 方案内清掉未上屏的 composition，再切换到英文候选。返回中文时恢复之前的方案及选项，包括临时 `ascii_punct`。未安装英文方案或用户选择 ASCII 时，中/En 使用 `ascii_mode`。敏感输入框及直通宿主也使用 `ascii_mode`。在方案列表中点 Easy English 可直接启用其独立方案。
-
-多字符 `rimeInput`（键位的 `rimeValue`）按序**逐次**送 Rime 并逐次应用结果：中途触发的自动上屏必须先落到宿主，否则会被后一次 state 覆盖而丢字。回退分两种，避免把已经进过 Rime 的前缀重复打进宿主：
-
-- 送出任何一键**之前**：先把整串逐字符映射成 keysym，只要有一个映射不出来，整个键回退成它声明的字面量（`fallbackValue`），Rime 完全不参与。
-- 送出过前缀**之后**被拒：先应用该次结果（保住它带回的 commit），再 `commit_composition()` 上屏已转换内容，最后只把 Rime 没消费掉的**剩余子串**插入宿主。
-
-空格键同样遵守 D6：不再按「有没有组字」在本地分流，一律先送 `XK_Space` 给 Rime（`full_shape` 会把它变成 U+3000，schema 也可能在 `key_binder` 里绑它），Rime 拒绝时才按上面的宿主直插路径补一个半角空格。
-
-engine 因 App Group/schema/runtime 不可用而无法进入正式 Rime session 时，`input` / `rimeInput` 会 fallback 为直接提交对应字符；这个路径只用于 simulator smoke 和首次安装诊断。运行库还在后台初始化时，按键改为进入重放队列（上限 32 个），初始化结束后按序回放，不会把编码原样打进宿主。
-
-## 宿主 traits（UITextInputTraits）
-
-`textDocumentProxy` 继承 `UITextInputTraits`，是 iOS 上等价于 Android `EditorInfo` 的唯一协议通道。`KeyTaoHostTraits` 在 `viewWillAppear` / `textDidChange` 读取并下发：
+`KeyTaoHostTraits` 在 `viewWillAppear` / `textDidChange` 读取 `UITextInputTraits`：
 
 | trait | 行为 |
 | --- | --- |
-| `returnKeyType` | Enter 键标签改为 前往 / 搜索 / 加入 / 下一项 / 路线 / 发送 / 完成 / 继续 / 紧急呼叫 |
-| `keyboardType` = numberPad、decimalPad、phonePad、asciiCapableNumberPad | 强制切到 numbers 层，并按 D9 把 session policy 置为不组字 |
-| `keyboardType` = namePhonePad、numbersAndPunctuation、emailAddress、URL、webSearch | 不旁路；这些 presentation hint 仍允许中文组字 |
-| `keyboardType` = asciiCapable | **不**旁路：该值只表示键盘可以显示 ASCII，很多宿主在仍需中文的输入框上也会设它 |
-| `autocapitalizationType` | 仅在英文模式生效：`allCharacters` 锁定 Shift，`sentences` / `words` 在新输入上下文里预置一次性 Shift；中文模式下永不预置（大写字母不在任何 Rime speller 字母表里） |
-| `keyboardAppearance` | 优先级高于设备外观：`.dark` / `.alert` → 深色，`.light` → 浅色，`.default` 才回落到 traitCollection |
-| `isSecureTextEntry` | 见下节 |
+| `returnKeyType` | Enter 标签映射为 前往 / 搜索 / 加入 / 下一项 / 路线 / 发送 / 完成 / 继续 / 紧急呼叫 |
+| `keyboardType` = `numberPad` / `decimalPad` / `phonePad` / `asciiCapableNumberPad` | 切到 `numbers` 层，调用 `set_input_policy(composing: false, learning: false)` 直通 |
+| `keyboardType` = `namePhonePad` / `numbersAndPunctuation` / `emailAddress` / `URL` / `webSearch` / `asciiCapable` | 不旁路，允许正常中文组字 |
+| `autocapitalizationType` | 仅英文模式生效（`allCharacters` 锁定 Shift，`sentences` / `words` 预置一次性 Shift）；中文模式不预置 |
+| `keyboardAppearance` | 优先于设备外观（`.dark` / `.alert` → 深色，`.light` → 浅色，`.default` 回落 `traitCollection`） |
+| `isSecureTextEntry` | 防御性设置 `composing: false, learning: false`，关闭剪贴板采集、AI、语音与退格恢复 |
 
-## 敏感输入（D9）
+## 软键盘配置、布局与手势
 
-系统会在 secure text entry 场景把键盘临时换成系统键盘，但本扩展仍做防御性处理：`isSecureTextEntry` 或上表中的直通类 `keyboardType` 出现时，调用 `keytao_session_set_input_policy_json(session, composing: false, learning: false)`，按键完全不进 librime，不产生 preedit/候选，也不可能发生用户词学习；同时清空剪贴板历史与退格恢复栈。
+配置加载顺序（`KeyTaoIOSImeConfig.load`）：
 
-剪贴板读取需要完全访问：`currentClipboardText()` 先 `guard hasFullAccess`，再用 `UIPasteboard.general.hasStrings` 预检（metadata 访问，不会触发 iOS 16 起的系统粘贴授权弹窗），未授权时给出明确提示而不是误报「剪贴板为空」。剪贴板历史绑定当前输入上下文，`textWillChange` / `selectionWillChange` / `viewWillDisappear` 都会清空。
+1. App Group `keyboard.yaml`（经 `keytao_resolve_keyboard_json` 解析；由主 App 种子写入并在哈希匹配 `.keyboard.seed` 时自动更新未修改默认配置，扩展不写共享种子）
+2. App Group `ios_ime.json`（始终叠加运行时设置；仅在 `keyboard.yaml` 不可用时作为布局回退）
+3. 扩展 bundle 内置 `keytao_ios_ime.json`
+4. Swift fallback 布局（默认 `keyboardHeightDp = 238`、`candidateBarHeightDp = 50`、`swipeThresholdDp = 34`）
 
-剪贴板媒体项与文本按捕获时间合并，仅支持查看和「复制到剪贴板」：`UITextDocumentProxy` 无法插入非文本，点击媒体项只用原始 pasteboard type 回写字节并提示「已复制到剪贴板，请在输入框长按粘贴」。回写的 `changeCount` 用于吞掉自身回声，删除单项和清空也抑制同一次系统剪贴板内容重新入列。文件支持首项提供的原始非文本 Data representation；只提供 `fileURL` 的剪贴板不捕获，也不解引用扩展没有授权的外部文件。
+App Group 文件可能正被主 App 写入，主题或配置解析为空时保留上一次成功缓存而非回退默认值。
 
-媒体元数据与缩略图只在当前输入上下文的内存中存在，不持久化、不写索引；字节临时放在 App Group `keytao/clipboard/`。上限为 8 项、单项 8 MiB、合计 48 MiB，按捕获时间保留新项、淘汰旧项并同时删文件。文件写入和缩略图工作在后台完成，主线程安装结果；用 ImageIO 直接生成最长边不超过 176px 的缩略图，不完整解码，超过 2000 万像素使用占位符。媒体行高度为普通剪贴板行的 2 倍，四列 Emoji 网格不变；KB/MB 大小与 Android 一样保留一位小数。删除按钮无障碍文案只包含项目序号；媒体行本身的朗读保留与可见正文一致的名称或图片尺寸、大小，并包含「剪贴 N」序号和「复制到剪贴板」提示。
+布局、手势与命令与 Android 保持同形（`KeyTaoCommandType` 含 `input`、`directInput`、`rimeInput`、`backspace`、`backspaceGesture`、`enter`、`space`、`shift`、`mode`、`openPage`、`keyboardPicker`、`nextInputMethod`、`dismissKeyboard`、`keyboardMode`、`nextCandidatePage`、`previousCandidatePage`、`reset`、`rimeMenu`、`rimeSchema`、`rimeOption`、`edit`、`panel`、`floating`、`oneHanded`、`setting`、`handwriting`）：
 
-创建/销毁、输入上下文重置、敏感输入、无完全访问、用户「清空」和内存警告都会清媒体与临时文件，并使在途任务失效，防止后台完成后恢复已清除的数据。强制终止扩展不保证运行销毁回调，遗留字节在下次创建时清除。`ui/clipboard_media` 事件只记录项数和字节计数，不含名称、类型、尺寸或内容。
+- **四向滑动与长按备选**：支持 `swipeUp` / `swipeDown` / `swipeLeft` / `swipeRight` 与长按备选弹窗（`alternates` / `asciiAlternates`）；支持多指独立 rollover（`KeyTaoTouchRolloverStore`）。
+- **光标与退格手势**：支持空格横向滑动移光标、双击空格句号、退格连删及滑动删词/选删/恢复/清空/全恢复。
+- **单手/浮动键盘缩放**：`floating.portrait.scale` / `floating.landscape.scale` 按方向 clamp（竖屏最低 `0.70`、横屏最低 `0.45`，默认 `0.88` / `0.62`，大于 `1.5` 视作百分比），与 `keytao-theme::mobile_layout` 一致；交互拖拽宽度上限 `0.94`（防止边缘压住屏边缩不回），交互高度缩放范围 `0.55`–`1.15`。
+- **编辑命令边界**：`edit` 已支持 `paste`、`pasteText`、`tab`、`lineStart`、`lineEnd`；`copy`、`cut`、`selectAll` 与选区扩展受 `UITextDocumentProxy` 限制，触发时给出不支持提示。
+- **主 App 编辑器**：主 App 提供移动端键盘与主题可视化编辑器（`flutter_app/lib/src/ui/features/keyboard/keyboard_editor.dart`、`skin/editor/theme_editor_page.dart`）。
 
-## 冷启动与内存
+## 候选栏、功能面板与扩展能力
 
-冷启动期间排队的按键属于当时的输入上下文。`resetInputContextCaches()` 会清空启动队列，因此切换输入框、移动选区或收起键盘后，引擎初始化完成也不会把旧按键重放到新位置。需在 iOS 上验证「初始化期间输入 → 切换框/收起键盘 → 初始化完成」，旧框输入不得出现在新框或键盘收起后。
+### 候选栏、词条操作与工具栏
 
-队列已有待处理文字时，后续退格、退格手势、直输文字和文档编辑命令也按顺序排队，避免「输入 a → 退格」先删除宿主旧文、随后又重放 a，或直输 Emoji 跑到待输入文字前面。队列为空时这些操作仍即时执行；布局、Shift、面板与键盘切换不因此延迟。初始化回调先复位 `runtimeStarting`，重放时先取走队列快照，避免命令再次入队。
+- 候选栏顶部展示编码行 + 可横向滚动候选行（`candidateScrollX`），带按需上一页/下一页按钮与右端展开键、收起键。无候选时显示空闲工具栏（含 Rime、中英切换、AI、选择、剪贴板、Emoji、布局等，主工具栏不放设置入口；Rime 页顶栏右侧为「编辑」进入键盘内设置和「设置」打开主 App）。
+- 候选长按弹出词条菜单，按 `keyTaoCandidateWordActions` 提供置顶、删除用户词/隐藏词条、调整编码排序、插入词条（打开 `KeyTaoIOSWordCardView` 快捷加词卡片并支持联网荐码）；提交后习惯联想支持长按忘掉。
 
-- `keytao_init` and `keytao_create_session` run on the dedicated serial queue in `KeyTaoIOSEngine.ensureReadyAsync`; only the session pointer returns to the main queue for installation, keeping runtime initialization off the first-frame path. The candidate bar shows its loading status while initialization is pending.
-- The containing app seeds `keyboard.yaml` when it is missing or empty, and refreshes untouched defaults when their hash matches `.keyboard.seed`, or a known legacy default hash when no seed hash exists. Edited layouts with other hashes are preserved; the extension does not seed shared files.
-- `didReceiveMemoryWarning` 释放可重建缓存：剪贴板历史、按键重放队列、展开候选、logo 图片、theme/config 缓存；session 与已部署方案不动，打字不受影响。
-- App Group 共享文件可能正被主 App 写入，`resolveTheme` / `loadConfig` 解析结果为空时保留上一次成功的 theme/config，而不是回退到内置默认值。
+### 内联 AI 联想与 AI 面板
 
-## 运行日志挂点
+- `KeyTaoCandidateAiRowModel` 在候选行内展示 AI 联想（不改变键盘上报高度）：打字时优先占用候选后空余区（`freeRoom`），不足时作为右侧浮层（`overlay`）展示，支持点击 `✦` 收起/展开、左拖拓宽阅读（`beginAreaDrag`）、滚动候选自动收起；提交后可切换为全行 `afterCommit` 联想条（含本地习惯联想）。
+- `KeyTaoIOSAiPanel` 与 `KeyTaoIOSCloudPredictionClient` 提供润色/翻译与云端联想（需开启完全访问并已在主 App 登录，读取 `cloud-prediction-auth.json`）。
 
-`KeyTaoIOSEngine.swift` 的 `KeyTaoLog` 通过 B1 已有的 `keytao_log_enabled` / `keytao_log_event` C ABI 提交粗粒度事件。现有 `keytao_init(userRoot, sharedDir)` 已在 Rust 内以 `ios-ime` 初始化日志，目标为实际用户目录下的 `log/keytao-ios-ime.log`；Swift 不使用桌面的默认目录，也不为日志额外初始化 Rime。
+### 手写输入与大屏手写模式
 
-- 生命周期：两条 controller 初始化路径记录 `ext_init` 与 `ProcessInfo.systemUptime` 的 T0；记录 `view_did_load`、`view_will_appear`、新增的 `view_did_appear` / `view_did_disappear`、`view_will_disappear` 耗时。`startup_latency` 只在该 controller 第一次 `viewWillAppear` 结束时记录，表示 T0 到该回调结束，不代表异步引擎已经就绪。
-- 启动缓冲：native init 前最多暂存 32 条粗粒度元数据，保留原始 `event_uptime`，在已有 `keytao_init` 返回后顺序提交。日志关闭时丢弃缓冲，之后不再缓存。若缺少安装或部署方案导致原路径从未调用 `keytao_init`，这些早期事件只留在有界内存中，不能声称已经写入文件。
-- 输入：`didTrigger` 只按固定 command type 白名单计数，配置中的未知 type 归为 `other`；启动队列重放不重复计数。`apply(_:)` 的宿主 proxy 操作总耗时留在本地直方图。`viewWillDisappear` 排空为 `input/command_summary` 与 `input/apply_summary`；两个 `advanceToNextInputMode()` 分支记录 `ui/input_mode_switch`。
-- 引擎：记录 `rime/ensure_ready_async`（含串行队列等待、准备及主队列安装完成）、`prepare_runtime`、`keytao_init`、`keytao_create_session`、`schema_switch`、`reload` 耗时与结果。高频 `reloadIfNeeded` 无变更检查只进本地直方图，会话结束提交 `reload_if_needed_summary`；实际 reload 成功才单独提交 `reload_if_needed`。
-- 绘制：`draw(_:)` 用 11 个对数桶记录耗时，会话结束提交 `render/draw_summary` 的 `frames`、`p50` / `p95` / `max`（毫秒）、`draw_gt_16ms`。`jank_gt_16ms` 与 `display_frames` 使用已有按键动画、垂直滚动 `CADisplayLink.timestamp` 的原始帧间隔，早于滚动时间 clamp；同一 timestamp 去重，不新建 display link，也不把未运行 display link 时段当成已观测帧。
-- 内存：仅在 `viewWillAppear`、`viewWillDisappear`、`didReceiveMemoryWarning` 调用 `task_info(TASK_VM_INFO)`，记录 `phys_footprint` 换算的 `mem_mb`；警告另记 `memory/mem_warning`。`limit_pct` 以 60 MiB 为诊断参考，同时带 `limit_mb=60` / `limit_estimated=true`，不是系统报告的 jetsam 上限；查询失败只记不可用与数值错误码，不填零。没有内存定时器。
-- 写入错误：用户目录、keyboard seed/hash、toolbar、settings、theme UI 写入失败记 `error/config_write`。仅使用固定 operation 与自有错误字符串，不记录系统错误描述、路径或配置值。
+- `KeyTaoIOSHandwritingModel` 与 `KeyTaoIOSHandwritingPadView` 使用轻量模型 `ppocrv6-tiny.kthw`（约 1.2 MB），支持完全访问下在扩展内经 `KeyTaoIOSHandwritingDownloader` 直接下载，无完全访问时跳转 `keytao://ime/handwriting` 到主 App 下载。
+- 模型在首次落笔时懒加载；键盘收起后空闲 `20 s` 自动卸载，收到内存警告时立即卸载。
+- 键盘区手写板支持大屏加高模式（`KeyTaoHandwritingTallPadSizing`）：非浮动模式下且手写板不小于 `120×100 pt` 时，目标增高至约 `1.9` 倍（受屏高 `62%` 上限与宿主最少保留 `200 pt` 约束，净增高需 `>= 40 pt`）。
 
-按键、绘制和 reload 检查不逐次跨 C bridge。采样开关仅在主线程的生命周期、初始化完成等粗粒度边界刷新并保存在各对象中；已关闭时不取每键计时。Rust 写入线程仍负责运行日志设置的热更新，Swift 本地采样开关在下一个粗粒度刷新点同步。所有记录只含类型、计数、布尔、耗时与内存数值；不含输入文本、候选、提交内容、剪贴板、键值或 schema 名称。
+### 跨进程语音输入
 
-`viewWillDisappear` 提交会话统计后，`viewDidDisappear` 在最后生命周期事件之后通过 `KeyTaoLog.flush(200)` 调用 `keytao_log_flush(200)`，最多等待 Rust writer 200 ms，不执行 fsync；超时或提前挂起仍可能丢失尾部日志。
+由于 iOS 键盘扩展无法直接采集麦克风，语音由主 App `KeyTaoVoiceService`（链接 `libkeytao_speech.a`，`UIBackgroundModes` 含 `audio`）与扩展 `KeyTaoIOSVoice` 通过 App Group `voice/` 目录和 Darwin 通知协作完成：
 
-## 键盘反馈
+- 入口条件（`KeyTaoVoiceOfferInputs`）：语音开关开启（App Group `UserDefaults` `voiceInputEnabled`，默认开启）、已安装语音模型、已开启完全访问且 App Group 可用、非密码/数字框、无组字、非搜索态且空格无自定义长按。
+- 首次听写通过 `keytao://ime/dictate?id=<dictationId>` 唤起主 App 建立后台音频会话，保活 `300 s`（5 分钟）期间后续听写无需跳转主 App；识别器空闲 `60 s` 自动释放。
+- 共享文件：`state.json`、`command.json`、`binding.json`、`claims.json`（带 `flock` 原子防重复上屏）以及 24 字节定长二进制 `level.bin`（`pwrite`/`pread` 传递实时波形电平，避免高频重写 JSON）。
+- 停止条件：说话后停顿 `2 s` 自动提交、无语音 `6 s` 结束、单次最长 `300 s`、再次按键结束或取消丢弃。
 
-`KeyTaoInputView`（`inputView`）与 `KeyTaoIOSKeyboardView` 都遵循 `UIInputViewAudioFeedback` 并返回 `enableInputClicksWhenVisible = true`，每次确认按键调用 `UIDevice.current.playInputClick()`，是否发声由用户在「设置 > 声音」决定。触觉反馈额外要求完全访问，未授权时不再空转调用 `UIImpactFeedbackGenerator`。
+### 剪贴板历史与媒体
 
-## 软键盘与移动端配置
+- 剪贴板历史持久化在 App Group `keytao/clipboard/history.json`（条数上限 10–200，默认 50，支持置顶；清空操作 `clearUnpinned()` 保留置顶项），开启自动提示时支持候选栏快捷粘贴（超时 5–120 s，默认 30 s）。
+- 媒体项（图片与原始非文本 Data，不解引用外部 `fileURL`）字节存于 `keytao/clipboard/`，上限为 8 条未置顶媒体、单项 `8 MiB`、合计 `48 MiB`；后台用 ImageIO 生成最长边 `176 px` 缩略图（超过 2000 万像素用占位符）。因 `UITextDocumentProxy` 无法直接插入非文本，点击媒体项按原始 pasteboard type 回写 `UIPasteboard` 并提示长按粘贴，利用 `changeCount` 抑制自身回声。
 
-加载顺序：
+### 主题、反馈与键盘内设置面板
 
-1. `group.ink.rea.keytao-app/keytao/ios_ime.json`
-2. extension bundle 内置 `keytao_ios_ime.json`
-3. Swift fallback 布局
+- 主题由 `keytao-theme` 解析 `theme.yaml`，支持按键按压动效（`KeyTaoIOSPressFxLayer`）、纹理（`KeyTaoIOSTexture`）、音频反馈（遵循 `UIInputViewAudioFeedback` 调用 `playInputClick()`，开启完全访问时支持自定义音效 `KeyTaoIOSKeySoundPlayer` 与触觉反馈）。
+- 键盘内设置面板由 Rime 页顶栏「编辑」进入，滑杆与色板移动时仅更新内存预览（高度预览无动画），抬手持久化一次到 `ios_ime.json` / `theme.yaml`；末位「自定义」进入 HSV 选色子页，实时预览按 `50 ms` 节流（`KeyTaoIMEInteractionTuning.colorPreviewThrottleMs`），颜色换算在 `KeyTaoColorMath`。
 
-配置字段与 Android 保持同形：
+| 设置面板元素 | iOS 尺寸（pt） |
+| --- | --- |
+| 内容与分隔线 | 单列，左右边距各 16；分隔线 1（边框色 40% alpha） |
+| 分组标题 | 高 28，字 12；非首组前留白 8 |
+| 开关行 / 三段配色 | 高 44；开关标签 14（限宽 60%）、控件 52×28、状态字 12；三段每段 56×28、字 12 |
+| 滑杆行 | 高 56；文字基线 y=20，轨道 y=40 厚 4，滑块直径 16 描边 1 |
+| 色板行 | 高 44；色点直径 24 间距 12，选中环 2 |
+| 页脚按钮 | 行高 44；按钮高 36、字 13、间距 8 |
+| 自定义颜色页 | 色相条 全宽×28 圆角 8；明度饱和度方块 全宽×min(140, 面板高−108) 圆角 8；预览行钉底高 44（色块 44×28 圆角 8，等宽 hex 12），行距 12 |
 
-- `keyboardHeightDp`
-- `candidateBarHeightDp`
-- `keyboardBottomInsetDp`
-- `swipeThresholdDp`
-- `rows`
-- `numberRows`
-- `symbolRows`
-- `label`
-- `value`
-- `rimeValue`
-- `hint`
-- `weight`
-- `style`
-- `action`
-- `swipeUp`
-- `swipeDown`
-- `longPress`
-- `asciiLongPress`
-- `asciiLabel` / `asciiValue`
-- `asciiAction`
+## 能力位驱动的 UI 降级
 
-支持动作：
+`KeyTaoIOSEngine.capabilities` 在 session 建立前读取 ABI 级 `keytao_engine_capabilities()`，装入 session 或 reload 后切为 per-session `keytao_session_capabilities(session)`（null/已退役返回 0），并在冷启动、`viewWillAppear` 和 `reloadIfNeeded()` 推给视图重排：
 
-- `input`
-- `directInput`
-- `rimeInput`
-- `backspace`
-- `enter`
-- `space`
-- `shift`
-- `mode`
-- `keyboardPicker`
-- `keyboardMode`
-- `nextCandidatePage`
-- `previousCandidatePage`
-- `reset`
-- `rimeMenu`
-- `openPage`：尝试打开 `keytao://<page>`，失败时只提示用户打开主 App。
-- `edit`：`paste` / `pasteText` / `tab` / `lineStart` / `lineEnd` 已实现；`copy` / `cut` / `selectAll` / 选区扩展受 `UITextDocumentProxy` 能力限制，仍只给提示。
-- `panel`：功能面板（Rime 开关、选择、剪贴板、Emoji）。
-
-软键盘 Shift 与 Android 一致，是 adapter 本地状态：
-
-1. `off`
-2. `once`
-3. `locked`
-
-模式键直接调用 `setAsciiMode()`，不模拟硬件 Shift release。
-
-浮动/单手键盘的 `floating.portrait.scale` / `floating.landscape.scale` 按方向 clamp，与共享层 `keytao-theme::mobile_layout` 的 `sanitize()` 一致：竖屏最低 `0.70`、横屏最低 `0.45`、上限 `1.0`，缺省值同为竖屏 `0.88` / 横屏 `0.62`；`scale > 1.5` 视为百分比。以前 iOS 对两个方向统一 clamp 到 `0.70`，同一份 `keyboard.yaml` 的横屏键盘在 iOS 上会被悄悄放大。用户拖拽调整单手键盘宽度时另有一个 iOS 独有的上限 `KeyTaoIOSKeyboardLayoutState.maximumScale = 0.94`——再宽的话拖拽边缘会压到屏幕边上、之后就再也缩不回来了；这是交互限制，不是布局契约。这套规则由 `test-floating-layout.sh` 覆盖（含共享层默认 JSON 的解码断言）。
-
-## 候选栏和主题
-
-主题调度与 Android 保持一致：
-
-1. `keytao-theme` 解析 `theme.yaml`，合并默认主题并校验范围。
-2. FFI `keytao_resolve_theme_json()` 返回 resolved theme JSON。
-3. FFI state JSON 附带 `CandidatePanelModel` 和 `ModeHintModel`。
-4. `KeyTaoIOSKeyboardView` 只把 model 映射到 UIKit 控件，不重新计算 label、页码和 mode hint。
-
-iOS 由于不能在键盘 view 外绘制候选窗，候选栏固定在键盘顶部。没有候选时显示空闲 toolbar：可滚动区包含功能面板、中英模式切换、选择/剪贴板/Emoji 面板和单手/分栏布局开关，主 toolbar 不放设置入口。Rime 选项页顶栏右侧依次为「编辑」图标和打开 App 的「设置」图标；「编辑」进入键盘内设置面板。系统键盘切换不在 toolbar 上，而是主键盘区强制注入的 🌐 键。
-
-## 能力位驱动的 UI 降级（D4）
-
-翻页、点击选词、候选高亮这三类控件都依赖 librime 自己的入口函数。入口缺失时通用层不会报错，而是**降级成合成按键**——翻页变成 `-`/`=`，点击选词变成 schema 的 select key。schema 没导入默认 `paging_with_minus_equal`、也没配 `menu/select_keys` 时，这些字符会直接进编码，用户看到的是「点一下候选，编码里多了个 `-`」。所以 iOS 侧的规则是：**入口不存在的控件必须先在 UI 上关掉，而不是画出来再让它污染编码。**
-
-### 能力从哪来
-
-- `keytao_engine_capabilities()`：ABI 级掩码，只查 `RimeApi` 的 `data_size` 和函数指针，`keytao_init()` 之前就能回答。
-- `keytao_session_capabilities(session)`：同一套掩码的 per-session 版本；null / 已退役 handle 返回 0，即「全部禁用」，这是安全方向。
-
-`KeyTaoIOSEngine.capabilities` 把两者合成一个缓存值：
-
-- 还没有 session 时用 `KeyTaoEngineCapabilities.current`（ABI 级）。**不能**直接用 session 版本，否则运行库在后台启动的那几帧里掩码是 0，布局会先把翻页键丢掉、session 就绪后再长回来，出现闪烁。
-- `installPreparedSession()` 装上 session 后立刻 `refreshCapabilities()` 改用 session 掩码；`close()` 和 `reloadIfNeeded()` 同样刷新，因此 session 重建、runtime 换代都不会留下属于旧 handle 的缓存。
-
-`KeyTaoKeyboardViewController.refreshEngineCapabilities()` 在 `refreshInputAvailability()`（冷启动、每次 `viewWillAppear`）和 `reloadIfNeeded()` 里读这个值，变化时 `KeyTaoIOSKeyboardView.update(engineCapabilities:)` 推给 view 并重排。
-
-### 各能力位对应的降级
-
-| 能力位 | 缺失时的通用层行为 | iOS UI 降级 |
+| 能力位 | 缺失时通用层行为 | iOS UI 降级 |
 | --- | --- | --- |
-| `KEYTAO_CAP_NATIVE_PAGING` | 合成 `-`/`=` | `applyEngineCapabilities(to:)` 在布局解析阶段丢掉 `nextCandidatePage` / `previousCandidatePage` 键（整行被丢空就连行去掉；整套布局只剩翻页键时保留原布局，否则会把强制注入的 🌐 键一起弄没）；滑动、长按、键位栈里的同名 command 由 `changeCandidatePage(backward:)` 兜住，提示「当前 RIME 运行库不支持候选翻页」 |
-| `KEYTAO_CAP_CANDIDATE_SELECTION` / `KEYTAO_CAP_GLOBAL_CANDIDATE_SELECTION` | 合成 select key | `KeyTaoIOSKeyboardView.isSelectable(_:)` 按位判断（面板功能行自带 command，不过 librime，不受影响）：不可选时候选不再是 accessibility button 而是 `.staticText`，点击不收起展开面板、不触发触感，只交给 `keyboardView(_:didSelectCandidate:global:)` 提示「当前 RIME 运行库不支持点击选词」 |
-| `KEYTAO_CAP_CANDIDATE_HIGHLIGHT` | 高亮移动降级为 no-op，**不伪造按键** | 候选上画的高亮是 librime 自己的 `highlighted_candidate_index`（即 Space 会上屏的那一条），缺这个位也依然真实，所以**不撤**；这个位真正管的是「前端主动移动高亮」（hover、方向键），iOS 软键盘没有这类手势，也不画 hover 态，因此没有可关的东西。C ABI 未暴露主动移动候选高亮的入口；日后若增加该入口和交互，必须先查这个位 |
-| `KEYTAO_CAP_CANDIDATE_DELETION` | — | iOS 目前没有「忘掉这个词」手势，未接入 |
+| `KEYTAO_CAP_NATIVE_PAGING` | 合成 `-` / `=` | 解析布局时丢掉翻页键（避免把强制 🌐 键连带丢空）；滑动/长按入口由 `changeCandidatePage` 拦截提示 |
+| `KEYTAO_CAP_CANDIDATE_SELECTION` / `KEYTAO_CAP_GLOBAL_CANDIDATE_SELECTION` | 合成 select key | 候选降级为 `.staticText`，点击不收起面板、不震动，提示不支持点击选词 |
+| `KEYTAO_CAP_CANDIDATE_HIGHLIGHT` | 主动移动高亮为 no-op | 保留 librime 自身的 `highlighted_candidate_index` 绘制；iOS 软键盘无主动移高亮手势 |
+| `KEYTAO_CAP_CANDIDATE_DELETION` | 不支持删除用户词 | 长按候选菜单根据能力位切换 `deletionUnavailable`：具备时显示删除用户词，缺失时改为隐藏词条（或仅保留其它词条操作） |
 
-### 判断方式
+## Reload、冷启动、内存与运行日志
 
-UI 一律**按位判断**，不写「iOS 就是没有」。iOS 的 vendored librime 与其他平台同为 `scripts/librime-versions.env` 的版本，`RimeApi` 带全部入口，能力位与其他平台一致；换上缺入口的 runtime 时掩码变化，UI 自动降级，不需要改 Swift。
-
-## Reload 与部署
-
-reload stamp 路径：
-
-```text
-group.ink.rea.keytao-app/keytao/keytao-ime.reload
-```
-
-iOS extension 在 `viewWillAppear()` / `textDidChange()` 等轻量生命周期里调用 `reloadIfNeeded()`：
-
-1. 调 `keytao_reload_if_stamp_changed()`。stamp 路径、签名格式（`<len>:<mtime_nanos>:<fnv1a64>`）与变更检测全部由 `keytao_core::ReloadStamp` 提供，Swift 侧不再自己算 `size:mtime` —— 主 App 报出的签名和键盘比较的签名从此是同一个函数算的。
-2. 通用 runtime 执行 `ImeRuntime::reload_without_deploy()`：丢弃本 runtime 全部存活 session 的 Engine，再 finalize/initialize，并递增 generation。
-3. 已有 session 下一次操作时懒刷新内部 `Engine`，并迁移重建前的 ascii_mode。
-4. reload 真正跑成功才把这次 stamp 变更标记为已处理，失败会在下一次检查时重试。
-5. Swift 重新读取 state、theme 和 `ios_ime.json`。
-
-主 App 的 iOS 命令已经按 Android 的安装/部署路径接入：
-
-- `getPaths`：由 iOS channel 返回 App Group 下的 `keytao` 用户目录。
-- `check_local_schema` / `get_component_versions`：读取同一 App Group 目录。
-- `install_scheme_from_url`：下载方案 zip，交给通用 `install_live_scheme()` 存为方案包，落盘到 App Group。
-- `deploy_default`：调用 `keytao_core::deploy(user, shared)`，shared data 优先查 App Group、`rime-data`、`shared` 和 bundle runtime。
-- `get_ime_ui_settings` / `set_ime_ui_settings`：读写 `theme.yaml`，并写 reload stamp。
-- 首次安装/部署/保存 UI 时，如果 App Group 中没有 `ios_ime.json`，主 App 会写入与 Swift bundle fallback 同源的默认移动端布局。
+- **Reload**：`viewWillAppear` / `textDidChange` 调用 `reloadIfNeeded()`，经 `keytao_reload_if_stamp_changed()` 检测 `keytao-ime.reload`（签名 `<len>:<mtime_nanos>:<fnv1a64>`），成功触发 `ImeRuntime::reload_without_deploy()` 后刷新 state、theme 和键盘配置。
+- **异步冷启动**：`keytao_init` 与 `keytao_create_session` 在 `KeyTaoIOSEngine` 专用串行队列执行，仅将 session 指针交回主队列，避免阻塞首帧。
+- **内存回收（`didReceiveMemoryWarning`）**：关闭加词卡片、立即卸载手写模型、释放引擎/字形/视图缓存和不可见剪贴板缩略图，并在非组字且非忙状态通过 `releaseMemoryIfNeeded()` 释放空闲 session，随后调用 `malloc_zone_pressure_relief(nil, 0)`。
+- **运行日志（`KeyTaoLog`）**：经 `keytao_log_enabled` / `keytao_log_event` 写入 `<userRoot>/log/keytao-ios-ime.log`；`keytao_init` 前缓冲最多 32 条启动元数据。按键计数、proxy 耗时、`reloadIfNeeded` 空检、`draw(_:)` 11 桶直方图与 `CADisplayLink` 帧间隔都在本地累计，于 `viewWillDisappear` 汇总提交，`viewDidDisappear` 调 `KeyTaoLog.flush(200)`。内存快照在 `viewWillAppear` / `viewWillDisappear` / `didReceiveMemoryWarning` 采样 `task_info(TASK_VM_INFO)` 的 `phys_footprint` 与 `os_proc_available_memory()` 计算实时余量（`os_proc_available_memory()` 返回 0 时回退 `60 MiB` 并标 `limit_estimated=true`；查询失败记 `available=false`）。所有日志不含输入文本、候选、剪贴板、键值或 schema 名。
 
 ## 与 Android 的关键差异
 
 | 维度 | Android IME | iOS keyboard extension |
 | --- | --- | --- |
-| 系统入口 | `InputMethodService` | `UIInputViewController` extension |
-| 运行库桥接 | JNI 直连 `keytao-core` | C ABI `keytao-core-ffi` |
-| 用户目录 | `/storage/emulated/0/keytao` | App Group `group.ink.rea.keytao-app/keytao` |
+| 系统入口 | `InputMethodService`（`:ime`） | `UIInputViewController` extension |
+| 运行库桥接 | JNI 直连 `keytao-app-core` | C ABI `keytao-core-ffi` |
+| 用户目录 | `/sdcard/keytao` | App Group `group.ink.rea.keytao-app/keytao` |
 | 提交接口 | `InputConnection` | `UITextDocumentProxy` |
-| preedit | `setComposingText()` 写宿主输入框 | `setMarkedText()` 写宿主输入框 |
-| UI | Android `Canvas` 自绘 | UIKit view/button/scroll view |
-| next keyboard | `InputMethodManager.showInputMethodPicker()` | `advanceToNextInputMode()` |
-| open access | Android 存储权限 | `RequestsOpenAccess` + 用户允许完全访问 |
-| reload | `onStartInputView()` 检查 stamp | `viewWillAppear()` / `textDidChange()` 检查 stamp |
+| preedit | 软键盘默认悬浮编码条；可选/硬键用 `setComposingText()` | 顶部双行候选栏编码行；`setMarkedText()` 仅用于语音预览与退格选删 |
+| 语音进程 | 独立 `:speech` Service（支持系统/SenseVoice/TinyASR） | 主 App 后台音频会话 + App Group 协议（离线语音模型） |
+| 手写扩展 | 键盘内手写 + 满屏透明覆盖层全屏手写 | 键盘内手写 + 大屏加高模式（受 62% 屏高与宿主 200 pt 限制） |
+| 剪贴板存储 | `AndroidKeyStore` AES/GCM 加密私有存储 + 解密管道 `FileProvider` | App Group `clipboard/history.json` + 媒体文件（点击回写 `UIPasteboard`） |
+| 切换输入法 | `switchToNextInputMethod()` + `showInputMethodPicker()` | 强制 🌐 键 `handleInputModeList` / `advanceToNextInputMode()` |
+| 权限门槛 | 存储访问权限 + 录音权限 | 系统「允许完全访问」+ 主 App 麦克风权限 |
 
-## 当前已接入能力
+## 构建脚本与校验
 
-- iOS custom keyboard extension 源码包和 `Info.plist` 模板。
-- UIKit 软键盘、候选栏、字母/数字/符号层。
-- 移动端配置 `ios_ime.json`，字段与 Android 默认配置保持同形。
-- 点击、长按、上滑、下滑动作。
-- 中英模式键、结构化 Rime 方案/选项页、候选选择、reset；Rime 选项从当前 schema 的 `switches` 动态读取，布尔项使用 schema 状态文案，单选组循环切换，无 switches 时显示空态；翻页与点击选词按 `KEYTAO_CAP_*` 掩码开关，见「能力位驱动的 UI 降级（D4）」。
-- 强制注入的 🌐 切换键、`advanceToNextInputMode()` 与长按 `handleInputModeList(from:with:)` 键盘选择器。
-- C FFI per-session runtime：init、reload、create/destroy session、process key、select candidate、global select、all candidates、change page、reset、schema list/current/select 和 Rime options。
-- `keytao-theme` resolved theme JSON 接入。
-- `CandidatePanelModel` / `ModeHintModel` 接入。
-- App Group 用户目录和 reload stamp 约定。
-- 主 App iOS App Group 安装、部署、schema 检查、版本信息和主题调度命令。
-- iOS target 的 `librime-sys` runtime 查找与 bindgen SDK 参数。
-- `flutter_app/ios/Runner/Info.plist` 声明 `keytao://` URL scheme，`openPage` 可以从键盘 extension 打开 containing app。
-- `Runner/Runner.entitlements` / `KeyTaoKeyboard/KeyTaoKeyboard.entitlements` 声明同一个 App Group。
-- Flutter iOS 工程中的 `KeyTaoKeyboardPrincipalViewController` principal subclass。
-- 主 App 与 keyboard extension 的 AppIcon 资源进入各自 bundle。
-- simulator 空 entitlement 分流与 embedded `.appex` 无 entitlement 重签名。
-- 键位、候选和 toolbar accessibility identifier，供 UI test 定位 `keytao-key-q`、`keytao-candidate-0` 等控件。
-- `scripts/ios-librime-runtime.sh` 导入、校验和 staged iOS librime runtime。
-- `scripts/build-ios-ffi.sh` 构建并 staged iOS `libkeytao_core_ffi.a`。
-- `scripts/build-ios-simulator-smoke-runtime.sh` 生成仅用于本机模拟器 smoke 验证的 mock runtime。
-- `flutter_app/ios/Runner.xcodeproj` 包含 `KeyTaoKeyboard` extension target；`scripts/build-flutter-ios.sh` 构建 containing app 和 unsigned IPA。
-- `scripts/verify-ios-ime.sh` 源码级校验。
-
-  该脚本执行 Swift typecheck 和三个 host 测试，不构建完整 App。在 macOS 上构建 iOS Swift 包要指定模拟器 SDK 与 target，
-  否则 `swift build` 会按 macOS 目标编译并直接失败于 `no such module 'UIKit'`：
-
-  ```bash
-  cd crates/keytao-ios-ime
-  swift build --sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
-    -Xswiftc -target -Xswiftc arm64-apple-ios15.0-simulator
-  ```
-
-
-## 构建脚本与 runtime
-
-生产构建必须导入真实 iOS librime SDK。仓库不提交 iOS 二进制 runtime，导入目录必须包含：
-
-```text
-include/rime_api.h
-lib/librime.a       # 必须静态合入 librime-lua
-rime-data/default.yaml
-```
-
-iOS 键盘扩展按 static runtime 链接，Lua 能力需要通过 `scripts/build-ios-librime.sh` 把 `hchunhui/librime-lua` 合进 `librime.a`。不要照 macOS/Linux 的方式只复制 `rime-plugins/librime-lua.dylib` / `.so`；`scripts/ios-librime-runtime.sh verify` 会检查 `lua_processor` / `lua_translator` 是否已经进入静态库，否则顶功、Lua filter/translator/processor 都会失效。
-
-导入和 staged 生产 runtime：
+生产构建需导入静态合入 `librime-lua`、Octagram 与 `chinese-ime-lm` 的 iOS librime SDK（仓库不提交二进制）：
 
 ```bash
-scripts/ios-librime-runtime.sh import-sdk --target aarch64-apple-ios --source /path/to/ios-librime-sdk
+# 构建并导入真机 iOS librime 与离线语音静态库，然后打包未签名 IPA
+scripts/build-ios-librime.sh --target aarch64-apple-ios
+scripts/build-ios-speech.sh --target aarch64-apple-ios
 scripts/build-flutter-ios.sh
+
+# 或导入已有 SDK
+scripts/ios-librime-runtime.sh import-sdk --target aarch64-apple-ios --source /path/to/ios-librime-sdk
 ```
 
-本机模拟器 smoke runtime 只用于验证 Xcode target、extension bundle、FFI 符号和按键提交路径，不替代真实 librime。它会生成 simulator `libkeytao_core_ffi.a` 和 `librime.a` mock，并把基础 `rime-data` staged 到 `target/keytao-ios-runtime/iphonesimulator-*`：
+本机模拟器 smoke runtime（仅用于验证 Xcode target、extension 打包和基础 FFI 路径，不替代真实 librime）：
 
 ```bash
 scripts/build-ios-simulator-smoke-runtime.sh
-xcodebuild \
-  -project flutter_app/ios/Runner.xcodeproj \
-  -target KeyTaoKeyboard \
-  -configuration Debug \
-  -sdk iphonesimulator \
-  -arch arm64 \
-  CODE_SIGNING_ALLOWED=NO \
-  build
+xcodebuild -project flutter_app/ios/Runner.xcodeproj -target KeyTaoKeyboard \
+  -configuration Debug -sdk iphonesimulator -arch arm64 CODE_SIGNING_ALLOWED=NO build
 ```
 
-Flutter iOS 工程直接维护这些接线：
+若模拟器桌面残留旧测试宿主，可用 `xcrun simctl uninstall booted ink.rea.keytao-uitest-host || true` 与 `xcrun simctl uninstall booted ink.rea.keytao-app.keyboard || true` 清理。
 
-- 本地 SwiftPM package `KeyTaoIOSIME`、键盘 target 和 principal subclass。
-- 真机 App Group、模拟器空 entitlement 与 `sign-keyboard.sh` 重签规则。
-- `KeyTaoKeyboard.xcconfig` 按 SDK 和架构选择 `KEYTAO_IOS_RUNTIME_DIR`，链接 staged FFI 与依赖。
-- `bundle-rime.sh` 把默认键盘配置与 runtime 数据复制进 extension；主 App 的 native assets 由 Flutter hook 构建。
-- 键盘设置 `SKIP_INSTALL=YES`，只随 `KeyTao.app/PlugIns/KeyTaoKeyboard.appex` 安装。
-
-如果模拟器桌面已经出现 `KeyTaoKeyboard` 或 `KeyTaoUITestHost`，它们是旧构建或 UI test 残留，不是用户安装形态。清理命令：
+源码校验与 host 测试：
 
 ```bash
-xcrun simctl uninstall booted ink.rea.keytao-uitest-host || true
-xcrun simctl uninstall booted ink.rea.keytao-app.keyboard || true
-```
-
-## 仍需外部输入
-
-1. iOS 版 librime SDK
-   仓库不提交生产二进制 SDK。需要用 `scripts/build-ios-librime.sh --target <rust-target>` 构建并导入带 merged `librime-lua` 的 SDK，或用 `scripts/ios-librime-runtime.sh import-sdk --target <rust-target> --source <sdk>` 导入已经静态合入 Lua 的外部 SDK。支持的 target 是 `aarch64-apple-ios`、`aarch64-apple-ios-sim` 和 `x86_64-apple-ios`；脚本会映射到 `iphoneos-arm64`、`iphonesimulator-arm64` 和 `iphonesimulator-x86_64` runtime 目录。导入后 `scripts/build-ios-ffi.sh` 会把 runtime 与 `libkeytao_core_ffi.a` staged 到 `target/keytao-ios-runtime/<runtime>`。模拟器 smoke runtime 只覆盖安装/启动/基础提交路径验证，不能用于真实输入效果验收。
-
-2. Xcode / Apple 签名环境
-   工程已跟踪在 `flutter_app/ios`。真实设备构建需要有效 Apple Team、Bundle ID 和 App Group provisioning profile；simulator 必须保持无 restricted entitlement，否则键盘扩展会出现在切换菜单但无法加载。
-
-3. 宿主 marked text 兼容性实测（语音听写与退格选删）
-   打字组字已完全在候选栏内展示，不再调用宿主 `setMarkedText`；仅语音听写预览与退格选删会话使用 `setMarkedText` / `unmarkText`，仍需在真机上覆盖原生 `UITextField`/`UITextView`、WKWebView、Flutter/RN 等宿主。
-
-4. 选择/复制/剪切面板未接
-   粘贴与剪贴板历史已接入（需完全访问），但选区扩展、复制、剪切依赖宿主 API，`UITextDocumentProxy` 无对应能力，当前仍只提示「当前输入框不支持此编辑操作」。
-
-5. 扩展内存预算实测
-   `didReceiveMemoryWarning` 降级钩子已就位，但键盘扩展的 jetsam 上限是未公开数值，键道大词库在扩展内的常驻内存尚无本机实测数据，需要在真机上记录一次基线后再决定是否进一步收缩 `expandedCandidateLimit` 等参数。
-
-6. iPad/外接键盘适配未细化
-   当前重点是触摸软键盘。iPad split/floating keyboard、hardware keyboard passthrough 和多窗口需要单独验证。
-
-## 验证记录
-
-已通过：
-
-```bash
-source vendor/librime/macos-universal/env.sh
-cargo check -p keytao-core -p keytao-core-ffi
+# 校验 plist/entitlement、Swift 类型检查、切换键约束、AppGroupTests 与语音/手势/布局测试
 scripts/verify-ios-ime.sh
+
+# 真机 iOS SDK 纯类型检查（不链接 Rust/librime）
+bash crates/keytao-ios-ime/check-swift-sdk.sh
 ```
 
-Swift 源码类型检查通过。`scripts/verify-ios-ime.sh` 会校验主 App/extension plist、entitlement、Swift 源码、切换键强制注入断言和 C FFI 头文件，并运行 rollover、interaction policy、floating layout 三个 host 测试脚本；在存在 `vendor/librime/ios/<target>` 或 `KEYTAO_IOS_RIME_ROOT` 时继续检查 iOS Rust target，没有 iOS 版 librime runtime 时会跳过链接检查并明确提示导入命令。最后一步 `cargo check -p keytao-core-ffi --target aarch64-apple-ios-sim` 在本机 librime 1.17.0 runtime 上通过。
+`crates/keytao-ios-ime/` 下另包含 19 个独立 host 测试脚本（`test-ai-row-integration.sh`、`test-candidate-ai-row.sh`、`test-deployment-state.sh`、`test-floating-layout.sh`、`test-handwriting.sh`、`test-interaction-policy.sh`、`test-keyboard-config.sh`、`test-marked-text.sh`、`test-memory-reminder.sh`、`test-perf-budgets.sh`、`test-perf-review-faults.sh`、`test-perf-review-2-faults.sh`、`test-press-fx.sh`、`test-rime-switch-panel.sh`、`test-texture.sh`、`test-theme.sh`、`test-touch-rollover.sh`、`test-voice.sh`、`test-word-card.sh`）。直接运行 `swift build` 需显式传 iOS simulator SDK 与 target：
 
-`test-touch-rollover.sh`、`test-interaction-policy.sh` 与 `test-floating-layout.sh` 均由 `scripts/verify-ios-ime.sh` 调用。
-
-`bash crates/keytao-ios-ime/check-swift-sdk.sh` 用真机 iOS SDK 对全部 UIKit 生产源码做纯类型检查，不链接 Rust 或 librime；原生策略 CI 与发布 iOS 构建前均执行。失败时将编译器末尾日志分成不超过 2500 字符的公开 annotation，保留具体 Swift 错误供无登录日志访问时诊断。
-
-2026-06-24 的旧外壳模拟器 smoke 曾验证键盘扩展安装、切换和 `qey` 提交；这是迁移前的历史记录，不证明当前 Flutter App 的设备行为。当前构建入口见上面的 Flutter iOS 工程说明。
-
-此前切换失败的根因是 simulator `.appex` 在 ad-hoc 签名下仍包含 restricted entitlement。系统日志中的关键错误为：
-
-```text
-The file is adhoc signed but contains restricted entitlements
-proc ... load code signature error 4 for file "KeyTaoKeyboard"
+```bash
+cd crates/keytao-ios-ime
+swift build --sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+  -Xswiftc -target -Xswiftc arm64-apple-ios15.0-simulator
 ```
 
-修复后 simulator 构建不再带 App Group 或 `application-identifier`，AMFI 不再拒载，键盘可以实际打开并输入。
+## 平台限制与待实测项
 
-## 键盘内设置面板
-
-Rime 选项页顶栏的「编辑」图标会打开键盘内设置面板；设置面板的「返回」回到 Rime 选项页，右侧「设置」仍打开 App。可定制主工具栏默认置顶数为 5；读取或保存旧 `toolbarActionOrder` 时会剔除 `settings`。布局、候选字号、键角提示和反馈选项仍写入 `ios_ime.json`，配色与主题色仍写入 `theme.yaml`；没有新增配置存储。滑杆和色板在手势移动时只更新内存中的键盘配置、约束常量或主题预览，抬手时才完整应用布局，并通过 `persistSettings` 或主题写入器持久化一次。主题色色板末位是「自定义」色点（当前主题色非预设时显示该色并带选中环，否则显示彩虹环），点按进入面板内的自定义颜色子页：顶栏标题变为「自定义颜色」，「返回」等同「取消」。拖动色相条或明度饱和度方块时手势被独占，面板不滚动；预览行钉在面板底部，明度饱和度方块按面板高度收缩，「取消」「确定」不会被滚出可视区；抬手或手势被系统打断都保留拖到的颜色，只有「取消」「返回」才回滚；颜色实时预览按 `KeyTaoIMEInteractionTuning.colorPreviewThrottleMs`（50 ms）节流（首次立即生效，窗口结束与抬手时补最后一次），拖动过程中不写文件。「确定」通过主题写入器持久化一次 `ui.accentColor` 并回到设置列表；「取消」把打开子页时的主题色恢复到内存中。颜色换算集中在 `KeyTaoColorMath`（HSV ⇄ sRGB 与 `#RRGGBB`），由 `test-interaction-policy.sh` 覆盖往返、色相回绕与 s=0 / v=0 边界。高度预览不使用动画。
-
-### 设置面板布局规格
-
-| 元素 | iOS 尺寸（pt） |
-| --- | --- |
-| 内容 | 单列，左右边距各 16 |
-| 分组标题 | 高 28，字 12；除首组外组前留白 8 |
-| 开关行 | 高 44，标签 14 且最多占行宽 60%；控件 52×28，状态字 12 |
-| 三段配色 | 高 44；每段 56×28，字 12 |
-| 滑杆行 | 高 56；文字基线 y=20，轨道中心 y=40、厚 4，滑块直径 16、描边 1 |
-| 色板行 | 高 44；色点直径 24、间距 12，选中色环 2 |
-| 页脚 | 行高 44；按钮高 36、字 13、间距 8 |
-| 色相条（自定义颜色页） | 全宽 × 28，圆角 8，0–360° 横向色相渐变；游标宽 4、描边 1 |
-| 明度饱和度方块 | 全宽 × min(140, 面板高 − 108)，圆角 8，白→当前色相横向 + 透明→黑纵向叠加；游标直径 14、描边 1 |
-| 颜色预览行 | 高 44，钉在面板底部不随滚动；色块 44×28 圆角 8，十六进制文字 12 等宽；右侧「取消」「确定」按页脚按钮尺寸（高 36、字 13、间距 8） |
-| 自定义颜色页行距 | 每行前留白 12（固定开销 12×3 + 28 + 44 = 108） |
-| 分隔线 | 1，面板边框色 40% alpha |
-
-所有设置面板文案都按单行绘制；标签测量后在可用宽度内尾部省略，不随 `candidateFontScale` 或候选标签字号缩放。
-
-App 的移动端页面继续保留长按延迟、删除速度、退格滑动模式、滑动判定阈值、双击空格句号、Flick、回车键、悬浮布局、配置路径及恢复默认等低频设置。完整主题路径、桌面主题配置和桌面页面行为不受键盘内面板影响。
+- **外部构建依赖**：真机与商店发布需要本地构建或导入 iOS librime/speech 运行库及有效 Apple 签名证书、Team 和 App Group provisioning profile（IPA 重签与安装步骤见 [docs/ios-install.md](../../docs/ios-install.md)）。
+- **`UITextDocumentProxy` 编辑限制**：iOS 系统未向键盘扩展开放选区扩展、复制、剪切和全选接口，这类编辑命令仅提示不支持；非文本剪贴板项无法直接插入宿主，只能回写系统剪贴板供用户长按粘贴。
+- **宿主 `setMarkedText` 兼容**：打字组字不再调用宿主 `setMarkedText`，但语音听写预览与退格选删仍使用 `setMarkedText` / `unmarkText`，不同宿主（原生输入框、WKWebView、跨平台框架）需真机回归。
+- **扩展内存上限**：iOS 键盘扩展的 jetsam 阈值随机型变化，大词库方案在极端低内存机型上的常驻占用依赖真机基线观测。
+- **iPad 与外接键盘**：当前以触控软键盘为主，iPad 分屏/浮动模式与外接硬键盘透传未单独细化。

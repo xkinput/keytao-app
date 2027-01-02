@@ -18,7 +18,7 @@
 - **共享解析**：Android（JNI `resolveKeyboardJson`）、iOS（C FFI `keytao_resolve_keyboard_json`）与 Flutter 预览（`ime_settings`）全部消费 `keytao-theme::mobile_layout` 的统一解析 JSON。
 - **继承默认附属层**：当 `inheritsDefaultLayers` 为 `true`（默认）时，未显式覆盖的 `numberRows`、`symbolRows`、`layers` 与几何参数自动继承 `default-keyboard.yaml`，使自定义键盘源与分享串保持精简（通常 2–8 KB）。
 - **手改保护**：若用户直接手改过 `<userRoot>/keyboard.yaml`（无匹配的内置 `keyboardId`/`keyboardHash`），输入法按文件原样渲染（`builtIn: false`、`adaptiveHeight: false`）且升级 App 时不会覆盖；在 App 内切换到其他键盘时会重新生成 `keyboard.yaml`。
-- **残留清理保护**：`package_orphans.rs` 与 `package_migration.rs` 将 `themes/`、`keyboards/`、`theme.yaml`、`keyboard.yaml` 及系统元文件（`.DS_Store`、`Thumbs.db`、`desktop.ini`）排除在残留文件之外。
+- **残留清理保护**：`crates/keytao-app-core/src/package_orphans.rs` 与 `crates/keytao-app-core/src/package_migration.rs` 将 `themes/`、`keyboards/`、`theme.yaml`、`keyboard.yaml` 及系统元文件排除在残留文件之外。
 
 ---
 
@@ -92,7 +92,7 @@ layers:
 | `action` / `asciiAction` | `MobileCommand?` | 点击命令。中文模式下非符号层按 **显式 `action` → `rimeValue` → 搭档 `asciiValue` → `value`** 生效；其中文本命令（`input`、`directInput`、`rimeInput`）若其 `value` 为空或与按键 `value` 相同，不视作覆盖 `rimeValue`/搭档 `asciiValue` 的显式动作。符号层文本键维持 `directInput`。 |
 | `swipeUp` / `swipeDown` | `MobileCommand?` | 上滑 / 下滑命令（退格键若显式配置 `swipeUp`/`swipeDown` 优先执行，未配置时维持上滑清空/下滑恢复手势） |
 | `swipeLeft` / `swipeRight` | `MobileCommand?` | 左滑 / 右滑命令（可选；空格与退格保留内置左右滑动手势，不使用此二字段） |
-| `longPress` / `asciiLongPress` | `MobileCommand?` | 当前语言的长按命令。退格键未配置长按时按住连续删除，配置了长按（无论是否与 `swipeUp` 相同）即执行长按命令；旧版未带顶层 `keyRules` 标记的文档在读取时自动清除与 `swipeUp` 相同的历史残留退格 `longPress`，新保存的文档带 `keyRules: "v2"` 原样保留。空格键配置长按时优先于语音输入。 |
+| `longPress` / `asciiLongPress` | `MobileCommand?` | 当前语言的长按命令。退格键未配置长按时按住连续删除，配置了长按（无论是否与 `swipeUp` 相同）即执行长按命令；旧版未带顶层 `keyRules` 标记的文档在读取时，仅当退格键的 `swipeUp` 与 `longPress`/`asciiLongPress` 同为 `edit: clearAll` 时自动清除残留长按，其他长按命令与带 `keyRules: "v2"` 的新文档均原样保留。空格键配置长按时优先于语音输入。 |
 | `alternates` / `asciiAlternates` | `MobileKeyAlternate[]` | 长按候选弹窗。若当前语言同时配置了 `longPress`/`asciiLongPress` 且候选中没有任何一项与之等价（文本命令按相等或标点搭档表判等），则自动将该长按命令插入为第一项默认候选，不再被候选列表隐藏。 |
 
 T9 键盘、三拼和数字键盘共用这套符号栏。用 `rowSpan` 调整整栏高度，增删 `stack` 条目即可改变数量。例如，数字层可用以下按键配置。
@@ -150,7 +150,7 @@ mnemonic:
 支持以下标准命令类型（`{ type, value?, fallbackValue? }`）：
 
 - **输入类**：`input`、`rimeInput`、`directInput`
-- **基础功能键**：`backspace`、`enter`、`space`、`shift`、`reset`
+- **基础功能键**：`backspace`、`enter`、`space`、`shift`、`reset`、`handwriting`（手写区）
 - **层与模式**：`keyboardMode`（`letters`、`numbers`、`symbols:last`、`emoji:last`、`editor`、`back` 或自定义层名）、`mode`（`toggle`/`chinese`/`english`）
 - **光标与编辑（`edit`）**：`selectAll`、`cut`、`copy`、`paste`、`tab`、`lineStart`、`lineEnd`、`cursorLeft`、`cursorRight`、`cursorUp`、`cursorDown`、`undo`、`redo`、`deleteWord`、`clearAll`、`forwardDelete`、`repeatCommit`
 - **布局与系统**：`oneHanded`、`floating`、`keyboardPicker`、`nextInputMethod`、`openPage`、`panel`、`setting`、`keyboardProfile`
@@ -188,11 +188,11 @@ variants:
 - **继承与合并**：变体中的顶层字段替换主键盘同名字段；`keyGroups` 与 `layers` 按键名合并（变体中将对应键设为 `null` 可移除从主键盘继承的分组或层）；未声明的字段（如 `asciiRows`、`height`、`recommendedSchemas`）继承主键盘。无效或损坏的变体会被跳过并产生警告，主键盘始终可用。
 - **寻址与记忆**：所有既有接口以 `<keyboard id>#<variant id>` 寻址变体（`#` 不允许出现在键盘 ID 或变体 ID 中，不改动任何 C / JNI / Dart 桥接签名）。`<id>#main` 指向主变体；不带 `#` 的纯 `<id>` 自动使用本机上次选用的变体，否则使用主变体。
 - **编译产物（`keyboard.yaml`）**：写入所选变体合并后的完整文档（不含 `variants`），并附带 `keyboardVariant` 与 `keyboardLastVariants`（记住每个键盘最近使用的变体）。两者与 `keyboardId` 同样不参与 `keyboardHash` 计算，移动端键盘实现无需理解变体继承。升级 App 后未手改的内置键盘编译文件会自动刷新到新版对应变体，手改过的 `keyboard.yaml` 保持原样。
-- **解析 JSON 元数据字段**：`mobile_layout_json` 与 `mobile_layout_preview_json` 输出以下字段，供 Android、iOS 与 Flutter 直接消费，不再手工维护内置 ID 列表：
+- **解析 JSON 元数据字段**：`mobile_layout_json` 与 `mobile_layout_preview_json` 输出以下字段，供 Android、iOS 与 Flutter 直接消费：
   - `builtIn`（`bool`）：当前布局是否来自内置键盘（含其变体）。手改过的 `keyboard.yaml` 或用户自定义键盘为 `false`。
-  - `adaptiveHeight`（`bool`）：是否启用按屏幕高度自适应的默认总高。内置键盘默认为 `true`，用户自定义键盘与手改 `keyboard.yaml` 默认为 `false`（源文档可通过顶层 `adaptiveHeight` 显式覆盖）。
+  - `adaptiveHeight`（`bool`）：是否启用按屏幕高度自适应的默认总高。内置键盘及其未修改尺寸的用户副本默认为 `true`；修改尺寸后或手改 `keyboard.yaml` 时为 `false`（源文档可通过顶层 `adaptiveHeight` 显式覆盖）。
   - `variantId`（`string?`）：多变体键盘当前解析的变体 ID（如 `"main"`、`"semicolon"`、`"4x4"`、`"romaji"`）；无变体键盘省略此字段。
-- **编辑与分享**：`get_keyboard_document("<id>#<variant>")` 返回合并后的布局；保存至 `<id>#<variant>` 仅把相对主键盘的差异写入该变体；保存主变体时保留各变体，并将主变体删除但变体仍在使用的 `keyGroups` 或 `layers` 复制到对应变体中。复制、导出、分享串与导入携带全部变体。旧版 App（如 `v3.0.4`）导入含 `variants` 的 v2 分享串时会忽略未知字段并正常获得主键盘。
+- **编辑与分享**：`get_keyboard_document("<id>#<variant>")` 返回合并后的布局；保存至 `<id>#<variant>` 仅把相对主键盘的差异写入该变体；保存主变体时保留各变体，并将主变体删除但变体仍在使用的 `keyGroups` 或 `layers` 复制到对应变体中。复制、导出、分享串与导入携带全部变体。不识别 `variants` 的旧版 App 会忽略该字段并使用主键盘。
 - **旧 ID 迁移**：以下历史内置 ID 在编译文件、`apply`、`get/save document`、复制、导出、删除与重命名等入口自动迁移（导入时按内置 ID 冲突处理，生成 `my.<name>` 副本）：
   - `keytao.keytao30` → `keytao.keytao26#semicolon`
   - `keytao.lssp_4x4` → `keytao.lssp_3x5#4x4`
@@ -213,22 +213,24 @@ variants:
 | 5 | `keytao.lssp_3x5` | 李氏三拼 | `main`（3×5）、`4x4`（4×4） | 否 | `triple_pinyin_lssp` |
 | 6 | `keytao.bopomofo` | 注音 | — | 否 | `bopomofo`、`bopomofo_tw` |
 | 7 | `keytao.stroke` | 笔画 | — | 否 | `stroke`、`rime_frost_stroke_t9` |
-| 8 | `keytao.japanese` | 日语 | `main`（12 键）、`romaji`（26 键） | 否 | 12 键：`kagiroi_flick`；26 键：`kagiroi`、`jaroomaji` |
+| 8 | `keytao.handwriting` | 手写 | — | 否 | —（适配任意输入方案） |
+| 9 | `keytao.japanese` | 日语 | `main`（12 键）、`romaji`（26 键） | 否 | 12 键：`kagiroi_flick`；26 键：`kagiroi`、`jaroomaji` |
 
 辅助方案（如 `xmjd6.gbk`、`txjx.danzi`、`keytao-cx` 等）与方案包 key（如 `xmjd`、`xmjd-feiding`）不写入 `recommendedSchemas`。
 
 - **T9 键盘**：在 Rime 模式下，从方案库添加并启用内置「九键拼音」，然后选用推荐的「T9 键盘」。每个拼音字母点一次所在的键，例如「你好」依次点 MNO、GHI、GHI、ABC、MNO（64426）。点「分词」可手动隔开两个音节，点「重输」清除正在输入的拼码。长按字母组可直接输入对应数字。
 - **注音**：大千式 11 / 10 / 10 / 10+⌫ + 功能行布局，键码对应 `rime-bopomofo` 的 `zhuyin.yaml`（`1qaz2wsxedcrfv5tgbyhnujm8ik,9ol.0p;/-` 及声调 `6347`），四个声调键使用 `tone` 语义分组（默认采用当前主题的功能键配色，用户自定义 `keyGroups.tone` 时以用户配色为准），首行长按直接输入数字。
 - **笔画**：五笔画九宫格布局，`一 h`、`丨 s`、`丿 p`、`丶 n`、`乛 z`、`分词 '` 并在键底标注「横、竖、撇、点捺、折」。
+- **手写**：手写区跨前三行（`action: { type: handwriting }`），右侧排列回删、问号、感叹号，底行为 `123`、`，`、空格、`。`、`↵`；支持单字与连写，适配任意输入方案，隐藏常驻数字行（`numberRow: hidden`），切至英文时使用标准 26 键。
 - **日语**：12 键主变体支持点击与左/上/右/下四向滑行（点击 `あ`，左 `い`、上 `う`、右 `え`、下 `お`），发送 `kagiroi_flick` 单字母编码，`゛゜小` 发送 `X`；`romaji` 变体提供 26 键罗马字布局并在底行提供直达的 `ー`（`-`）键。
 
 「标准 26 键」和「键道6」的 26 键布局把常用符号印在键上，长按或轻滑输入。`a @`、`s #`、`d %`、`f /`、`g :`、`h ~`、`z -` 中英文状态都直接打出键上的符号（`directInput`，打字途中也不会翻页）；`j (`、`k )`、`l _`、`b "`、`n '` 在中文状态下由方案转成中文标点；`m =` 交给方案，因为键道等方案用 `=` 开头输入指令。长按 `a` 的弹出框里第二项是全选，英文状态后面还有带音符的字母。`$`、`&`、`*` 在 `r`、`u`、`i` 的长按菜单里。
 
 `x / c / v` 长按执行剪切（`✂`）、复制（`❐`）、粘贴（`▣`），上滑输入 `/`、`:`、`;`。键道6「分号键盘」的中文层保留长按 `a` 全选，它的英文层与 26 键布局相同。其余内置键盘与用户自定义键盘不受影响。
 
-「静简主题」提供浅灰白和深灰两套配色，可以搭配标准 26 键、三拼、分号或其他布局。旧版内置「静简26布局」会按标准 26 键载入。要更换 Shift 或回删的外形，在键盘编辑器里点选对应按键，调整「功能键图标」。
+要更换 Shift 或回删的外形，在键盘编辑器里点选对应按键，调整「功能键图标」。
 
-Android、iOS 与 Flutter 预览根据解析 JSON 中的 `adaptiveHeight` 决定是否按屏幕高度调整默认总高（窄屏目标总高 240–280，宽度至少 600 点的平板为 280–324，含候选栏，Android 以 dp 计）。数字行共用高度预算，键位空间不足时先缩小行间距。自定义布局（`adaptiveHeight: false`）与不同于内置默认值的手动高度会保留。
+Android、iOS 与 Flutter 预览根据解析 JSON 中的 `adaptiveHeight` 决定是否按屏幕高度调整默认总高（窄屏目标总高 240–280，宽度至少 600 点的平板为 280–324，含候选栏，Android 以 dp 计）。数字行共用高度预算，键位空间不足时先缩小行间距。修改尺寸后的自定义布局（`adaptiveHeight: false`）与不同于内置默认值的手动高度会保留。
 
 ---
 

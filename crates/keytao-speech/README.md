@@ -1,17 +1,18 @@
 # `keytao-speech`
 
-Offline SenseVoiceSmall speech recognition engine for KeyTao on CPU-only `ggml`.
+Offline speech recognition engine for KeyTao, supporting SenseVoiceSmall on CPU-only `ggml` and TinyASR.
 
 ## Design
 
 - **Vendored sources (`vendor/`)**:
-  - `vendor/ggml/`: unchanged minimal CPU-only ggml files from `ggml-org/llama.cpp` commit `8086439a4cea94c71a5dfb8fe4ad1546aebd640f` (MIT).
-  - `vendor/sensevoice/`: our C++ library wrapper derived from `QwenAudio/SenseVoice` `funasr-sensevoice/funasr-sensevoice.cpp` (MIT) plus runtime SIMD dispatch wrappers for `llamafile_sgemm`.
-  - Verify upstream parity with: `python3 crates/keytao-speech/vendor/sync-vendor.py --check`.
-  - Built entirely offline via `build.rs` and `cc` (no CMake, no network download during build).
-- **Header validation (`check_model`)**:
-  - Reads only the GGUF header (~422 KB) in safe Rust, validates structure id `sensevoice-small-1` (`general.architecture == "sensevoice-small"`), metadata types, duplicate keys, alignment power-of-two, tensor shapes/types, and tensor bounds against file length.
-  - Rejects empty, truncated, damaged, or foreign files with a typed `Error` without ever calling `abort` or `GGML_ASSERT`.
+  - `vendor/ggml/`: unchanged minimal CPU-only ggml files from [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/tree/8086439a4cea94c71a5dfb8fe4ad1546aebd640f/ggml) commit `8086439a4cea94c71a5dfb8fe4ad1546aebd640f` (MIT).
+  - `vendor/sensevoice/`: C++ wrapper (`keytao_sensevoice.cpp`) derived from [QwenAudio/SenseVoice](https://github.com/QwenAudio/SenseVoice/tree/168041843dc038c1a3f6931b56b75e744cec7579/runtime/llama.cpp/funasr-sensevoice) (MIT) plus runtime SIMD dispatch wrappers for `llamafile_sgemm`.
+  - `vendor/tinyasr/`: unmodified vendored copy of [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) commit `8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0` (GPL-3.0-or-later with Section 7 App Store exception).
+  - Verify upstream parity for `ggml` and SenseVoice license with: `python3 crates/keytao-speech/vendor/sync-vendor.py --check`.
+  - Built offline via `build.rs` + `cc` and Cargo (no CMake, no network download during build). Windows ARM64 MSVC builds require `clang-cl.exe`.
+- **Model validation (`check_model`)**:
+  - **SenseVoice GGUF**: reads only the GGUF header in safe Rust, validates structure id `sensevoice-small-1` (`general.architecture == "sensevoice-small"`), metadata types, duplicate keys, alignment power-of-two, tensor shapes/types, and tensor bounds against file length. Rejects empty, truncated, damaged, or foreign files with a typed `Error` without calling `abort` or `GGML_ASSERT`.
+  - **TinyASR manifest**: validates `tinyasr-config-1` JSON manifests (up to 256 KiB) and 3-segment relative model paths (no symlinks), caches at most two `.tzf` language packs in memory (LRU), runs per-segment recognition with beam 4, and catches panics inside `tinyasr` via `catch_unwind`.
 - **Zero-copy memory mapping**:
   - Maps the model file (`mmap` on Unix, `MapViewOfFile` with `FILE_SHARE_READ` on Windows) and binds ggml tensors directly into the mapping without copying the 254 MB weights.
   - Keeps backend, graph allocator, and 16 MB graph metadata buffer reusable across runs, freeing all memory on `Drop`.
@@ -25,13 +26,13 @@ Offline SenseVoiceSmall speech recognition engine for KeyTao on CPU-only `ggml`.
   - macOS arm64: static `armv8.2-a+dotprod`.
   - Android / Linux / iOS / Windows arm64: compiled twice (`armv8-a` base + `armv8.2-a+dotprod`) and selected at runtime via `getauxval(AT_HWCAP)` / `sysctlbyname("hw.optional.arm.FEAT_DotProd")` / `IsProcessorFeaturePresent`.
   - x86_64 (all OSes): compiled twice (baseline x86-64 + `AVX2/FMA/F16C`) and selected at runtime via CPUID + XGETBV.
-  - Android armv7 (`armeabi-v7a`): NEON (`-mfpu=neon`).
+  - Android armv7 (`armeabi-v7a`): NEON (`-mfpu=neon`; `scripts/build-android-speech.sh` also passes `-C target-feature=+neon` for TinyASR's NEON kernels).
   - No unguarded ISA instructions execute on older CPUs.
 - **Streaming `Session`**:
   - Runs on one worker thread on top of `Recognizer::transcribe`, never blocking `push(&[i16])`.
   - Starts a live pass when >= 300 ms of new speech audio has accumulated and the previous pass has ended (never queues).
-  - Cuts permanently into `fixed` after ~600 ms of post-speech pause or at the quietest window in `[10 s, 15 s]` when `open` exceeds 15 s.
-  - Discards leading and long silence while retaining 200 ms pre-roll before speech; suppresses trailing `。，？！` in `open` and never replaces non-empty `open` with empty.
+  - Cuts permanently into `fixed` after 660 ms of post-speech pause or at the quietest window in `[10 s, 15 s]` when `open` exceeds 15 s.
+  - Omits the middle of uninterrupted silence longer than 3 s (keeping 0.5 s per side), retains 200 ms pre-roll before speech for live passes, suppresses trailing `。，？！` in `open`, and never replaces non-empty `open` with empty.
   - Tracks `Update { fixed, open, level, heard, silence_ms }` counted strictly in pushed samples, emitting updates at least every 200 ms of pushed sound even when text is unchanged.
 
 ## Android JNI (`ink.rea.keytao_app.speech.NativeSpeech`)
@@ -79,7 +80,11 @@ scripts/build-ios-speech.sh --target aarch64-apple-ios-sim
 # Offline unit tests (no model required)
 cargo test -p keytao-speech
 
-# Full model-backed integration suite
+# Full model-backed integration suite (SenseVoice)
 KEYTAO_SPEECH_MODEL=/path/to/sensevoice-small-q8.gguf \
   cargo test -p keytao-speech -- --ignored --test-threads=1
+
+# TinyASR integration suite (optional KEYTAO_SPEECH_MODEL for comparison tests)
+KEYTAO_TINYASR_DIR=/path/to/tinyasr-data \
+  cargo test -p keytao-speech --test tinyasr_tests -- --ignored --test-threads=1
 ```

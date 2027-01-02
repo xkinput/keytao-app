@@ -43,16 +43,12 @@ echo "==> Converting stills to WebP"
 STILLS=(
   desktop
   phone
-  keyboard
   candidate
   skin
-  editor-desktop
   editor-candidate
   editor-phone
   layout-editor
   library
-  learning
-  ai
 )
 for name in "${STILLS[@]}"; do
   for mode in light dark; do
@@ -73,7 +69,7 @@ for hero in showcase showcase-dark; do
   fi
 done
 
-echo "==> Encoding animations to GIF and poster WebP"
+echo "==> Encoding animations to GIF"
 DEMOS=(press-effects theme-editing ai learning)
 FPS=25
 for name in "${DEMOS[@]}"; do
@@ -81,24 +77,10 @@ for name in "${DEMOS[@]}"; do
   if [ ! -d "$frame_dir" ]; then
     continue
   fi
-  first_frame="$frame_dir/frame_0000.png"
   # Scale wide recordings (980px) down to <= 760px wide while keeping native 720px demos crisp.
   scale_filter=""
   if [ "$name" = "theme-editing" ] || [ "$name" = "learning" ]; then
     scale_filter="scale=760:-2:flags=lanczos,"
-    if [ -f "$first_frame" ]; then
-      scaled_poster="$RAW_DIR/demo/${name}-poster.png"
-      magick "$first_frame" -resize 760x "$scaled_poster"
-      encode_webp "$scaled_poster" "$DEMO_DIR/${name}.webp"
-      rm -f "$scaled_poster"
-    fi
-  else
-    poster="$first_frame"
-    # The first frame shows no effect yet; take one in the middle of the third theme.
-    [ "$name" = "press-effects" ] && poster="$frame_dir/frame_0118.png"
-    if [ -f "$poster" ]; then
-      encode_webp "$poster" "$DEMO_DIR/${name}.webp"
-    fi
   fi
   palette="$RAW_DIR/demo/${name}-palette.png"
   out_gif="$DEMO_DIR/${name}.gif"
@@ -124,4 +106,4 @@ rm -rf "$RAW_DIR"
 
 echo "==> Output sizes"
 ls -lh "$ROOT/docs/images/showcase.jpg" "$ROOT/docs/images/showcase-dark.jpg" \
-  "$SHOWCASE_DIR"/*.webp "$DEMO_DIR"/*.gif "$DEMO_DIR"/*.webp 2>/dev/null || true
+  "$SHOWCASE_DIR"/*.webp "$DEMO_DIR"/*.gif 2>/dev/null || true
