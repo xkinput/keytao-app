@@ -93,8 +93,11 @@ for name in "${DEMOS[@]}"; do
       rm -f "$scaled_poster"
     fi
   else
-    if [ -f "$first_frame" ]; then
-      encode_webp "$first_frame" "$DEMO_DIR/${name}.webp"
+    poster="$first_frame"
+    # The first frame shows no effect yet; take one in the middle of the third theme.
+    [ "$name" = "press-effects" ] && poster="$frame_dir/frame_0118.png"
+    if [ -f "$poster" ]; then
+      encode_webp "$poster" "$DEMO_DIR/${name}.webp"
     fi
   fi
   palette="$RAW_DIR/demo/${name}-palette.png"
@@ -104,6 +107,8 @@ for name in "${DEMOS[@]}"; do
   if [ "$name" = "theme-editing" ] || [ "$name" = "learning" ]; then
     max_colors=192
     dither="bayer:bayer_scale=3"
+  elif [ "$name" = "press-effects" ]; then
+    dither="bayer:bayer_scale=4"
   fi
   ffmpeg -v error -y -framerate "$FPS" -i "$frame_dir/frame_%04d.png" \
     -vf "${scale_filter}palettegen=max_colors=${max_colors}:stats_mode=diff" \

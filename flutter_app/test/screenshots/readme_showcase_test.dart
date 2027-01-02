@@ -1316,7 +1316,7 @@ void main() {
   });
 
   group('readme animations', () {
-    // 1. press-effects: keyboard fills ~600 of 720 px across 4 real themes (light & dark)
+    // 1. press-effects: keyboard fills ~600 of 720 px across real themes (light & dark)
     testWidgets('press-effects animation frames', (tester) async {
       debugDisableShadows = false;
       addTearDown(() => debugDisableShadows = true);
@@ -1348,22 +1348,22 @@ void main() {
             themeId: 'keytao.blank',
             themeName: '留白',
             dark: false,
-            body: 'bounce',
-            bodyLabel: '回弹',
-            overlay: 'ring',
-            overlayLabel: '光环',
-            neighbors: 'avoid',
-            neighborsLabel: '避让',
+            body: 'swing',
+            bodyLabel: '摇摆',
+            overlay: 'pixels',
+            overlayLabel: '像素',
+            neighbors: 'lightWave',
+            neighborsLabel: '光浪',
             accent: '#2563EB',
           ),
           (
             themeId: 'keytao.peach',
             themeName: '蜜桃',
             dark: false,
-            body: 'jelly',
-            bodyLabel: '果冻',
-            overlay: 'confetti',
-            overlayLabel: '彩纸',
+            body: 'shine',
+            bodyLabel: '扫光',
+            overlay: 'hearts',
+            overlayLabel: '爱心',
             neighbors: 'domino',
             neighborsLabel: '多米诺',
             accent: '#DB2777',
@@ -1374,23 +1374,47 @@ void main() {
             dark: true,
             body: 'glow',
             bodyLabel: '光晕',
-            overlay: 'stars',
-            overlayLabel: '星星',
-            neighbors: 'shrink',
-            neighborsLabel: '收缩',
-            accent: '#22D3EE',
+            overlay: 'firework',
+            overlayLabel: '烟花',
+            neighbors: 'rainbowWave',
+            neighborsLabel: '彩虹浪',
+            accent: '#FBBF24',
           ),
           (
             themeId: 'keytao.leaves',
             themeName: '叶影',
             dark: false,
-            body: 'ripple',
-            bodyLabel: '涟漪',
-            overlay: 'wave',
-            overlayLabel: '波纹',
+            body: 'lift',
+            bodyLabel: '上浮',
+            overlay: 'petals',
+            overlayLabel: '花瓣',
+            neighbors: 'avoid',
+            neighborsLabel: '避让',
+            accent: '#EC4899',
+          ),
+          (
+            themeId: 'keytao.flow',
+            themeName: '流光',
+            dark: true,
+            body: 'bounce',
+            bodyLabel: '回弹',
+            overlay: 'snow',
+            overlayLabel: '雪花',
+            neighbors: 'lightWave',
+            neighborsLabel: '光浪',
+            accent: '#BAE6FD',
+          ),
+          (
+            themeId: 'keytao.peach',
+            themeName: '蜜桃',
+            dark: true,
+            body: 'jelly',
+            bodyLabel: '果冻',
+            overlay: 'lanterns',
+            overlayLabel: '灯笼',
             neighbors: 'shake',
             neighborsLabel: '晃动',
-            accent: '#1D4ED8',
+            accent: '#F87171',
           ),
         ];
 
@@ -1487,6 +1511,7 @@ void main() {
               child: ValueListenableBuilder<_PressDemoState>(
                 valueListenable: state,
                 builder: (context, s, _) => _PressFxStage(
+                  key: ValueKey(s.comboIndex),
                   controller: c,
                   state: s,
                   comboCount: combos.length,
@@ -1525,24 +1550,33 @@ void main() {
             neighbors: combo.neighbors,
             accent: combo.accent,
           );
-          for (var si = 0; si < strokes.length; si++) {
-            final stroke = strokes[si];
-            nonce++;
-            state.value = _PressDemoState(
-              comboIndex: ci,
-              themeName: combo.themeName,
-              dark: combo.dark,
-              bodyLabel: combo.bodyLabel,
-              overlayLabel: combo.overlayLabel,
-              neighborsLabel: combo.neighborsLabel,
-              accent: combo.accent,
-              theme: theme,
-              candidates: stroke.candidates,
-              demoNonce: nonce,
-              focusedKey: stroke.key,
+          _PressDemoState demoState(int si, int nonce) => _PressDemoState(
+            comboIndex: ci,
+            themeName: combo.themeName,
+            dark: combo.dark,
+            bodyLabel: combo.bodyLabel,
+            overlayLabel: combo.overlayLabel,
+            neighborsLabel: combo.neighborsLabel,
+            accent: combo.accent,
+            theme: theme,
+            candidates: strokes[si].candidates,
+            demoNonce: nonce,
+            focusedKey: strokes[si].key,
+          );
+          // A fresh stage without any effect; its pictures decode outside the clock
+          // of the test, in several steps.
+          state.value = demoState(0, 0);
+          for (var i = 0; i < 10; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 40)),
             );
+            await tester.pump(step);
+          }
+          for (var si = 0; si < strokes.length; si++) {
+            nonce++;
+            state.value = demoState(si, nonce);
             await tester.pump();
-            final ticks = si == strokes.length - 1 ? 12 : 8;
+            final ticks = si == strokes.length - 1 ? 16 : 8;
             for (var t = 0; t < ticks; t++) {
               await tester.pump(step);
               await captureFrame();
@@ -2350,6 +2384,7 @@ class _PressDemoState {
 
 class _PressFxStage extends StatelessWidget {
   const _PressFxStage({
+    super.key,
     required this.controller,
     required this.state,
     required this.comboCount,

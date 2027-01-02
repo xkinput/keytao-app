@@ -13,7 +13,7 @@ KeyTao 是开源的系统输入法，支持 macOS、Windows、Linux、Android �
   </picture>
 </p>
 
-<p align="center"><sub>截图来自 4.0 · <a href="docs/images/showcase.jpg">浅色大图</a> · <a href="docs/images/showcase-dark.jpg">深色大图</a> · <a href="docs/images/showcase/">各端原图</a></sub></p>
+<p align="center"><sub><a href="docs/images/showcase.jpg">浅色大图</a> · <a href="docs/images/showcase-dark.jpg">深色大图</a> · <a href="docs/images/showcase/">各端原图</a></sub></p>
 
 ## 特性
 
@@ -51,12 +51,12 @@ App 内置 13 套主题（分纯色和定制两组，含各系统默认外观与
 
 ### 按键特效可以叠加
 
-手机键盘的按键特效有三层。键帽特效作用在按下的键上，例如果冻、涟漪和上浮；叠加特效从键上散开，例如彩纸、星星和飞字；邻键特效带动旁边的键，例如避让和多米诺。
+手机键盘的按键特效有三层。键帽特效作用在按下的键上，例如果冻、涟漪和上浮；叠加特效从键上散开，例如烟花、花瓣和灯笼；邻键特效带动旁边的键，例如避让、多米诺和彩虹浪。
 
-三层各选一种搭配起来用，颜色和时长也可以调。现在有 11 种键帽特效、8 种叠加特效和 4 种邻键特效，在编辑器里点按键就能试。
+三层各选一种搭配起来用，颜色和时长也可以调。现在有 13 种键帽特效、16 种叠加特效和 6 种邻键特效，在编辑器里点按键就能试。
 
 <p align="center">
-  <img src="docs/images/demo/press-effects.gif" width="720" alt="触屏键盘四组键帽特效、叠加特效与邻键特效组合演示">
+  <img src="docs/images/demo/press-effects.gif" width="720" alt="触屏键盘六组键帽特效、叠加特效与邻键特效组合演示">
 </p>
 
 ### 每个键都能改
@@ -134,7 +134,7 @@ AI 默认关闭，使用时需要登录并有可用额度。开启后，最近�
 
 App 内置的方案、附加方案、模型和推荐的 Git 方案，以及 App 升级包，都只从 KeyTao 的 CDN `https://dl.keytao.rea.ink` 检查和下载，并按清单校验 SHA-256。用户自行填写的仓库直接访问原地址。
 
-4.0.0-alpha.6 之后发布的安装包，可用 GitHub CLI 校验构建出处：`gh attestation verify <file> -R xkinput/keytao-app`。
+从 4.0.0 起，安装包可用 GitHub CLI 校验构建出处：`gh attestation verify <file> -R xkinput/keytao-app`。
 
 ## 输入方案怎么选
 
