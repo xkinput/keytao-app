@@ -1,0 +1,250 @@
+name: Market Previews
+
+'on':
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      redraw:
+        description: 'Also redraw items that already have current preview pictures (at most 20)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: market-previews
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'xkinput/keytao-app'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      work: ${{ steps.plan.outputs.work }}
+      remove: ${{ steps.plan.outputs.remove }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            scripts/market-previews.mjs
+            scripts/lib/r2-storage.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Plan market preview work
+        id: plan
+        env:
+          CDN_PUBLIC_BASE_URL: ${{ vars.CDN_PUBLIC_BASE_URL }}
+          REDRAW: ${{ github.event_name == 'workflow_dispatch' && inputs.redraw == true }}
+        run: |
+          set -euo pipefail
+          plan_dir="$RUNNER_TEMP/market-previews-plan"
+          rm -rf "$plan_dir"
+          mkdir -p "$plan_dir"
+          extra_args=()
+          if [ "$REDRAW" = "true" ]; then
+            extra_args+=(--redraw)
+          fi
+          node scripts/market-previews.mjs plan --out "$plan_dir" "${extra_args[@]}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload plan
+        if: steps.plan.outputs.work == 'true' || steps.plan.outputs.remove == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: market-previews-plan
+          path: ${{ runner.temp }}/market-previews-plan
+          retention-days: 1
+          if-no-files-found: error
+
+  render:
+    needs: plan
+    if: github.repository == 'xkinput/keytao-app' && needs.plan.outputs.work == 'true'
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download plan
+        uses: actions/download-artifact@v8
+        with:
+          name: market-previews-plan
+          path: ${{ runner.temp }}/market-previews-plan
+
+      - name: Read Rust toolchain pin
+        id: rust
+        run: |
+          sed -n 's/^channel = "\(.*\)"/channel=\1/p' rust-toolchain.toml >> "$GITHUB_OUTPUT"
+          sed -n 's/^channel = "\(.*\)"/RUSTUP_TOOLCHAIN=\1/p' rust-toolchain.toml >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-market-previews-${{ runner.arch }}
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.4'
+          channel: stable
+          cache: true
+
+      - name: Cache macOS librime SDK
+        id: macos-librime
+        uses: actions/cache@v6
+        with:
+          path: |
+            .cache/librime
+            vendor/librime/macos-universal
+          key: macos-librime-previews-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-librime.sh', 'scripts/librime-versions.env') }}
+
+      - name: Cache Flutter Rust bridge hook artifacts
+        uses: actions/cache@v6
+        with:
+          path: flutter_app/.dart_tool/hooks_runner/shared
+          key: macos-market-previews-hooks-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'flutter_app/hook/build.dart', 'scripts/librime-versions.env', 'crates/**') }}
+          restore-keys: |
+            macos-market-previews-hooks-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Fetch pinned macOS librime
+        if: steps.macos-librime.outputs.cache-hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash scripts/fetch-librime.sh --platform macos --destination "$GITHUB_WORKSPACE/vendor/librime/macos-universal"
+
+      - name: Install cwebp
+        run: |
+          set -euo pipefail
+          if ! command -v cwebp >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install webp
+          fi
+
+      - name: Fetch Flutter dependencies
+        working-directory: flutter_app
+        run: flutter pub get
+
+      - name: Draw preview pictures and convert to WebP
+        run: |
+          set -euo pipefail
+          preview_home="$(mktemp -d "$RUNNER_TEMP/market-previews-home.XXXXXX")"
+          out_dir="$RUNNER_TEMP/market-previews-out"
+          rm -rf "$out_dir"
+          mkdir -p "$out_dir"
+          trap 'rm -rf "$preview_home"' EXIT
+
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export PUB_CACHE="${PUB_CACHE:-$HOME/.pub-cache}"
+
+          (
+            cd flutter_app
+            HOME="$preview_home" \
+            MARKET_PREVIEWS=1 \
+            MARKET_PREVIEWS_HOME="$preview_home" \
+            MARKET_PREVIEWS_WORK="$RUNNER_TEMP/market-previews-plan/work.json" \
+            MARKET_PREVIEWS_OUT="$out_dir" \
+            flutter test --no-pub test/screenshots/market_previews_test.dart
+          )
+
+          for item_dir in "$out_dir"/*/; do
+            [ -d "$item_dir" ] || continue
+            failed=0
+            for png in "$item_dir"*.png; do
+              [ -f "$png" ] || continue
+              if cwebp -quiet -q 88 -alpha_q 100 "$png" -o "${png%.png}.webp"; then
+                rm -f "$png"
+              else
+                echo "cwebp failed for $(basename "$item_dir")/$(basename "$png")" >&2
+                failed=1
+                break
+              fi
+            done
+            if [ "$failed" -ne 0 ]; then
+              find "$item_dir" -maxdepth 1 -type f \( -name '*.png' -o -name '*.webp' \) -delete
+            fi
+          done
+
+          if [ -d flutter_app/.dart_tool/hooks_runner/shared ]; then
+            find flutter_app/.dart_tool/hooks_runner/shared -type d -name incremental -prune -exec rm -rf {} +
+          fi
+
+      - name: Upload rendered previews
+        uses: actions/upload-artifact@v7
+        with:
+          name: market-previews-rendered
+          path: ${{ runner.temp }}/market-previews-out
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, render]
+    if: ${{ !cancelled() && github.repository == 'xkinput/keytao-app' && needs.plan.result == 'success' && (needs.plan.outputs.work == 'true' || needs.plan.outputs.remove == 'true') && (needs.plan.outputs.work != 'true' || needs.render.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            scripts/market-previews.mjs
+            scripts/lib/r2-storage.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Download plan
+        uses: actions/download-artifact@v8
+        with:
+          name: market-previews-plan
+          path: ${{ runner.temp }}/market-previews-plan
+
+      - name: Prepare empty folder for rendered artifact
+        if: needs.plan.outputs.work == 'true'
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/market-previews-rendered"
+          mkdir -p "$RUNNER_TEMP/market-previews-rendered"
+
+      - name: Download rendered previews
+        if: needs.plan.outputs.work == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: market-previews-rendered
+          path: ${{ runner.temp }}/market-previews-rendered
+
+      - name: Check rendered previews
+        if: needs.plan.outputs.work == 'true'
+        run: |
+          set -euo pipefail
+          node scripts/market-previews.mjs check "$RUNNER_TEMP/market-previews-rendered" \
+            --work "$RUNNER_TEMP/market-previews-plan/work.json" \
+            --out "$RUNNER_TEMP/market-previews-checked.json"
+
+      - name: Publish previews and index to CDN
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+          CDN_PUBLIC_BASE_URL: ${{ vars.CDN_PUBLIC_BASE_URL }}
+          HAS_WORK: ${{ needs.plan.outputs.work }}
+        run: |
+          set -euo pipefail
+          args=(--remove "$RUNNER_TEMP/market-previews-plan/remove.json")
+          if [ "$HAS_WORK" = "true" ]; then
+            args+=(--checked "$RUNNER_TEMP/market-previews-checked.json")
+          fi
+          node scripts/market-previews.mjs publish "${args[@]}"
